@@ -1,17 +1,9 @@
-# Tauri / Cargo (workspace: target + lockfile live at the root now)
+# Cargo (workspace: target + lockfile live at the root now)
 /target
-/src-tauri/target
-/src-tauri/gen
+/launcher/target
 
-# Build outputs (build-installer.js + Vite)
+# Build outputs (cargo build-exe)
 /dist
-/webui/dist
-*.tsbuildinfo
-
-# Node / npm
-/node_modules
-/webui/node_modules
-npm-debug.log*
 
 # Stray local build/compiler logs
 /build.log
@@ -22,6 +14,11 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Local environment
+# Local secrets
+*.key
+*.key.*.bak
+*.pem
+*.p12
+*.pfx
 .env
 .env.*

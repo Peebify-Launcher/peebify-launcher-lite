@@ -1,6 +1,6 @@
 // ------------ Runtime Prerequisites ------------
-// Install-time checks for runtimes the launcher needs: Microsoft WebView2 always, the Visual C++ runtime on request.
-// Missing ones are downloaded from Microsoft and only run if the file is signed by Microsoft Corporation.
+// Install-time check for the Visual C++ runtime the launcher needs, made on request.
+// A missing runtime is downloaded from Microsoft and only run if the file is signed by Microsoft Corporation.
 
 use std::fs::File;
 use std::os::windows::fs::OpenOptionsExt;
@@ -20,6 +20,7 @@ use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
 const TRUSTED_SIGNER: &str = "Microsoft Corporation";
 
+// Opens a file shared for reading only, so nobody can swap or delete it between check and run.
 fn lock_for_execution(path: &Path) -> std::io::Result<File> {
     std::fs::OpenOptions::new()
         .read(true)
@@ -27,10 +28,12 @@ fn lock_for_execution(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
+// Tells whether a signer name is exactly Microsoft Corporation.
 fn signer_is_trusted(name: &str) -> bool {
     name == TRUSTED_SIGNER
 }
 
+// Reads the display name of the certificate that signed a verified file, or nothing.
 unsafe fn signer_name(state: HANDLE) -> Option<String> {
     let provider = WTHelperProvDataFromStateData(state);
     if provider.is_null() {
@@ -58,6 +61,7 @@ unsafe fn signer_name(state: HANDLE) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..len - 1]))
 }
 
+// Checks a file's signature and returns its signer, failing unless Microsoft Corporation signed it.
 fn verify_signer(path: &Path, file: &File) -> Result<String, String> {
     let wide_path = HSTRING::from(path.as_os_str());
     let mut file_info = WINTRUST_FILE_INFO {
@@ -111,141 +115,6 @@ fn verify_signer(path: &Path, file: &File) -> Result<String, String> {
     }
 }
 
-pub mod webview2 {
-    use std::time::{Duration, Instant};
-
-    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
-    use winreg::RegKey;
-
-    use crate::ilog::ilog;
-    use super::{lock_for_execution, net, verify_signer};
-    use crate::win;
-
-    const CLIENT_GUID: &str = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
-    pub const BOOTSTRAPPER_URL: &str = "https://go.microsoft.com/fwlink/p/?LinkId=2124703";
-    const BOOTSTRAPPER_TIMEOUT: Duration = Duration::from_secs(20 * 60);
-
-    pub fn is_installed() -> bool {
-        let candidates: [(winreg::HKEY, String, u32); 3] = [
-            (
-                HKEY_LOCAL_MACHINE,
-                format!(r"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{CLIENT_GUID}"),
-                KEY_READ,
-            ),
-            (
-                HKEY_LOCAL_MACHINE,
-                format!(r"SOFTWARE\Microsoft\EdgeUpdate\Clients\{CLIENT_GUID}"),
-                KEY_READ | KEY_WOW64_64KEY,
-            ),
-            (
-                HKEY_CURRENT_USER,
-                format!(r"Software\Microsoft\EdgeUpdate\Clients\{CLIENT_GUID}"),
-                KEY_READ,
-            ),
-        ];
-        for (hive, path, flags) in candidates {
-            if let Ok(key) = RegKey::predef(hive).open_subkey_with_flags(&path, flags) {
-                if let Ok(pv) = key.get_value::<String, _>("pv") {
-                    if !pv.is_empty() && pv != "0.0.0.0" {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    fn wait_for_bootstrapper(
-        mut child: std::process::Child,
-    ) -> Result<std::process::ExitStatus, String> {
-        let deadline = Instant::now() + BOOTSTRAPPER_TIMEOUT;
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => return Ok(status),
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(250));
-                }
-                Ok(None) => {
-                    ilog!("webview2: bootstrapper still running after {BOOTSTRAPPER_TIMEOUT:?}");
-                    return Err("The Microsoft WebView2 runtime installer is taking too long; \
-                                setup stopped waiting for it"
-                        .to_string());
-                }
-                Err(e) => return Err(format!("WebView2 bootstrapper could not be waited on: {e}")),
-            }
-        }
-    }
-
-    pub fn ensure(mut progress: impl FnMut(&str, f32)) -> Result<(), String> {
-        if is_installed() {
-            ilog!("webview2: runtime present");
-            return Ok(());
-        }
-        ilog!("webview2: runtime missing, downloading bootstrapper");
-
-        let dir = win::create_run_dir("peebify-webview2")
-            .map_err(|e| format!("WebView2 download failed: {e}"))?;
-        let tmp = dir.join("MicrosoftEdgeWebview2Setup.exe");
-        let mut label = net::LabelThrottle::default();
-        let downloaded = net::download_to_file(BOOTSTRAPPER_URL, &tmp, |done, total| {
-            progress(
-                label.label("Downloading the Microsoft WebView2 runtime", done, total),
-                match total {
-                    Some(total) => done as f32 / total as f32,
-                    None => crate::msg::INDETERMINATE,
-                },
-            );
-        });
-        if let Err(e) = downloaded {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(format!("WebView2 download failed: {e}"));
-        }
-
-        let lock = match lock_for_execution(&tmp) {
-            Ok(lock) => lock,
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&dir);
-                return Err(format!("WebView2 download could not be opened: {e}"));
-            }
-        };
-        let signer = match verify_signer(&tmp, &lock) {
-            Ok(signer) => signer,
-            Err(e) => {
-                drop(lock);
-                let _ = std::fs::remove_dir_all(&dir);
-                ilog!("webview2: download rejected because {e}");
-                return Err(format!(
-                    "The downloaded Microsoft WebView2 runtime was rejected because {e}"
-                ));
-            }
-        };
-        ilog!("webview2: signature verified, signed by {signer}");
-
-        progress(
-            "Installing the Microsoft WebView2 runtime…",
-            crate::msg::INDETERMINATE,
-        );
-        ilog!("webview2: running bootstrapper");
-        let status = std::process::Command::new(&tmp)
-            .args(["/silent", "/install"])
-            .spawn()
-            .map_err(|e| format!("WebView2 bootstrapper failed to start: {e}"))
-            .and_then(wait_for_bootstrapper);
-        drop(lock);
-        let _ = std::fs::remove_dir_all(&dir);
-        let status = status?;
-
-        if is_installed() {
-            ilog!("webview2: runtime installed");
-            Ok(())
-        } else {
-            Err(format!(
-                "WebView2 bootstrapper exited with {status} but the runtime is still not detected"
-            ))
-        }
-    }
-}
-
 pub mod vcredist {
     use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
     use winreg::RegKey;
@@ -265,10 +134,12 @@ pub mod vcredist {
 
     const MIN_RUNTIME: (u32, u32) = (14, 40);
 
+    // Tells whether a runtime version is at least the oldest one the launcher accepts.
     pub(super) fn recent_enough(major: u32, minor: u32) -> bool {
         (major, minor) >= MIN_RUNTIME
     }
 
+    // Tells whether the runtime DLLs are in System32 and recent enough.
     fn dlls_present() -> bool {
         let dir = win::system32_dir();
         RUNTIME_DLLS.iter().all(|name| dir.join(name).is_file())
@@ -276,6 +147,7 @@ pub mod vcredist {
                 .is_some_and(|(major, minor, _)| recent_enough(major, minor))
     }
 
+    // Tells whether Windows records a recent enough runtime as installed in the registry.
     fn registry_installed() -> bool {
         for path in RUNTIME_KEYS {
             let Ok(key) = RegKey::predef(HKEY_LOCAL_MACHINE)
@@ -300,10 +172,12 @@ pub mod vcredist {
         false
     }
 
+    // Tells whether a usable Visual C++ runtime is already on this PC.
     pub fn is_installed() -> bool {
         dlls_present() || registry_installed()
     }
 
+    // Downloads, checks and runs Microsoft's runtime installer when the runtime is missing or old.
     pub fn ensure(mut progress: impl FnMut(&str, f32)) -> Result<(), String> {
         if is_installed() {
             ilog!("vcredist: runtime present");
@@ -355,7 +229,8 @@ pub mod vcredist {
             crate::msg::INDETERMINATE,
         );
         ilog!("vcredist: running the redistributable (elevated)");
-        let status = win::run_elevated_and_wait(&tmp, "/install /passive /norestart");
+        let status = win::run_elevated(&tmp, "/install /passive /norestart", std::time::Duration::MAX)
+            .and_then(|code| code.ok_or_else(|| "the installer did not finish".to_string()));
         drop(lock);
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -400,6 +275,7 @@ pub(crate) mod net {
         read_idle: Duration,
     }
 
+    // Returns download settings with the given connect and idle read timeouts.
     fn agent(connect: Duration, read_idle: Duration) -> Agent {
         Agent { connect, read_idle }
     }
@@ -411,6 +287,7 @@ pub(crate) mod net {
     unsafe impl Send for Handle {}
 
     impl Drop for Handle {
+        // Closes the WinHTTP handle when it was opened.
         fn drop(&mut self) {
             if !self.0.is_null() {
                 unsafe {
@@ -427,14 +304,17 @@ pub(crate) mod net {
         total: Option<u64>,
     }
 
+    // Formats a failed step together with the last Windows error.
     fn os_error(what: &str) -> String {
         format!("{what}: {}", std::io::Error::last_os_error())
     }
 
+    // Returns the text as a null terminated UTF-16 string for Windows calls.
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
     }
 
+    // Copies one part of a split URL into a string, or gives an empty one when the part is absent.
     fn url_part(ptr: windows::core::PWSTR, len: u32) -> String {
         if ptr.is_null() {
             return String::new();
@@ -442,6 +322,7 @@ pub(crate) mod net {
         String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr.0, len as usize) })
     }
 
+    // Sends a GET request through WinHTTP and returns the open response, failing on a non 2xx status.
     fn get(agent: &Agent, url: &str) -> Result<Response, String> {
         let ms = |d: Duration| d.as_millis().min(i32::MAX as u128) as i32;
         let url_w: Vec<u16> = url.encode_utf16().collect();
@@ -528,6 +409,7 @@ pub(crate) mod net {
     }
 
     impl Read for Response {
+        // Reads the next available bytes of the response body, giving zero at the end.
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
             let mut ready = 0u32;
             unsafe { WinHttpQueryDataAvailable(self.request.0, &mut ready) }.map_err(std::io::Error::other)?;
@@ -542,10 +424,12 @@ pub(crate) mod net {
         }
     }
 
+    // Formats a byte count as megabytes with one decimal.
     fn mb(bytes: u64) -> String {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
     }
 
+    // Returns the download progress line with the megabytes done and, when known, the total.
     pub fn phase_label(label: &str, done: u64, total: Option<u64>) -> String {
         match total {
             Some(total) => format!("{label}: {} of {}", mb(done), mb(total)),
@@ -562,10 +446,12 @@ pub(crate) mod net {
     }
 
     impl LabelThrottle {
+        // Returns the download progress line, updated at most once a second so it stays readable.
         pub fn label(&mut self, base: &str, done: u64, total: Option<u64>) -> &str {
             self.label_at(base, done, total, Instant::now())
         }
 
+        // Returns the progress line as of the given moment, keeping the old text until a second has passed.
         fn label_at(&mut self, base: &str, done: u64, total: Option<u64>, now: Instant) -> &str {
             if self
                 .at
@@ -578,6 +464,7 @@ pub(crate) mod net {
         }
     }
 
+    // Downloads a URL to a file, retrying a few times and deleting the partial file after each failure.
     pub fn download_to_file(
         url: &str,
         dest: &Path,
@@ -601,6 +488,7 @@ pub(crate) mod net {
         Err(last_error)
     }
 
+    // Makes one download attempt, failing when data stalls too long or the body ends early.
     fn attempt_download(
         agent: &Agent,
         url: &str,

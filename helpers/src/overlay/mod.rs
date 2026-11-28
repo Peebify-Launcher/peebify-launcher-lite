@@ -28,6 +28,7 @@ pub mod section {
         unsafe impl Send for Launcher {}
 
         impl Drop for Launcher {
+            // Closes the wake event.
             fn drop(&mut self) {
                 if !self.0.is_null() {
                     unsafe { CloseHandle(self.0) };
@@ -35,6 +36,7 @@ pub mod section {
             }
         }
 
+        // Opens the launcher process for waiting, or none when the pid is zero or cannot be opened.
         pub fn open(pid: u32) -> Option<Launcher> {
             if pid == 0 {
                 return None;
@@ -43,6 +45,7 @@ pub mod section {
             (!handle.is_null()).then_some(Launcher(handle))
         }
 
+        // Tells whether the watched launcher has exited, and false when none is watched.
         pub fn gone(launcher: &Option<Launcher>) -> bool {
             let Some(launcher) = launcher else {
                 return false;

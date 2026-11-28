@@ -15,6 +15,7 @@ pub enum Refusal {
 }
 
 impl Refusal {
+    // Returns the plain advice shown when setup refuses a folder for this reason.
     pub fn message(&self) -> &'static str {
         match self {
             Refusal::NotSpecific => {
@@ -49,12 +50,14 @@ const USER_FOLDER_NAMES: [&str; 8] = [
     "Favorites",
 ];
 
+// Returns the folder an environment variable names, or nothing when it is unset or empty.
 fn env_dir(key: &str) -> Option<PathBuf> {
     std::env::var_os(key)
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())
 }
 
+// Drops the long path prefix and turns forward slashes into backslashes.
 fn strip_verbatim(p: &Path) -> PathBuf {
     let Some(raw) = p.to_str() else {
         return p.to_path_buf();
@@ -66,11 +69,13 @@ fn strip_verbatim(p: &Path) -> PathBuf {
     PathBuf::from(slashed.strip_prefix(r"\\?\").unwrap_or(&slashed))
 }
 
+// Returns the absolute form of a path with dot segments resolved, without touching the disk.
 fn lexical(p: &Path) -> PathBuf {
     let plain = strip_verbatim(p);
     std::path::absolute(&plain).unwrap_or(plain)
 }
 
+// Resolves a path through links for the part that exists, keeping the missing tail as written.
 fn resolved(p: &Path) -> PathBuf {
     let lexical = lexical(p);
     let mut tail = Vec::new();
@@ -91,6 +96,7 @@ fn resolved(p: &Path) -> PathBuf {
     }
 }
 
+// Returns a lowercase list of path parts so two spellings of one folder compare equal.
 fn path_key(p: &Path) -> Vec<String> {
     resolved(p)
         .components()
@@ -98,6 +104,7 @@ fn path_key(p: &Path) -> Vec<String> {
         .collect()
 }
 
+// Returns an absolute install folder in its clean form, leaving relative ones as given.
 pub fn normalize_install_dir(dir: &Path) -> PathBuf {
     if dir.is_absolute() {
         lexical(dir)
@@ -106,16 +113,19 @@ pub fn normalize_install_dir(dir: &Path) -> PathBuf {
     }
 }
 
+// Tells whether two paths name the same place, ignoring case, slashes and dot segments.
 pub fn same_path(a: &Path, b: &Path) -> bool {
     path_key(a) == path_key(b)
 }
 
+// Tells whether a path lies below a root folder, never counting the root itself.
 pub fn is_strictly_inside(path: &Path, root: &Path) -> bool {
     let path = path_key(path);
     let root = path_key(root);
     path.len() > root.len() && path.starts_with(&root)
 }
 
+// Returns the Windows folder, which setup must never install into.
 fn system_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(windir) = env_dir("SystemRoot").or_else(|| env_dir("windir")) {
@@ -124,6 +134,7 @@ fn system_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+// Returns the Program Files and ProgramData folders, which need admin rights to write.
 fn program_dirs() -> Vec<PathBuf> {
     ["ProgramFiles", "ProgramFiles(x86)", "ProgramData"]
         .into_iter()
@@ -131,6 +142,7 @@ fn program_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
+// Lists the user's own folders, OneDrive copies and app data folders that setup must not take over.
 fn user_content_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let mut onedrive_roots: Vec<PathBuf> = ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"]
@@ -161,6 +173,7 @@ fn user_content_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+// Accepts an install folder or says why not: a drive root, Windows, Program Files or a user folder.
 pub fn validate_install_dir(dir: &Path) -> Result<(), Refusal> {
     if !dir.is_absolute() {
         return Err(Refusal::NotSpecific);
@@ -185,10 +198,12 @@ pub fn validate_install_dir(dir: &Path) -> Result<(), Refusal> {
     Ok(())
 }
 
+// Tells whether a folder is the default install folder.
 pub fn is_default_install_dir(dir: &Path) -> bool {
     same_path(dir, &consts::default_install_dir())
 }
 
+// Tells whether a folder holds files and has no install record of ours.
 pub fn is_foreign_non_empty(dir: &Path) -> bool {
     if dir.join(consts::INSTALL_MANIFEST_NAME).exists() {
         return false;
@@ -198,6 +213,7 @@ pub fn is_foreign_non_empty(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+// Tells whether setup may own an existing folder: it holds our record, or is empty and named for us.
 pub fn may_claim_existing_dir(dir: &Path) -> bool {
     if dir.join(consts::INSTALL_MANIFEST_NAME).exists() {
         return true;
@@ -211,6 +227,7 @@ pub fn may_claim_existing_dir(dir: &Path) -> bool {
             .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(consts::PRODUCT_NAME))
 }
 
+// Tells whether a game folder may be deleted, refusing roots and folders that contain protected ones.
 pub fn safe_to_remove_game_dir(dir: &Path) -> bool {
     if !dir.is_absolute() {
         return false;
@@ -227,6 +244,7 @@ pub fn safe_to_remove_game_dir(dir: &Path) -> bool {
     !protected.iter().any(|p| path_key(p).starts_with(&target))
 }
 
+// Tells whether a folder sits inside a Steam library's steamapps common folder.
 pub fn in_steam_library(dir: &Path) -> bool {
     let named = |p: &Path, name: &str| {
         p.file_name()

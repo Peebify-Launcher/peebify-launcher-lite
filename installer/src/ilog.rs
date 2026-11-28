@@ -1,7 +1,6 @@
 // ------------ Setup Log ------------
-// Setup's own log (installer.log in the launcher's logs folder), written by install and uninstall alike.
-// Each start trims it to the last few setup runs so it never grows without bound, and every line is echoed to
-// stderr too.
+// Setup's own installer.log in the launcher's logs folder, written by install and uninstall alike.
+// Each start trims it to the last few runs so it never grows without bound, and every line also goes to stderr.
 
 use std::io::Write;
 use std::sync::Mutex;
@@ -12,6 +11,7 @@ const RUN_MARKER: &str = "---- peebify-installer start";
 const KEEP_PREVIOUS_RUNS: usize = 9;
 const MAX_KEPT_BYTES: usize = 256 * 1024;
 
+// Returns the byte offset of every line that marks the start of a setup run.
 fn run_starts(text: &str) -> Vec<usize> {
     let mut starts = Vec::new();
     let mut at = 0;
@@ -24,6 +24,7 @@ fn run_starts(text: &str) -> Vec<usize> {
     starts
 }
 
+// Returns the tail of the log holding the last few runs, cut back to whole runs under the size cap.
 fn recent_runs(text: &str) -> &str {
     let starts = run_starts(text);
     let mut from = starts
@@ -41,6 +42,7 @@ fn recent_runs(text: &str) -> &str {
     &text[from..]
 }
 
+// Rewrites the log file with only its recent runs, leaving it alone when nothing needs cutting.
 fn trim(path: &std::path::Path) {
     let Ok(bytes) = std::fs::read(path) else {
         return;
@@ -52,6 +54,7 @@ fn trim(path: &std::path::Path) {
     }
 }
 
+// Opens the setup log for appending after trimming it, doing nothing when there is no data folder.
 pub fn init() {
     let Some(dir) = crate::consts::user_data_dir().map(|d| d.join("logs")) else {
         return;
@@ -70,6 +73,7 @@ pub fn init() {
     }
 }
 
+// Writes one timestamped line to stderr and to the setup log when it is open.
 pub fn log(msg: &str) {
     let line = format!(
         "[{}] {}\n",

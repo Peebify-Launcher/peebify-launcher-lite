@@ -21,6 +21,7 @@ pub mod section {
 
     pub type SectionView = crate::common::section::SectionView<Shared>;
 
+    // Stores the target and background frame rates in the shared section for the stub to read.
     pub fn publish_settings(section: &SectionView, target_fps: i32, background_fps: i32) {
         let shared = section.shared();
         shared.target_fps.store(target_fps, Ordering::Relaxed);

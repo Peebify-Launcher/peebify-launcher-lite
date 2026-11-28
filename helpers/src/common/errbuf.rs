@@ -4,12 +4,14 @@
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
+// Empties the shared error buffer by zeroing every byte.
 pub fn clear(buffer: &[AtomicU8]) {
     for byte in buffer {
         byte.store(0, Ordering::Relaxed);
     }
 }
 
+// Stores the message in the buffer, cut on a character boundary and zero-filling the old tail.
 pub fn write(buffer: &[AtomicU8], message: &str) {
     let bytes = message.as_bytes();
     let mut len = bytes.len().min(buffer.len().saturating_sub(1));
@@ -24,6 +26,7 @@ pub fn write(buffer: &[AtomicU8], message: &str) {
     }
 }
 
+// Reads the message back up to its first zero byte, replacing any broken text.
 pub fn read(buffer: &[AtomicU8]) -> String {
     let bytes: Vec<u8> = buffer
         .iter()

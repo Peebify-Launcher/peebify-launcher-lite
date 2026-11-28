@@ -1,9 +1,8 @@
 #![windows_subsystem = "windows"]
 
 // ------------ FPS Unlocker Helper ------------
-// peebify-fps-helper.exe, run as administrator. Starts the game (--game) or waits for it (--attach), waits for its
-// window, then hooks the stub DLL into it so the stub can lift the frame-rate cap. Progress and errors go back to the
-// launcher through shared memory.
+// Runs as administrator: starts or waits for the game, then hooks the stub DLL in so it can lift the frame cap.
+// Progress and errors go back to the launcher through shared memory.
 
 #[cfg(windows)]
 mod helper {
@@ -11,20 +10,13 @@ mod helper {
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM};
-    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Threading::{
         CreateProcessW, OpenProcess, Sleep, PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION,
         STARTUPINFOW,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClassNameW, GetWindowThreadProcessId, PostThreadMessageW, SetWindowsHookExW,
-        UnhookWindowsHookEx, WH_GETMESSAGE,
-    };
 
-    use peebify_helpers::common::process::{
-        find_processes, is_running, visible_windows_of, PinnedLibrary,
-    };
+    use peebify_helpers::common::process::{find_processes_under, game_window_thread, is_running, root_forms, Hook};
     use peebify_helpers::common::wide;
     use peebify_helpers::common::cmdline;
     use peebify_helpers::fps::section::SectionView;
@@ -35,21 +27,14 @@ mod helper {
 
     const PROCESS_TIMEOUT: Duration = Duration::from_secs(6 * 60);
     const WINDOW_TIMEOUT: Duration = Duration::from_secs(240);
-    const ATTACH_TIMEOUT: Duration = Duration::from_secs(20);
     const READY_TIMEOUT: Duration = Duration::from_secs(60);
 
     const POLL: Duration = Duration::from_millis(250);
-    const WM_NULL: u32 = 0;
-
-    type HookProcedure = unsafe extern "system" fn(
-        i32,
-        windows_sys::Win32::Foundation::WPARAM,
-        LPARAM,
-    ) -> windows_sys::Win32::Foundation::LRESULT;
 
     struct Options {
         game: Option<PathBuf>,
         attach: Option<String>,
+        root: Option<PathBuf>,
         game_arguments: Vec<String>,
     }
 
@@ -58,9 +43,11 @@ mod helper {
         pid: u32,
     }
 
+    // Reads the command line into options, failing unless exactly one of game or attach is given.
     fn parse_options() -> Result<Options, String> {
         let mut game = None;
         let mut attach = None;
+        let mut root = None;
         let mut game_arguments = Vec::new();
 
         let mut arguments = std::env::args().skip(1);
@@ -73,6 +60,7 @@ mod helper {
             match argument.as_str() {
                 "--game" => game = Some(PathBuf::from(value()?)),
                 "--attach" => attach = Some(value()?),
+                "--root" => root = Some(PathBuf::from(value()?)),
                 "--" => {
                     game_arguments.extend(arguments);
                     break;
@@ -88,14 +76,17 @@ mod helper {
         Ok(Options {
             game,
             attach,
+            root,
             game_arguments,
         })
     }
 
-    fn wait_for_process(shared: &Shared, name: &str) -> Result<Game, String> {
+    // Waits for the named game process to appear under the given root, giving up on stop or timeout.
+    fn wait_for_process(shared: &Shared, name: &str, root: Option<&Path>) -> Result<Game, String> {
         let deadline = Instant::now() + PROCESS_TIMEOUT;
+        let roots = root.map(root_forms).unwrap_or_default();
         loop {
-            if let Some(&pid) = find_processes(name).first() {
+            if let Some(&pid) = find_processes_under(name, &roots).first() {
                 let handle = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, 0, pid) };
                 if !handle.is_null() {
                     return Ok(Game { handle, pid });
@@ -113,6 +104,7 @@ mod helper {
         }
     }
 
+    // Starts the game from its own folder with its arguments, explaining a refused start in plain words.
     fn start_game(path: &Path, options: &Options) -> Result<Game, String> {
         let game = path.to_string_lossy().to_string();
         let directory = path.parent().ok_or("could not work out the game's folder")?;
@@ -158,23 +150,12 @@ mod helper {
         })
     }
 
-    fn game_window_thread(pid: u32) -> Option<u32> {
-        let windows = visible_windows_of(pid);
-        let is_unity = |window: &HWND| {
-            let mut class = [0u16; 64];
-            let length = unsafe { GetClassNameW(*window, class.as_mut_ptr(), class.len() as i32) };
-            String::from_utf16_lossy(&class[..length.max(0) as usize]) == "UnityWndClass"
-        };
-        let window = *windows.iter().find(|w| is_unity(w)).or(windows.first())?;
-        let mut owner = 0u32;
-        let thread = unsafe { GetWindowThreadProcessId(window, &mut owner) };
-        (thread != 0 && owner == pid).then_some(thread)
-    }
-
+    // Tells whether the launcher has asked the unlocker to stop.
     fn called_off(shared: &Shared) -> bool {
         shared.stop.load(Ordering::Acquire) != STOP_NONE
     }
 
+    // Waits for the game's window and returns the thread that owns it, failing if the game closes first.
     fn wait_for_window(shared: &Shared, process: HANDLE, pid: u32) -> Result<u32, String> {
         let deadline = Instant::now() + WINDOW_TIMEOUT;
         loop {
@@ -193,66 +174,34 @@ mod helper {
         }
     }
 
+    // Returns the path of the stub DLL that sits beside the helper exe.
     fn stub_path() -> Result<PathBuf, String> {
         let exe = std::env::current_exe()
             .map_err(|error| format!("Could not find the unlocker's own folder ({error})."))?;
         Ok(exe.with_file_name(STUB_NAME))
     }
 
+    // Hooks the stub DLL into the game's window thread and waits for the stub to report in.
     fn inject(shared: &Shared, thread: u32, process: HANDLE) -> Result<(), String> {
         if thread == 0 {
             return Err("The game's window closed before the unlocker could attach.".to_string());
         }
         let stub = stub_path()?;
-        let failed =
-            |error: std::io::Error| format!("Could not load {} ({error}).", stub.display());
-        let pinned = PinnedLibrary::open(&stub).map_err(failed)?;
-        let module = pinned.load().map_err(failed)?;
-        let Some(procedure) = (unsafe { GetProcAddress(module, c"WndProc".as_ptr() as *const u8) })
-        else {
-            return Err("The unlocker's stub is missing its hook procedure.".to_string());
-        };
-
-        let procedure = unsafe {
-            std::mem::transmute::<unsafe extern "system" fn() -> isize, HookProcedure>(procedure)
-        };
-        let hook = unsafe { SetWindowsHookExW(WH_GETMESSAGE, Some(procedure), module, thread) };
-        if hook.is_null() {
-            return Err(format!(
-                "Windows would not let the unlocker attach to the game ({}).",
-                std::io::Error::last_os_error()
-            ));
-        }
-
-        shared.status.store(STATUS_INJECTING, Ordering::Release);
-
-        let deadline = Instant::now() + ATTACH_TIMEOUT;
-        let mut attached = false;
-        while !attached {
-            unsafe { PostThreadMessageW(thread, WM_NULL, 0, 0) };
-            unsafe { Sleep(POLL.as_millis() as u32) };
-            attached = matches!(
-                shared.status.load(Ordering::Acquire),
-                STATUS_ATTACHED | STATUS_READY | STATUS_FAILED
-            );
-            if !attached
-                && (Instant::now() >= deadline || !is_running(process) || called_off(shared))
-            {
-                break;
-            }
-        }
-
-        unsafe { UnhookWindowsHookEx(hook) };
-        drop(pinned);
-
-        if !attached {
-            return Err(
-                "The unlocker attached to the game but its code never started running.".to_string(),
-            );
-        }
-        Ok(())
+        Hook { dll: &stub, export: c"WndProc", who: "unlocker" }.attach(
+            thread,
+            process,
+            || shared.status.store(STATUS_INJECTING, Ordering::Release),
+            || {
+                matches!(
+                    shared.status.load(Ordering::Acquire),
+                    STATUS_ATTACHED | STATUS_READY | STATUS_FAILED
+                )
+            },
+            || called_off(shared),
+        )
     }
 
+    // Waits for the stub to find the frame-rate setting, treating a closed game or stop as success.
     fn wait_until_ready(shared: &Shared, process: HANDLE) -> Result<(), String> {
         let deadline = Instant::now() + READY_TIMEOUT;
         loop {
@@ -273,6 +222,7 @@ mod helper {
         }
     }
 
+    // Just starts the game when there is no launcher session to report to.
     fn start_plain(options: &Options) -> i32 {
         let Some(path) = &options.game else {
             return 2;
@@ -286,6 +236,7 @@ mod helper {
         }
     }
 
+    // Runs the unlocker from start or attach through to a ready stub and returns the exit code.
     pub fn main() -> i32 {
         unsafe {
             windows_sys::Win32::System::LibraryLoader::SetDefaultDllDirectories(
@@ -315,7 +266,7 @@ mod helper {
 
         let started = match (&options.game, &options.attach) {
             (Some(path), _) => start_game(path, &options),
-            (_, Some(name)) => wait_for_process(shared, name),
+            (_, Some(name)) => wait_for_process(shared, name, options.root.as_deref()),
             _ => Err("nothing to launch or attach to".to_string()),
         };
         let game = match started {
@@ -343,11 +294,13 @@ mod helper {
     }
 }
 
+// Exits with the code the unlocker run returns.
 #[cfg(windows)]
 fn main() {
     std::process::exit(helper::main());
 }
 
+// Exits with a failure code, since the launch shim only works on Windows.
 #[cfg(not(windows))]
 fn main() {
     std::process::exit(1);

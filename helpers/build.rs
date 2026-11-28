@@ -1,6 +1,6 @@
 // ------------ Helpers Build Script ------------
-// Stamps each helper exe (FPS unlocker, mod loader, launch shim, overlay) with the Peebify icon and version info.
-// The FPS unlocker, mod loader and launch shim ask for administrator rights, the overlay helper runs as a normal user.
+// Stamps each helper exe with the Peebify icon, version info and a manifest that sets its rights and heap.
+// The shader warm gets the segment heap for NVIDIA, its NT-heap build for AMD does not; both export Agility SDK data.
 
 const ADMIN_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
@@ -45,44 +45,142 @@ const OVERLAY_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalon
 </assembly>
 "#;
 
+const WARM_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <!-- Windows 10 / 11 -->
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType>
+    </windowsSettings>
+  </application>
+</assembly>
+"#;
+
+const WARM_NT_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <!-- Windows 10 / 11 -->
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+</assembly>
+"#;
+
 const BINARIES: &[(&str, &str, &str)] = &[
     ("peebify-fps-helper", "Peebify FPS Unlocker", ADMIN_MANIFEST),
     ("peebify-mod-loader", "Peebify Mod Loader", ADMIN_MANIFEST),
     ("peebify-launch-shim", "Peebify Launch Shim", ADMIN_MANIFEST),
     ("peebify-overlay-helper", "Peebify Overlay", OVERLAY_MANIFEST),
+    ("peebify-gpu-tool", "Peebify GPU Tool", ADMIN_MANIFEST),
+    ("peebify-shader-rec", "Peebify Shader Recorder", OVERLAY_MANIFEST),
+    ("peebify-shader-warm", "Peebify Shader Warm", WARM_MANIFEST),
+    ("peebify-shader-warm-nt", "Peebify Shader Warm", WARM_NT_MANIFEST),
 ];
 
+// Writes a path with its backslashes doubled for a resource script.
+fn rc_path(path: &std::path::Path) -> String {
+    path.display().to_string().replace('\\', "\\\\")
+}
+
+// Turns a version into the four comma-separated numbers a version resource takes.
+fn version_numbers(version: &str) -> String {
+    let core = version.split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.').map(|part| part.trim().parse::<u16>().unwrap_or(0));
+    let mut next = || parts.next().unwrap_or(0);
+    format!("{}, {}, {}, 0", next(), next(), next())
+}
+
+// Builds the resource script that embeds the icon, the manifest and the version info block.
+fn resource_script(icon: &std::path::Path, manifest: &std::path::Path, description: &str, version: &str) -> String {
+    let numbers = version_numbers(version);
+    format!(
+        r#"1 ICON "{icon}"
+1 24 "{manifest}"
+1 VERSIONINFO
+FILEVERSION {numbers}
+PRODUCTVERSION {numbers}
+FILEFLAGSMASK 0x3F
+FILEFLAGS 0x0
+FILEOS 0x40004
+FILETYPE 0x1
+FILESUBTYPE 0x0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "Peebify"
+            VALUE "FileDescription", "{description}"
+            VALUE "FileVersion", "{version}"
+            VALUE "LegalCopyright", "Copyright (c) Peebify"
+            VALUE "ProductName", "Peebify Launcher"
+            VALUE "ProductVersion", "{version}"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
+"#,
+        icon = rc_path(icon),
+        manifest = rc_path(manifest),
+    )
+}
+
+// Writes a manifest and resource script for each helper the enabled features build, and links them in.
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=../src-tauri/icons/icon.ico");
+    println!("cargo:rerun-if-changed=../launcher/icons/icon.ico");
     println!("cargo:rerun-if-env-changed=PEEBIFY_VERSION");
     let version = std::env::var("PEEBIFY_VERSION").unwrap_or_else(|_| "0.0.0".into());
     let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let overlay = std::env::var_os("CARGO_FEATURE_OVERLAY_RUNTIME").is_some();
+    let warm = std::env::var_os("CARGO_FEATURE_SHADER_WARM").is_some();
 
+    let icon = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../launcher/icons/icon.ico");
     let msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     for &(binary, description, manifest) in BINARIES {
-        if binary == "peebify-overlay-helper" && !overlay {
+        let warm_binary = binary.starts_with("peebify-shader-warm");
+        if (binary == "peebify-overlay-helper" && !overlay) || (warm_binary && !warm) {
             continue;
         }
         if msvc && manifest == ADMIN_MANIFEST {
             println!("cargo:rustc-link-arg-bin={binary}=/DEPENDENTLOADFLAG:0x800");
         }
-        let mut resources = tauri_winres::WindowsResource::new();
-        resources.set_icon("../src-tauri/icons/icon.ico");
-        resources.set("ProductName", "Peebify Launcher");
-        resources.set("FileDescription", description);
-        resources.set("CompanyName", "Peebify");
-        resources.set("LegalCopyright", "Copyright (c) Peebify");
-        resources.set("ProductVersion", &version);
-        resources.set("FileVersion", &version);
-        resources.set_manifest(manifest);
-
+        if msvc && warm_binary {
+            println!("cargo:rustc-link-arg-bin={binary}=/EXPORT:D3D12SDKVersion,DATA");
+            println!("cargo:rustc-link-arg-bin={binary}=/EXPORT:D3D12SDKPath,DATA");
+        }
+        let manifest_file = out_dir.join(format!("{binary}.manifest"));
+        if let Err(error) = std::fs::write(&manifest_file, manifest) {
+            panic!("failed to write {binary}'s manifest: {error}");
+        }
         let rc = out_dir.join(format!("{binary}.rc"));
-        if let Err(error) = resources.write_resource_file(&rc) {
+        if let Err(error) = std::fs::write(&rc, resource_script(&icon, &manifest_file, description, &version)) {
             panic!("failed to write {binary}'s resources: {error}");
         }
         embed_resource::compile_for(&rc, [binary], embed_resource::NONE)

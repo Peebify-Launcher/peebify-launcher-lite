@@ -1,0 +1,18 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+description = "Peebify build tooling: the release installer, dependency updates, the release signing key and DNA's wallpaper"
+authors = ["Peebify"]
+license = "GPL-3.0-only"
+edition = "2021"
+publish = false
+
+[dependencies]
+base64 = "0.23"
+chrono = { version = "0.4", default-features = false, features = ["now"] }
+ed25519-dalek = "3"
+getrandom = "0.4"
+hex = "0.4"
+memchr = "2"
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"

@@ -1,10 +1,11 @@
 // ------------ Process And File Helpers ------------
-// Finding processes by name, checking they are alive, and "pinned" libraries held open so they cannot be swapped
-// between the checksum and the load. Also a log file opener that refuses links and redirected folders.
+// Finds and checks processes and windows, hooks a pinned library into a game and opens files that refuse links.
+// A pinned library stays open so it cannot be swapped between its checksum and its load.
 
-use std::ffi::OsString;
+use std::ffi::{CStr, OsString};
 use std::fs::File;
 use std::io::{Read, Seek};
+use std::time::{Duration, Instant};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
@@ -12,9 +13,10 @@ use std::path::{Path, PathBuf};
 
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, HANDLE, HMODULE, HWND, INVALID_HANDLE_VALUE, LPARAM, NTSTATUS,
+    CloseHandle, FILETIME, HANDLE, HMODULE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, NTSTATUS, WPARAM,
 };
 use windows_sys::Win32::Security::Cryptography::{BCRYPT_ALG_HANDLE, BCRYPT_SHA256_ALG_HANDLE};
+use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -29,22 +31,32 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LoadLibraryW, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
+use windows_sys::Win32::System::SystemInformation::IMAGE_FILE_MACHINE_UNKNOWN;
 use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, IsWow64Process2, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+    EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible, PostThreadMessageW,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_GETMESSAGE,
 };
 
 use super::wide;
 
 const STILL_ACTIVE: u32 = 259;
+const ATTACH_TIMEOUT: Duration = Duration::from_secs(20);
+const ATTACH_POLL: Duration = Duration::from_millis(250);
+const WM_NULL: u32 = 0;
 
+type HookProcedure = unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT;
+
+// Returns the session the process runs in, or nothing when Windows will not say.
 fn session_of(pid: u32) -> Option<u32> {
     let mut session = 0u32;
     (unsafe { ProcessIdToSessionId(pid, &mut session) } != 0).then_some(session)
 }
 
+// Tells whether another process shares setup's session, counting all when setup's own is unknown.
 fn in_own_session(own: Option<u32>, other: Option<u32>) -> bool {
     match own {
         Some(own) => other == Some(own),
@@ -52,6 +64,7 @@ fn in_own_session(own: Option<u32>, other: Option<u32>) -> bool {
     }
 }
 
+// Lists every running process as its exe name, id and parent id, empty when the snapshot fails.
 pub fn list_processes() -> Vec<(String, u32, u32)> {
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
@@ -78,6 +91,7 @@ pub fn list_processes() -> Vec<(String, u32, u32)> {
     found
 }
 
+// Finds the ids of processes with this exe name, ignoring case, in our own session only.
 pub fn find_processes(name: &str) -> Vec<u32> {
     let own_session = session_of(std::process::id());
     list_processes()
@@ -89,6 +103,54 @@ pub fn find_processes(name: &str) -> Vec<u32> {
         .collect()
 }
 
+// Normalizes a path for comparison: backslashes, lower case, no verbatim prefix or trailing slash.
+fn comparable_path(path: &str) -> String {
+    let path = path.replace('/', "\\").to_lowercase();
+    let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
+    path.trim_end_matches('\\').to_string()
+}
+
+// Tells whether the image path lies strictly inside one of the given root folders.
+pub fn image_inside(image: &str, roots: &[String]) -> bool {
+    let image = comparable_path(image);
+    roots.iter().map(|root| comparable_path(root)).any(|root| {
+        let below = image.strip_prefix(root.as_str()).is_some_and(|rest| rest.len() > 1 && rest.starts_with('\\'));
+        !root.is_empty() && below
+    })
+}
+
+// Returns the root folder as given plus its resolved real path, for matching process images.
+pub fn root_forms(root: &Path) -> Vec<String> {
+    let mut forms = vec![root.to_string_lossy().to_string()];
+    if let Ok(real) = std::fs::canonicalize(root) {
+        forms.push(real.to_string_lossy().to_string());
+    }
+    forms
+}
+
+// Returns the full path of the process's exe, or nothing when it cannot be opened.
+pub fn image_path_of(pid: u32) -> Option<String> {
+    use windows_sys::Win32::System::Threading::QueryFullProcessImageNameW;
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut buffer = vec![0u16; 32_768];
+    let mut size = buffer.len() as u32;
+    let read = unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut size) } != 0;
+    unsafe { CloseHandle(handle) };
+    read.then(|| String::from_utf16_lossy(&buffer[..size as usize]))
+}
+
+// Finds processes with this exe name inside the roots, keeping those whose path cannot be read.
+pub fn find_processes_under(name: &str, roots: &[String]) -> Vec<u32> {
+    find_processes(name)
+        .into_iter()
+        .filter(|&pid| roots.is_empty() || image_path_of(pid).is_none_or(|image| image_inside(&image, roots)))
+        .collect()
+}
+
+// Lists the visible top-level windows that belong to the process.
 pub fn visible_windows_of(pid: u32) -> Vec<HWND> {
     struct Search {
         pid: u32,
@@ -113,12 +175,181 @@ pub fn visible_windows_of(pid: u32) -> Vec<HWND> {
     search.found
 }
 
+pub const UNITY_WINDOW: &str = "UnityWndClass";
+
+pub struct GameWindow {
+    pub thread: u32,
+    pub class: String,
+    pub matched: bool,
+    pub windows: usize,
+}
+
+// Finds the process's Unity game window, or its first visible window when there is none.
+pub fn game_window(pid: u32) -> Option<GameWindow> {
+    window_of_class(pid, UNITY_WINDOW)
+}
+
+// Picks the window with the wanted class, else the first one, telling whether the class matched.
+pub fn pick_window(classes: &[String], wanted: &str) -> Option<(usize, bool)> {
+    match classes.iter().position(|class| class == wanted) {
+        Some(at) => Some((at, true)),
+        None => (!classes.is_empty()).then_some((0, false)),
+    }
+}
+
+// Finds the process's window of the wanted class, falling back to its first visible window.
+pub fn window_of_class(pid: u32, wanted: &str) -> Option<GameWindow> {
+    let windows = visible_windows_of(pid);
+    let classes: Vec<String> = windows
+        .iter()
+        .map(|window| {
+            let mut class = [0u16; 64];
+            let length = unsafe { GetClassNameW(*window, class.as_mut_ptr(), class.len() as i32) };
+            String::from_utf16_lossy(&class[..length.max(0) as usize])
+        })
+        .collect();
+    let (at, matched) = pick_window(&classes, wanted)?;
+    let mut owner = 0u32;
+    let thread = unsafe { GetWindowThreadProcessId(windows[at], &mut owner) };
+    (thread != 0 && owner == pid).then(|| GameWindow {
+        thread,
+        class: classes[at].clone(),
+        matched,
+        windows: windows.len(),
+    })
+}
+
+// Returns the thread that owns the game's window, or nothing when it has no window yet.
+pub fn game_window_thread(pid: u32) -> Option<u32> {
+    game_window(pid).map(|window| window.thread)
+}
+
+// Tells whether this process runs as administrator.
+pub fn is_elevated() -> bool {
+    process_elevated(unsafe { GetCurrentProcess() }) == Some(true)
+}
+
+// Tells whether the process runs elevated, or nothing when its token cannot be read.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn process_elevated(process: HANDLE) -> Option<bool> {
+    let mut token: HANDLE = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+        return None;
+    }
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut size = 0u32;
+    let read = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            &mut elevation as *mut TOKEN_ELEVATION as *mut std::ffi::c_void,
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut size,
+        )
+    };
+    unsafe { CloseHandle(token) };
+    (read != 0).then_some(elevation.TokenIsElevated != 0)
+}
+
+// Tells whether the process is a 32-bit one running under WOW64, or nothing on failure.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn is_wow64(process: HANDLE) -> Option<bool> {
+    let (mut machine, mut native) = (0u16, 0u16);
+    let read = unsafe { IsWow64Process2(process, &mut machine, &mut native) };
+    (read != 0).then_some(machine != IMAGE_FILE_MACHINE_UNKNOWN)
+}
+
+// Returns this process user's SID as text, or nothing when it cannot be read.
+pub fn user_sid() -> Option<String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{TokenUser, TOKEN_USER};
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u64; 64];
+    let mut size = 0u32;
+    let read = unsafe {
+        GetTokenInformation(token, TokenUser, buffer.as_mut_ptr().cast(), (buffer.len() * 8) as u32, &mut size)
+    };
+    unsafe { CloseHandle(token) };
+    if read == 0 {
+        return None;
+    }
+    let sid = unsafe { (*(buffer.as_ptr() as *const TOKEN_USER)).User.Sid };
+    let mut text: *mut u16 = std::ptr::null_mut();
+    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 || text.is_null() {
+        return None;
+    }
+    let len = (0..).take_while(|i| unsafe { *text.add(*i) } != 0).count();
+    let sid = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
+    unsafe { LocalFree(text.cast()) };
+    Some(sid)
+}
+
+pub struct Hook<'a> {
+    pub dll: &'a Path,
+    pub export: &'a CStr,
+    pub who: &'a str,
+}
+
+impl Hook<'_> {
+    // Hooks the pinned library into the game's window thread and waits until its code reports in.
+    pub fn attach(
+        &self,
+        thread: u32,
+        process: HANDLE,
+        hooked: impl FnOnce(),
+        attached: impl Fn() -> bool,
+        called_off: impl Fn() -> bool,
+    ) -> Result<(), String> {
+        let who = self.who;
+        let failed = |error: std::io::Error| format!("Could not load {} ({error}).", self.dll.display());
+        let pinned = PinnedLibrary::open(self.dll).map_err(failed)?;
+        let module = pinned.load().map_err(failed)?;
+        let Some(procedure) = (unsafe { GetProcAddress(module, self.export.as_ptr() as *const u8) }) else {
+            return Err(format!("The {who} is missing its hook procedure."));
+        };
+        let procedure = unsafe { std::mem::transmute::<RawExport, HookProcedure>(procedure) };
+        let hook = unsafe { SetWindowsHookExW(WH_GETMESSAGE, Some(procedure), module, thread) };
+        if hook.is_null() {
+            return Err(format!(
+                "Windows would not let the {who} attach to the game ({}).",
+                std::io::Error::last_os_error()
+            ));
+        }
+        hooked();
+
+        let deadline = Instant::now() + ATTACH_TIMEOUT;
+        let mut ready = false;
+        while !ready {
+            unsafe { PostThreadMessageW(thread, WM_NULL, 0, 0) };
+            std::thread::sleep(ATTACH_POLL);
+            ready = attached();
+            if !ready && (Instant::now() >= deadline || !is_running(process) || called_off()) {
+                break;
+            }
+        }
+        unsafe { UnhookWindowsHookEx(hook) };
+        drop(pinned);
+        if ready {
+            Ok(())
+        } else {
+            Err(format!("The {who} attached to the game but its code never started running."))
+        }
+    }
+}
+
+// Tells whether the process has not exited yet.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn is_running(process: HANDLE) -> bool {
     let mut code = 0u32;
     unsafe { GetExitCodeProcess(process, &mut code) != 0 && code == STILL_ACTIVE }
 }
 
+// Tells whether a process with this id is still running.
 pub fn process_alive(pid: u32) -> bool {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
@@ -129,12 +360,37 @@ pub fn process_alive(pid: u32) -> bool {
     alive
 }
 
+// Returns when the process was created, as file time ticks, or nothing when unknown.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn process_created(process: HANDLE) -> Option<u64> {
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    let read = unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) };
+    let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+    (read != 0 && ticks != 0).then_some(ticks)
+}
+
+// Tells whether the process is still running and is the same one, by its creation time.
+pub fn alive_since(pid: u32, created: u64) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    let alive = is_running(handle) && (created == 0 || process_created(handle) == Some(created));
+    unsafe { CloseHandle(handle) };
+    alive
+}
+
 pub struct PinnedLibrary {
     file: File,
     path: PathBuf,
 }
 
 impl PinnedLibrary {
+    // Opens the library and holds it so no one can change it, recording its real final path.
     pub fn open(path: &Path) -> std::io::Result<PinnedLibrary> {
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -147,10 +403,12 @@ impl PinnedLibrary {
         Ok(PinnedLibrary { file, path })
     }
 
+    // Returns the real path the pinned library was opened at.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
+    // Hashes the whole pinned file with SHA-256 through Windows' own crypto library.
     pub fn sha256(&self) -> std::io::Result<[u8; 32]> {
         let mut file = &self.file;
         file.rewind()?;
@@ -179,6 +437,7 @@ impl PinnedLibrary {
         Ok(digest)
     }
 
+    // Loads the pinned library by its real path and returns its module handle.
     pub fn load(&self) -> std::io::Result<HMODULE> {
         let path: Vec<u16> = self
             .path
@@ -194,6 +453,7 @@ impl PinnedLibrary {
     }
 }
 
+// Reads the file's attributes and link count through its open handle.
 fn handle_info(file: &File) -> std::io::Result<BY_HANDLE_FILE_INFORMATION> {
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
@@ -202,6 +462,7 @@ fn handle_info(file: &File) -> std::io::Result<BY_HANDLE_FILE_INFORMATION> {
     Ok(info)
 }
 
+// Normalizes a path for comparison, dropping verbatim prefixes, trailing slashes and case.
 fn path_key(path: &Path) -> String {
     let text = path.to_string_lossy().replace('/', "\\");
     let text = match text.strip_prefix(r"\\?\UNC\") {
@@ -211,11 +472,13 @@ fn path_key(path: &Path) -> String {
     text.trim_end_matches('\\').to_lowercase()
 }
 
-pub fn create_log_file(path: &Path) -> std::io::Result<File> {
+// Opens the file's folder and fails when the folder is a link or resolves elsewhere.
+fn checked_folder(path: &Path) -> std::io::Result<(File, PathBuf, OsString)> {
     let redirected = || std::io::Error::other("its folder is a link or does not match its path");
     let name = path
         .file_name()
-        .ok_or_else(|| std::io::Error::other("it has no file name"))?;
+        .ok_or_else(|| std::io::Error::other("it has no file name"))?
+        .to_os_string();
     let path = std::path::absolute(path)?;
     let parent = path
         .parent()
@@ -233,23 +496,43 @@ pub fn create_log_file(path: &Path) -> std::io::Result<File> {
     {
         return Err(redirected());
     }
+    Ok((folder, folder_path, name))
+}
 
+// Opens or creates the file for reading and writing, refusing links and redirected folders.
+pub fn open_unlinked(path: &Path) -> std::io::Result<File> {
+    let (folder, folder_path, name) = checked_folder(path)?;
     let file = std::fs::OpenOptions::new()
+        .read(true)
         .write(true)
         .create(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(folder_path.join(name))?;
+        .open(folder_path.join(&name))?;
     let info = handle_info(&file)?;
     if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
         || info.nNumberOfLinks != 1
-        || path_key(&final_path(&file)?) != path_key(&folder_path.join(name))
+        || path_key(&final_path(&file)?) != path_key(&folder_path.join(&name))
     {
         return Err(std::io::Error::other("it is a link to another file"));
     }
-    file.set_len(0)?;
     drop(folder);
     Ok(file)
+}
+
+// Opens the log file safely like other unlinked files and empties it.
+pub fn create_log_file(path: &Path) -> std::io::Result<File> {
+    let file = open_unlinked(path)?;
+    file.set_len(0)?;
+    Ok(file)
+}
+
+// Renames the file inside its folder, refusing when the folder is a link or redirected.
+pub fn rename_unlinked(path: &Path, new_name: &std::ffi::OsStr) -> std::io::Result<()> {
+    let (folder, folder_path, name) = checked_folder(path)?;
+    std::fs::rename(folder_path.join(name), folder_path.join(new_name))?;
+    drop(folder);
+    Ok(())
 }
 
 type BCryptHashFn = unsafe extern "system" fn(
@@ -263,6 +546,7 @@ type BCryptHashFn = unsafe extern "system" fn(
 ) -> NTSTATUS;
 type RawExport = unsafe extern "system" fn() -> isize;
 
+// Loads BCryptHash from the system's own bcrypt library.
 fn bcrypt_hash() -> std::io::Result<BCryptHashFn> {
     let name = wide("bcrypt.dll");
     let module = unsafe {
@@ -280,6 +564,7 @@ fn bcrypt_hash() -> std::io::Result<BCryptHashFn> {
     Ok(unsafe { std::mem::transmute::<RawExport, BCryptHashFn>(export) })
 }
 
+// Returns the real path Windows has for the open file, trying drive, volume and device names.
 fn final_path(file: &File) -> std::io::Result<PathBuf> {
     let path = match final_name(file, VOLUME_NAME_DOS) {
         Ok(path) => without_verbatim_prefix(&path),
@@ -294,6 +579,7 @@ fn final_path(file: &File) -> std::io::Result<PathBuf> {
     Ok(PathBuf::from(OsString::from_wide(&path)))
 }
 
+// Asks Windows for the open file's final path in the given volume form, growing the buffer as needed.
 fn final_name(file: &File, volume: u32) -> std::io::Result<Vec<u16>> {
     let handle = file.as_raw_handle() as HANDLE;
     let mut buffer = vec![0u16; 512];
@@ -317,6 +603,7 @@ fn final_name(file: &File, volume: u32) -> std::io::Result<Vec<u16>> {
     }
 }
 
+// Drops the verbatim prefix from a drive or network path when the short form still fits.
 fn without_verbatim_prefix(path: &[u16]) -> Vec<u16> {
     const MAX_PATH: usize = 260;
     let utf16 = |text: &str| -> Vec<u16> { text.encode_utf16().collect() };
@@ -338,6 +625,23 @@ fn without_verbatim_prefix(path: &[u16]) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_is_only_the_same_one_while_its_creation_time_matches() {
+        let created = process_created(unsafe { GetCurrentProcess() }).expect("a process has a creation time");
+        let pid = std::process::id();
+        assert!(alive_since(pid, created));
+        assert!(!alive_since(pid, created + 1), "the pid was reused by another process");
+        assert!(alive_since(pid, 0), "an unknown creation time falls back to the pid");
+        assert!(!alive_since(0, created));
+    }
+
+    #[test]
+    fn this_64_bit_test_runs_outside_wow64_and_its_elevation_is_read() {
+        let own = unsafe { GetCurrentProcess() };
+        assert_eq!(is_wow64(own), Some(false));
+        assert_eq!(process_elevated(own), Some(is_elevated()));
+    }
 
     fn scratch(test: &str) -> PathBuf {
         let folder =
@@ -496,6 +800,47 @@ mod tests {
     }
 
     #[test]
+    fn an_unlinked_open_keeps_what_the_file_holds_and_refuses_links_and_junctioned_folders() {
+        use std::io::Write;
+        let folder = scratch("unlinked");
+        let path = folder.join("recording.pack");
+        std::fs::write(&path, b"kept").unwrap();
+        let mut file = open_unlinked(&path).unwrap();
+        let mut held = Vec::new();
+        file.read_to_end(&mut held).unwrap();
+        assert_eq!(held, b"kept");
+        file.write_all(b" and more").unwrap();
+        drop(file);
+        assert_eq!(std::fs::read(&path).unwrap(), b"kept and more");
+        assert!(open_unlinked(&folder.join("new.pack")).unwrap().metadata().unwrap().len() == 0);
+
+        let target = folder.join("protected.dll");
+        std::fs::write(&target, b"keep me").unwrap();
+        std::fs::hard_link(&target, folder.join("linked.pack")).unwrap();
+        assert!(open_unlinked(&folder.join("linked.pack")).is_err());
+        assert!(rename_unlinked(&path, std::ffi::OsStr::new("recording.pack.bad")).is_ok());
+        assert_eq!(std::fs::read(folder.join("recording.pack.bad")).unwrap(), b"kept and more");
+
+        let real = folder.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("recording.pack"), b"keep me").unwrap();
+        let junction = folder.join("shaders");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&real)
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if made {
+            assert!(open_unlinked(&junction.join("recording.pack")).is_err());
+            let moved = rename_unlinked(&junction.join("recording.pack"), std::ffi::OsStr::new("recording.pack.bad"));
+            assert!(moved.is_err());
+            assert_eq!(std::fs::read(real.join("recording.pack")).unwrap(), b"keep me");
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
     fn session_filter_keeps_only_matching_sessions() {
         assert!(in_own_session(Some(1), Some(1)));
         assert!(!in_own_session(Some(1), Some(0)));
@@ -524,5 +869,22 @@ mod tests {
         );
         let long = format!(r"\\?\C:\{}\a.dll", "x".repeat(300));
         assert_eq!(without_verbatim_prefix(&utf16(&long)), utf16(&long));
+    }
+
+    #[test]
+    fn only_a_game_exe_inside_the_install_folder_counts() {
+        let roots = vec![r"D:\Games\Genshin Impact\".to_string(), "e:/real/genshin".to_string()];
+        assert!(image_inside(r"D:\Games\Genshin Impact\GenshinImpact.exe", &roots));
+        assert!(image_inside(r"\\?\d:\games\genshin impact\sub\GenshinImpact.exe", &roots));
+        assert!(image_inside(r"E:\Real\Genshin\GenshinImpact.exe", &roots));
+        assert!(!image_inside(r"D:\Games\Genshin Impact Old\GenshinImpact.exe", &roots));
+        assert!(!image_inside(r"C:\Other\GenshinImpact.exe", &roots));
+        assert!(!image_inside(r"D:\Games\Genshin Impact", &roots));
+        assert!(!image_inside(r"C:\a.exe", &[String::new()]));
+        let own = std::env::current_exe().unwrap();
+        let folder = own.parent().unwrap();
+        let name = own.file_name().unwrap().to_string_lossy().to_string();
+        assert!(find_processes_under(&name, &root_forms(folder)).contains(&std::process::id()));
+        assert!(!find_processes_under(&name, &[r"C:\Nowhere\At\All".to_string()]).contains(&std::process::id()));
     }
 }

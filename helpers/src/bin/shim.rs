@@ -47,6 +47,7 @@ mod shim {
     struct Log(Option<File>);
 
     impl Log {
+        // Writes one line to the log file and flushes it, doing nothing when there is no log.
         fn line(&mut self, text: &str) {
             if let Some(file) = self.0.as_mut() {
                 let _ = writeln!(file, "{text}");
@@ -58,6 +59,7 @@ mod shim {
     struct Owned(HANDLE);
 
     impl Drop for Owned {
+        // Closes the wake event.
         fn drop(&mut self) {
             if !self.0.is_null() {
                 unsafe { CloseHandle(self.0) };
@@ -65,6 +67,7 @@ mod shim {
         }
     }
 
+    // Reads the command line into stand-in or front-end options, naming the first missing value.
     fn parse_options(arguments: &[String]) -> Result<Options, String> {
         let (mut parent, mut game, mut log) = (None, None, None);
         let (mut launcher, mut client, mut ready_log, mut ready_line, mut button) = (None, None, None, None, None);
@@ -113,6 +116,7 @@ mod shim {
         })
     }
 
+    // Turns the last Windows error into a message, explaining folder-not-found errors in plain words.
     fn start_error(what: &str) -> String {
         let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
         match cmdline::describe_start_error(code as u32) {
@@ -121,6 +125,7 @@ mod shim {
         }
     }
 
+    // Returns the folder holding the path as a wide string, failing when it has none.
     fn folder_of(path: &Path) -> Result<Vec<u16>, String> {
         let folder = path
             .parent()
@@ -128,6 +133,7 @@ mod shim {
         Ok(wide(&folder.to_string_lossy()))
     }
 
+    // Creates a job that ends its processes when the shim closes, or nothing if Windows refuses.
     fn kill_on_close_job() -> Option<Owned> {
         let job = Owned(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) });
         if job.0.is_null() {
@@ -147,6 +153,7 @@ mod shim {
         (set != 0).then_some(job)
     }
 
+    // Starts the stand-in launcher exe suspended so it never runs, returning its process handle.
     fn start_stand_in(path: &Path) -> Result<Owned, String> {
         let image = path.to_string_lossy().to_string();
         let application = wide(&image);
@@ -176,6 +183,7 @@ mod shim {
         Ok(Owned(process.hProcess))
     }
 
+    // Starts the game as the stand-in's child, retrying without job breakaway when that is denied.
     fn start_game(game: &Path, arguments: &[String], parent: HANDLE) -> Result<Owned, String> {
         let image = game.to_string_lossy().to_string();
         let application = wide(&image);
@@ -249,6 +257,7 @@ mod shim {
         outcome
     }
 
+    // Starts the stand-in and the game, waits for the game to close and returns its exit code.
     fn run_stand_in(parent: &Path, game_path: &Path, arguments: &[String], log: &mut Log) -> i32 {
         let job = kill_on_close_job();
         if job.is_none() {
@@ -286,6 +295,7 @@ mod shim {
         code as i32
     }
 
+    // Reads the options, opens the log and runs the stand-in or front-end mode, returning the exit code.
     pub fn main() -> i32 {
         let arguments: Vec<String> = std::env::args().skip(1).collect();
         let options = match parse_options(&arguments) {
@@ -308,11 +318,13 @@ mod shim {
     }
 }
 
+// Runs the launch shim and exits with its result code.
 #[cfg(windows)]
 fn main() {
     std::process::exit(shim::main());
 }
 
+// Exits with a failure code, since the launch shim only works on Windows.
 #[cfg(not(windows))]
 fn main() {
     std::process::exit(1);

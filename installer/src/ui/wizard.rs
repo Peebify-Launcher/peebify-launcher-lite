@@ -1,7 +1,6 @@
 // ------------ Install Wizard ------------
-// The install window: Welcome, Options (folder, shortcut, Visual C++ runtime, launch afterwards), Progress, then Done,
-// a warnings page or Failed with Retry. The chosen folder is checked in the background and the install itself runs on
-// a worker thread. Screens switch instantly.
+// The install window: Welcome, Preferences, Progress, then Done, a warnings page or Failed with Retry.
+// The chosen folder is checked on a background thread and the install itself runs on a worker thread.
 
 use std::path::PathBuf;
 
@@ -14,6 +13,7 @@ use crate::paths;
 use crate::payload::Payload;
 use crate::ui;
 
+// Opens the setup window for the given payload and returns its exit code.
 pub fn run(payload: Payload) -> eframe::Result<i32> {
     ui::run_window("Peebify Launcher Setup", ui::WINDOW, move |ctx, outcome| {
         Box::new(WizardApp::new(ctx, payload, outcome))
@@ -60,7 +60,6 @@ struct WizardApp {
     copied: ui::Copied,
     launched_at: Option<std::time::Instant>,
     stay_open: bool,
-    webview2_missing: bool,
     registered: Option<PathBuf>,
     target_check: Option<(String, std::time::Instant, TargetCheck)>,
     target_job: Option<(String, std::sync::mpsc::Receiver<TargetCheck>)>,
@@ -78,10 +77,12 @@ struct TargetCheck {
 }
 
 impl TargetCheck {
+    // Tells whether the folder is refused or its drive lacks the space needed.
     fn blocks_install(&self) -> bool {
         self.refusal.is_some() || self.free.is_some_and(|free| free < self.needed)
     }
 
+    // Returns the not enough space message, or nothing when the drive has room.
     fn short_of_space(&self) -> Option<String> {
         match self.free {
             Some(free) if free < self.needed => Some(format!(
@@ -93,6 +94,7 @@ impl TargetCheck {
         }
     }
 
+    // Returns the needed and free size line, or nothing for a refused folder or unknown free space.
     fn size_line(&self) -> Option<String> {
         if self.refusal.is_some() {
             return None;
@@ -102,6 +104,7 @@ impl TargetCheck {
     }
 }
 
+// Checks a typed install folder for refusals, free space, an old install and a copy elsewhere.
 fn compute_target_check(
     current: &str,
     estimated_size_kb: u64,
@@ -146,6 +149,7 @@ fn compute_target_check(
     }
 }
 
+// Tells whether the last check was made for this exact path and allows the install.
 fn install_allowed(
     check: Option<&(String, std::time::Instant, TargetCheck)>,
     current: &str,
@@ -153,6 +157,7 @@ fn install_allowed(
     check.is_some_and(|(seen, _, check)| seen == current && !check.blocks_install())
 }
 
+// Returns the deepest folder of the path that exists, so the folder picker can start there.
 fn existing_ancestor(path: &str) -> Option<PathBuf> {
     if path.is_empty() {
         return None;
@@ -170,16 +175,19 @@ const AUTO_CLOSE: std::time::Duration = std::time::Duration::from_secs(3);
 const REPLACING_NOTICE: &str =
     "Seems an install already exists! We'll replace only the files needed for this version.";
 
+// Trims spaces and the quotes Copy as path adds from a typed folder.
 fn clean_target(raw: &str) -> String {
     raw.trim().trim_matches('"').trim().to_string()
 }
 
+// Returns the registered install folder when it is still allowed, otherwise the default one.
 fn initial_install_dir(registered: Option<PathBuf>) -> PathBuf {
     registered
         .filter(|dir| paths::validate_install_dir(dir).is_ok())
         .unwrap_or_else(consts::default_install_dir)
 }
 
+// Builds the note that the launcher is already installed elsewhere and stays there.
 fn elsewhere_notice(registered: &std::path::Path) -> String {
     format!(
         "{} is already installed in {}. Installing here leaves that copy in place. \
@@ -190,6 +198,7 @@ fn elsewhere_notice(registered: &std::path::Path) -> String {
     )
 }
 
+// Adds a truncated folder path that shows in full on hover.
 fn path_line(ui_: &mut egui::Ui, path: &str) {
     ui_.add(
         egui::Label::new(RichText::new(path).size(ui::text::MD).color(ui::tx(0.80))).truncate(),
@@ -198,6 +207,7 @@ fn path_line(ui_: &mut egui::Ui, path: &str) {
 }
 
 impl WizardApp {
+    // Sets up the wizard on the Welcome page with the defaults and the registered install folder.
     fn new(
         ctx: &egui::Context,
         payload: Payload,
@@ -228,7 +238,6 @@ impl WizardApp {
             copied: ui::Copied::default(),
             launched_at: None,
             stay_open: false,
-            webview2_missing: false,
             registered,
             target_check: None,
             target_job: None,
@@ -238,6 +247,7 @@ impl WizardApp {
         }
     }
 
+    // Returns the screen to show, telling Done apart into success, warnings or failure.
     fn screen(&self) -> Screen {
         match self.page {
             Page::Welcome => Screen::Welcome,
@@ -249,10 +259,12 @@ impl WizardApp {
         }
     }
 
+    // Tells whether Enter was pressed while no text field has focus.
     fn enter_pressed(ui_: &egui::Ui) -> bool {
         ui_.input(|i| i.key_pressed(egui::Key::Enter)) && ui_.memory(|m| m.focused().is_none())
     }
 
+    // Tells whether the launcher is running, asking Windows at most every two seconds.
     fn launcher_running(&mut self) -> bool {
         let stale = self
             .running_checked_at
@@ -266,10 +278,12 @@ impl WizardApp {
         self.launcher_running
     }
 
+    // Returns the typed install folder with spaces and quotes trimmed.
     fn target_path(&self) -> String {
         clean_target(&self.install_dir)
     }
 
+    // Collects a finished folder check and starts a new one when the path changed or the last is old.
     fn poll_target_check(&mut self, ctx: &egui::Context) {
         let received = self.target_job.as_ref().map(|(_, rx)| rx.try_recv());
         match received {
@@ -313,10 +327,12 @@ impl WizardApp {
         }
     }
 
+    // Tells whether Install may be pressed for the folder as typed now.
     fn install_ready(&self) -> bool {
         install_allowed(self.target_check.as_ref(), &self.target_path())
     }
 
+    // Returns the folder check to show, keeping an outdated one briefly to avoid flicker.
     fn shown_check(&self) -> Option<&TargetCheck> {
         let (seen, _, check) = self.target_check.as_ref()?;
         let recent = self
@@ -325,6 +341,7 @@ impl WizardApp {
         (seen == &self.target_path() || recent).then_some(check)
     }
 
+    // Starts the install on a worker thread with the chosen options and moves to Progress.
     fn start_install(&mut self) {
         let payload = self.payload.clone();
         let opts = InstallOptions {
@@ -346,6 +363,7 @@ impl WizardApp {
         }));
     }
 
+    // Clears the last run's result, cancel state and folder checks before another try.
     fn reset_run(&mut self) {
         self.error = None;
         self.committed = false;
@@ -357,6 +375,7 @@ impl WizardApp {
         self.target_stale_since = None;
     }
 
+    // Takes the engine's events, collecting warnings and moving to Welcome or Failed as they say.
     fn drain_events(&mut self) {
         while let Some(event) = ui::next_event(&mut self.rx, &mut self.pacer) {
             match event {
@@ -365,10 +384,7 @@ impl WizardApp {
                     self.committed = true;
                     self.cancelling = false;
                 }
-                EngineEvent::Finished => {
-                    self.webview2_missing = !crate::prereqs::webview2::is_installed();
-                    self.pacer.finish();
-                }
+                EngineEvent::Finished => self.pacer.finish(),
                 EngineEvent::Cancelled => {
                     self.outcome.set(crate::exit::CANCELLED);
                     self.reset_run();
@@ -384,6 +400,7 @@ impl WizardApp {
         }
     }
 
+    // Checks the folder again right away and reinstalls, or goes back to Preferences when refused.
     fn retry(&mut self) {
         self.reset_run();
         let path = self.target_path();
@@ -403,10 +420,12 @@ impl WizardApp {
 }
 
 impl eframe::App for WizardApp {
+    // Gives the window's clear color so the glass background shows through.
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         ui::clear_color()
     }
 
+    // Draws the current screen with its rail and mood, and keeps the window open while installing.
     fn ui(&mut self, root: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = &root.ctx().clone();
         self.chrome.apply();
@@ -429,7 +448,7 @@ impl eframe::App for WizardApp {
                 ctx.request_repaint_after(std::time::Duration::from_secs(1));
             }
             Page::Done => {
-                if self.error.is_none() && !self.webview2_missing {
+                if self.error.is_none() {
                     self.start_launcher_once();
                 }
             }
@@ -490,6 +509,7 @@ impl eframe::App for WizardApp {
 }
 
 impl WizardApp {
+    // Draws the Welcome page with its notices, the target folder and the Install and Customize buttons.
     fn page_welcome(&mut self, ui_: &mut egui::Ui) {
         ui::page_title(ui_, 16.0, "Setup", 29.0);
 
@@ -573,6 +593,7 @@ impl WizardApp {
         }
     }
 
+    // Draws the Preferences page with the folder field, Browse, the option boxes and Install.
     fn page_options(&mut self, ui_: &mut egui::Ui, frame: &eframe::Frame) {
         ui::page_title(ui_, 8.0, "Preferences", 22.0);
 
@@ -653,6 +674,7 @@ impl WizardApp {
         }
     }
 
+    // Shows what the folder check found under the field, from refusals to replace notices.
     fn target_feedback(&mut self, ui_: &mut egui::Ui) {
         let Some(check) = self.shown_check() else {
             ui::caption(ui_, CHECKING_FOLDER, ui::tx(0.56));
@@ -704,6 +726,7 @@ impl WizardApp {
         }
     }
 
+    // Draws the progress page with the paced bar and a Cancel button until the install commits.
     fn page_progress(&mut self, ui_: &mut egui::Ui) {
         ui::page_title(ui_, 14.0, "Installing", 25.0);
         let percent = self.pacer.percent();
@@ -742,6 +765,7 @@ impl WizardApp {
         }
     }
 
+    // Draws the finished page with Launch or a closing countdown and an Open folder button.
     fn page_done(&mut self, ui_: &mut egui::Ui, ctx: &egui::Context) {
         ui::page_title(ui_, 16.0, "All set", 32.0);
         let launched = self.launched_at.is_some();
@@ -767,7 +791,7 @@ impl WizardApp {
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
-        let can_launch = !launched && !self.webview2_missing;
+        let can_launch = !launched;
         let label = match countdown {
             Some(left) => format!("Close ({})", (left.as_secs() + 1).min(AUTO_CLOSE.as_secs())),
             None if can_launch => "Launch".to_string(),
@@ -811,24 +835,22 @@ impl WizardApp {
         }
     }
 
+    // Draws the installed with errors page, listing warnings with Finish, Open folder and Open log.
     fn page_warnings(&mut self, ui_: &mut egui::Ui, ctx: &egui::Context) {
         ui::page_title(ui_, 12.0, "Installed, but with errors", 28.0);
         let warnings = self.warnings.clone();
-        let webview2_missing = self.webview2_missing;
         ui_.scope(|g| {
             g.add_space(20.0);
             ui::warnings_card(g, &warnings, 200.0);
-            if !webview2_missing {
-                g.add_space(16.0);
-                ui::paragraph(
-                    g,
-                    "Nothing here stops the launcher from running, so feel free to ignore and \
-                     gamble away.",
-                    ui::text::BASE,
-                    ui::tx(0.62),
-                    330.0,
-                );
-            }
+            g.add_space(16.0);
+            ui::paragraph(
+                g,
+                "Nothing here stops the launcher from running, so feel free to ignore and \
+                 gamble away.",
+                ui::text::BASE,
+                ui::tx(0.62),
+                330.0,
+            );
         });
 
         let mut close = false;
@@ -857,6 +879,7 @@ impl WizardApp {
         }
     }
 
+    // Starts the installed launcher once when asked to, turning a failure into a warning.
     fn start_launcher_once(&mut self) {
         if !self.launch_after || self.launched_at.is_some() {
             return;
@@ -872,6 +895,7 @@ impl WizardApp {
         }
     }
 
+    // Returns the time left before the window closes itself, or nothing when it should stay open.
     fn auto_close_remaining(&self) -> Option<std::time::Duration> {
         if !self.warnings.is_empty() || self.stay_open {
             return None;
@@ -880,6 +904,7 @@ impl WizardApp {
         Some(AUTO_CLOSE.saturating_sub(started.elapsed()))
     }
 
+    // Draws the failure page, adding a repair note when rollback failed, and handles Retry or Close.
     fn page_failed(&mut self, ui_: &mut egui::Ui, ctx: &egui::Context) {
         let err = self.error.clone().unwrap_or_default();
         let note = err.contains(crate::install::ROLLBACK_FAILED).then_some(

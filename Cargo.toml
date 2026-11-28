@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["src-tauri", "installer", "helpers", "src-tauri/src/transfer"]
+members = ["launcher", "installer", "helpers", "helpers/recorder", "launcher/src/transfer", "launcher/src/ui", "xtask"]
 
 [profile.release]
 panic = "abort"
@@ -65,4 +65,7 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.crc-catalog]
+opt-level = 3
+
+[profile.release.package.peebify-shader-recorder]
 opt-level = 3

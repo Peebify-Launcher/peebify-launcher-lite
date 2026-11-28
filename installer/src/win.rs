@@ -1,6 +1,6 @@
 // ------------ Windows Helpers ------------
 // Windows plumbing for install and uninstall: Start menu and desktop shortcuts, the Installed apps entry, the
-// start with Windows Run key, closing running Peebify processes, message boxes, elevation and disk space.
+// start with Windows Run key, closing Peebify processes, message boxes, elevation, disk space and the disk cleanup setting.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::{Interface, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, E_OUTOFMEMORY, HWND, LPARAM, LRESULT,
-    WAIT_OBJECT_0, WPARAM,
+    WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::Graphics::Dwm::{
@@ -51,16 +51,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MB_OK, MB_YESNO, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE,
     WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_NCDESTROY, WM_PAINT,
 };
-use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE};
+use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY};
 use winreg::RegKey;
 
 use crate::consts;
 use crate::ilog::ilog;
 
+// Limits DLL loading to System32 so planted DLLs beside setup are ignored, telling whether it worked.
 pub fn restrict_dll_search() -> bool {
     unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) }.is_ok()
 }
 
+// Tells whether setup runs elevated, answering no when the token cannot be read.
 pub fn is_elevated() -> bool {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
@@ -84,6 +86,7 @@ pub fn is_elevated() -> bool {
     }
 }
 
+// Returns the System32 folder, falling back to the usual Windows path.
 pub fn system32_dir() -> PathBuf {
     std::env::var_os("SystemRoot")
         .map(PathBuf::from)
@@ -91,6 +94,7 @@ pub fn system32_dir() -> PathBuf {
         .join("System32")
 }
 
+// Creates a fresh, uniquely named folder under the temp folder for one run.
 pub fn create_run_dir(prefix: &str) -> Result<PathBuf, String> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let nanos = SystemTime::now()
@@ -106,22 +110,27 @@ pub fn create_run_dir(prefix: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+// Shows a Windows message box with the given style and returns the button pressed.
 fn message_box(title: &str, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     unsafe { MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(title), style) }
 }
 
+// Shows an error message box with an OK button.
 pub fn message_box_error(title: &str, text: &str) {
     message_box(title, text, MB_OK | MB_ICONERROR);
 }
 
+// Shows an information message box with an OK button.
 pub fn message_box_info(title: &str, text: &str) {
     message_box(title, text, MB_OK | MB_ICONINFORMATION);
 }
 
+// Shows a warning box with Yes and No and tells whether Yes was pressed.
 pub fn message_box_yes_no(title: &str, text: &str) -> bool {
     message_box(title, text, MB_YESNO | MB_ICONWARNING) == IDYES
 }
 
+// Returns the path of a Windows known folder, or nothing when it cannot be resolved.
 fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
     unsafe {
         let pw = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
@@ -131,14 +140,17 @@ fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
     }
 }
 
+// Returns the user's desktop folder.
 pub fn desktop_dir() -> Option<PathBuf> {
     known_folder(&FOLDERID_Desktop)
 }
 
+// Returns the user's Start menu Programs folder.
 pub fn start_menu_programs_dir() -> Option<PathBuf> {
     known_folder(&FOLDERID_Programs)
 }
 
+// Returns the user's personal folders, such as Documents and Downloads, that setup must never take.
 pub fn user_known_folders() -> Vec<PathBuf> {
     [
         FOLDERID_Desktop,
@@ -155,6 +167,7 @@ pub fn user_known_folders() -> Vec<PathBuf> {
     .collect()
 }
 
+// Stamps the launcher's app id on a shortcut so the taskbar groups it with the running launcher.
 unsafe fn set_shortcut_app_id(link: &IShellLinkW) -> windows::core::Result<()> {
     let store: IPropertyStore = link.cast()?;
 
@@ -175,6 +188,7 @@ unsafe fn set_shortcut_app_id(link: &IShellLinkW) -> windows::core::Result<()> {
     store.Commit()
 }
 
+// Creates a shortcut file pointing at the target with its icon, folder and description.
 pub fn create_shortcut(
     lnk_path: &Path,
     target: &Path,
@@ -203,6 +217,7 @@ pub fn create_shortcut(
     }
 }
 
+// Removes the launcher's Start menu and desktop shortcuts, ignoring ones already gone.
 pub fn remove_shortcuts() {
     for dir in [start_menu_programs_dir(), desktop_dir()]
         .into_iter()
@@ -212,6 +227,7 @@ pub fn remove_shortcuts() {
     }
 }
 
+// Writes the Installed apps entry with version, size, icon and the uninstall commands.
 pub fn write_uninstall_entry(
     install_dir: &Path,
     version: &str,
@@ -256,11 +272,13 @@ pub fn write_uninstall_entry(
     Ok(())
 }
 
+// Removes the Installed apps entry.
 pub fn delete_uninstall_entry() {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let _ = hkcu.delete_subkey_all(consts::UNINSTALL_KEY);
 }
 
+// Removes the launcher's notification registration, logging only real failures.
 pub fn delete_app_user_model_id() {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let key = format!(r"Software\Classes\AppUserModelId\{}", consts::APP_IDENTIFIER);
@@ -272,6 +290,7 @@ pub fn delete_app_user_model_id() {
     }
 }
 
+// Returns the registered install folder when the launcher exe is still in it.
 pub fn registered_install_location() -> Option<PathBuf> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let key = hkcu
@@ -282,6 +301,7 @@ pub fn registered_install_location() -> Option<PathBuf> {
     path.join(consts::MAIN_BINARY).exists().then_some(path)
 }
 
+// Points an existing start with Windows entry at the new exe, adding nothing when none is set.
 pub fn fix_run_key(new_exe: &Path) {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let Ok(key) = hkcu.open_subkey_with_flags(consts::RUN_KEY, KEY_READ | KEY_SET_VALUE) else {
@@ -296,12 +316,14 @@ pub fn fix_run_key(new_exe: &Path) {
     }
 }
 
+// Returns the Windows session a process runs in, or nothing when it cannot be read.
 fn session_of(pid: u32) -> Option<u32> {
     let mut session = 0u32;
     unsafe { ProcessIdToSessionId(pid, &mut session) }.ok()?;
     Some(session)
 }
 
+// Tells whether another process shares setup's session, counting all when setup's own is unknown.
 fn in_own_session(own: Option<u32>, other: Option<u32>) -> bool {
     match own {
         Some(own) => other == Some(own),
@@ -309,6 +331,7 @@ fn in_own_session(own: Option<u32>, other: Option<u32>) -> bool {
     }
 }
 
+// Lists the pids of processes with this exe name in setup's own session, leaving setup out.
 pub fn pids_by_exe_name(exe_name: &str) -> Vec<u32> {
     let own_session = session_of(std::process::id());
     let mut pids = Vec::new();
@@ -345,7 +368,8 @@ pub fn pids_by_exe_name(exe_name: &str) -> Vec<u32> {
     pids
 }
 
-fn wait_for_pid_exit(pid: u32, timeout: Duration) -> bool {
+// Waits up to the timeout for a process to exit, telling true when it is gone or cannot be opened.
+pub fn wait_for_pid_exit(pid: u32, timeout: Duration) -> bool {
     unsafe {
         let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
             return true;
@@ -356,6 +380,7 @@ fn wait_for_pid_exit(pid: u32, timeout: Duration) -> bool {
     }
 }
 
+// Posts a close message to every window owned by the given processes.
 fn post_close_to_windows(pids: &[u32]) {
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
         let pids = unsafe { &*(lparam.0 as *const Vec<u32>) };
@@ -376,6 +401,7 @@ fn post_close_to_windows(pids: &[u32]) {
     }
 }
 
+// Lists the visible top-level windows that belong to a process.
 fn visible_windows_of(pid: u32) -> Vec<HWND> {
     struct Search {
         pid: u32,
@@ -407,6 +433,7 @@ fn visible_windows_of(pid: u32) -> Vec<HWND> {
     search.found
 }
 
+// Tells whether Windows animations are on, assuming yes when the setting cannot be read.
 pub fn animations_enabled() -> bool {
     let mut enabled = windows::core::BOOL(1);
     let queried = unsafe {
@@ -420,6 +447,7 @@ pub fn animations_enabled() -> bool {
     queried.is_err() || enabled.as_bool()
 }
 
+// Rounds setup's own windows, tints their border and stops repaints while dragging.
 pub fn style_own_windows() -> bool {
     let found = visible_windows_of(std::process::id());
     unsafe {
@@ -446,6 +474,7 @@ pub fn style_own_windows() -> bool {
 
 const DRAG_SUBCLASS_ID: usize = 0x5045_4542;
 
+// Skips custom painting while a window is being moved and repaints it once the move ends.
 unsafe extern "system" fn drag_subclass(
     hwnd: HWND,
     msg: u32,
@@ -471,6 +500,7 @@ unsafe extern "system" fn drag_subclass(
     DefSubclassProc(hwnd, msg, wparam, lparam)
 }
 
+// Returns the full exe path of a running process, or nothing when it cannot be opened.
 fn process_image_path(pid: u32) -> Option<PathBuf> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
@@ -487,6 +517,7 @@ fn process_image_path(pid: u32) -> Option<PathBuf> {
 
 const QUIT_FOR_UPDATE_FLAG: &str = "--quit-for-update";
 
+// Runs each launcher exe with the quit-for-update flag and waits within the budget, never when elevated.
 fn request_cooperative_quit(pids: &[u32], budget: Duration) {
     if is_elevated() {
         ilog!("close: setup is elevated, so it will not run the launcher to ask it to quit");
@@ -530,6 +561,7 @@ fn request_cooperative_quit(pids: &[u32], budget: Duration) {
     }
 }
 
+// Ends a process forcibly, doing nothing when it cannot be opened.
 fn terminate_pid(pid: u32) {
     unsafe {
         if let Ok(handle) = OpenProcess(PROCESS_TERMINATE, false, pid) {
@@ -539,6 +571,7 @@ fn terminate_pid(pid: u32) {
     }
 }
 
+// Closes every process with this name, asking politely first and forcing it after the grace time.
 pub fn close_all_by_name(exe_name: &str, graceful: Duration, force_wait: Duration) -> bool {
     let pids = pids_by_exe_name(exe_name);
     if pids.is_empty() {
@@ -557,6 +590,7 @@ pub fn close_all_by_name(exe_name: &str, graceful: Duration, force_wait: Duratio
     wait_until_gone(exe_name, force_wait)
 }
 
+// Lists the pids of processes with this exe name whose exe lies inside the given folder.
 pub fn pids_by_exe_name_under(exe_name: &str, root: &Path) -> Vec<u32> {
     pids_by_exe_name(exe_name)
         .into_iter()
@@ -567,6 +601,7 @@ pub fn pids_by_exe_name_under(exe_name: &str, root: &Path) -> Vec<u32> {
         .collect()
 }
 
+// Closes the given processes politely, forces any that stay and tells whether all are gone.
 pub fn close_pids(pids: &[u32], graceful: Duration, force_wait: Duration) -> bool {
     if pids.is_empty() {
         return true;
@@ -588,6 +623,7 @@ pub fn close_pids(pids: &[u32], graceful: Duration, force_wait: Duration) -> boo
         .all(|pid| wait_for_pid_exit(*pid, deadline.saturating_duration_since(Instant::now())))
 }
 
+// Tells whether a file is held open or mapped by another process.
 pub fn file_in_use(path: &Path) -> bool {
     const ERROR_SHARING_VIOLATION: i32 = 32;
     const ERROR_USER_MAPPED_FILE: i32 = 1224;
@@ -600,7 +636,8 @@ pub fn file_in_use(path: &Path) -> bool {
     }
 }
 
-fn wait_until_gone(exe_name: &str, timeout: Duration) -> bool {
+// Waits up to the timeout for every process with this name to exit, telling whether they did.
+pub fn wait_until_gone(exe_name: &str, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     let mut unwaitable: Option<u32> = None;
     loop {
@@ -621,7 +658,8 @@ fn wait_until_gone(exe_name: &str, timeout: Duration) -> bool {
     }
 }
 
-pub fn run_elevated_and_wait(exe: &Path, args: &str) -> Result<u32, String> {
+// Runs an exe elevated through UAC and returns its exit code, or nothing on a timeout.
+pub fn run_elevated(exe: &Path, args: &str, timeout: Duration) -> Result<Option<u32>, String> {
     let verb = HSTRING::from("runas");
     let file = HSTRING::from(exe.as_os_str());
     let params = HSTRING::from(args);
@@ -644,17 +682,27 @@ pub fn run_elevated_and_wait(exe: &Path, args: &str) -> Result<u32, String> {
         if info.hProcess.is_invalid() {
             return Err("elevated process handle unavailable".into());
         }
-        WaitForSingleObject(info.hProcess, INFINITE);
+        let wait = timeout.as_millis().min(INFINITE as u128) as u32;
+        let waited = WaitForSingleObject(info.hProcess, wait);
+        if waited != WAIT_OBJECT_0 {
+            let failed = (waited != WAIT_TIMEOUT).then(|| GetLastError().0);
+            let _ = CloseHandle(info.hProcess);
+            return match failed {
+                Some(code) => Err(format!("could not wait for the elevated process (error {code})")),
+                None => Ok(None),
+            };
+        }
         let mut code = 0u32;
         let _ = GetExitCodeProcess(info.hProcess, &mut code);
         let _ = CloseHandle(info.hProcess);
-        Ok(code)
+        Ok(Some(code))
     }
 }
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 
+// Starts a program detached from setup's console in the given folder.
 pub fn spawn_detached(program: &Path, args: &[&str], cwd: Option<&Path>) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new(program);
@@ -667,6 +715,7 @@ pub fn spawn_detached(program: &Path, args: &[&str], cwd: Option<&Path>) -> Resu
         .map_err(|e| format!("spawn {}: {e}", program.display()))
 }
 
+// Reads the major, minor and build numbers from a file's version info, or nothing when it has none.
 pub fn file_version(path: &Path) -> Option<(u32, u32, u32)> {
     let wide = HSTRING::from(path.as_os_str());
     unsafe {
@@ -706,6 +755,7 @@ pub fn file_version(path: &Path) -> Option<(u32, u32, u32)> {
     }
 }
 
+// Returns the free bytes on the drive of the folder or its nearest existing parent.
 pub fn free_space_bytes(dir: &Path) -> Option<u64> {
     let mut probe = dir;
     loop {
@@ -725,6 +775,7 @@ pub fn free_space_bytes(dir: &Path) -> Option<u64> {
 pub struct SingleInstance(windows::Win32::Foundation::HANDLE);
 
 impl Drop for SingleInstance {
+    // Closes the event handle.
     fn drop(&mut self) {
         unsafe {
             let _ = CloseHandle(self.0);
@@ -732,6 +783,7 @@ impl Drop for SingleInstance {
     }
 }
 
+// Claims the setup mutex, returning nothing when another setup window already holds it.
 pub fn claim_single_instance() -> Option<SingleInstance> {
     unsafe {
         let name = HSTRING::from(r"Local\PeebifyLauncherSetup");
@@ -744,6 +796,7 @@ pub fn claim_single_instance() -> Option<SingleInstance> {
     }
 }
 
+// Opens the folder in File Explorer.
 pub fn open_folder(dir: &Path) {
     let verb = HSTRING::from("open");
     let file = HSTRING::from(dir.as_os_str());
@@ -759,6 +812,53 @@ pub fn open_folder(dir: &Path) {
     }
 }
 
+// ------------ Launcher Handoff ------------
+// The update splash waits for the launcher's window before it closes, so nothing blinks off in between: the launcher
+// says through a named event when it is on screen.
+pub const LAUNCHER_SHOWN_EVENT: &str = r"Local\PeebifyLauncherShown";
+
+pub struct NamedEvent(windows::Win32::Foundation::HANDLE);
+
+impl NamedEvent {
+    // Opens the named event and clears it, so only a later signal from the launcher counts.
+    pub fn unset(name: &str) -> Option<Self> {
+        use windows::Win32::System::Threading::{CreateEventW, ResetEvent};
+        let name = HSTRING::from(name);
+        unsafe {
+            let handle = CreateEventW(None, true, false, PCWSTR(name.as_ptr())).ok()?;
+            let _ = ResetEvent(handle);
+            Some(Self(handle))
+        }
+    }
+
+    #[cfg(test)]
+    pub fn signal(name: &str) -> Option<Self> {
+        use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+        let name = HSTRING::from(name);
+        unsafe {
+            let handle = CreateEventW(None, true, false, PCWSTR(name.as_ptr())).ok()?;
+            let event = Self(handle);
+            SetEvent(event.0).ok()?;
+            Some(event)
+        }
+    }
+
+    // Tells whether the launcher has signalled that its window is on screen.
+    pub fn is_set(&self) -> bool {
+        unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
+    }
+}
+
+impl Drop for NamedEvent {
+    // Closes the event handle.
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+// Runs a file operation up to the given number of attempts, waiting between tries.
 pub fn retry<T>(
     attempts: u32,
     delay: Duration,
@@ -779,6 +879,7 @@ pub fn retry<T>(
     }
 }
 
+// Retries a removal for about two seconds, treating an already missing file as done.
 pub fn remove_quietly(mut op: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
     retry(8, Duration::from_millis(250), || match op() {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
@@ -786,77 +887,77 @@ pub fn remove_quietly(mut op: impl FnMut() -> std::io::Result<()>) -> std::io::R
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// ------------ Disk Cleanup Setting ------------
+// Uninstall has the GPU tool put back the disk cleanup setting it saved as PeebifyAutorun, elevated, when that value is
+// there; a silent uninstall does it only when already elevated, as nobody may be there to answer UAC.
+const CLEANUP_HANDLER_KEY: &str =
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches\D3D Shader Cache";
+const CLEANUP_SAVED_VALUE: &str = "PeebifyAutorun";
+const GPU_TOOL_NAME: &str = "peebify-gpu-tool.exe";
+const GPU_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 
-    #[test]
-    fn only_processes_in_our_session_count() {
-        assert!(in_own_session(Some(1), Some(1)));
-        assert!(!in_own_session(Some(1), Some(2)));
-        assert!(!in_own_session(Some(1), None));
-        assert!(in_own_session(None, Some(2)));
-        assert!(in_own_session(None, None));
-    }
-
-    #[test]
-    fn file_in_use_sees_a_held_file_only() {
-        use std::os::windows::fs::OpenOptionsExt;
-        let dir = create_run_dir("peebify-win-test").unwrap();
-        let path = dir.join("hook.dll");
-        assert!(!file_in_use(&path));
-        std::fs::write(&path, b"MZ").unwrap();
-        assert!(!file_in_use(&path));
-        let hold = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(windows::Win32::Storage::FileSystem::FILE_SHARE_READ.0)
-            .open(&path)
-            .unwrap();
-        assert!(file_in_use(&path));
-        drop(hold);
-        assert!(!file_in_use(&path));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn mapped_image_counts_as_in_use() {
-        use windows::Win32::Foundation::FreeLibrary;
-        use windows::Win32::System::LibraryLoader::{
-            LoadLibraryExW, LOAD_LIBRARY_AS_IMAGE_RESOURCE,
-        };
-        let dir = create_run_dir("peebify-win-test").unwrap();
-        let path = dir.join("hook.dll");
-        std::fs::copy(system32_dir().join("version.dll"), &path).unwrap();
-        let module = unsafe {
-            LoadLibraryExW(
-                &HSTRING::from(path.as_os_str()),
-                None,
-                LOAD_LIBRARY_AS_IMAGE_RESOURCE,
-            )
-        }
-        .unwrap();
-        assert!(file_in_use(&path));
-        unsafe { FreeLibrary(module) }.unwrap();
-        assert!(!file_in_use(&path));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn file_version_reads_a_system_dll() {
-        let (major, _, _) = file_version(&system32_dir().join("kernel32.dll")).expect("version");
-        assert!(major >= 6);
-        assert!(file_version(&system32_dir().join("no-such-file.dll")).is_none());
-    }
-
-    #[test]
-    fn own_process_session_and_image_path_resolve() {
-        let pid = std::process::id();
-        assert!(session_of(pid).is_some());
-        let image = process_image_path(pid).expect("image path");
-        let expected = std::env::current_exe().unwrap();
-        assert!(image
-            .file_name()
-            .unwrap()
-            .eq_ignore_ascii_case(expected.file_name().unwrap()));
-    }
+// Reads the disk cleanup setting saved before Peebify changed it, or nothing when none was saved.
+fn saved_cleanup_setting() -> Option<u32> {
+    RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(CLEANUP_HANDLER_KEY, KEY_READ | KEY_WOW64_64KEY)
+        .ok()?
+        .get_value::<u32, _>(CLEANUP_SAVED_VALUE)
+        .ok()
 }
+
+// Returns the GPU tool to run for putting the setting back, or nothing when it should not run.
+fn cleanup_restore_tool(
+    saved: Option<u32>,
+    silent: bool,
+    elevated: bool,
+    install_dir: &Path,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    saved?;
+    if silent && !elevated {
+        return None;
+    }
+    let tool = install_dir.join(consts::RESOURCES_DIR_NAME).join(GPU_TOOL_NAME);
+    exists(&tool).then_some(tool)
+}
+
+// Puts back Windows' disk cleanup setting through the elevated GPU tool when it was changed.
+pub fn restore_disk_cleanup(install_dir: &Path, silent: bool) {
+    let saved = saved_cleanup_setting();
+    let elevated = is_elevated();
+    let Some(tool) = cleanup_restore_tool(saved, silent, elevated, install_dir, Path::is_file) else {
+        if saved.is_some() && silent && !elevated {
+            ilog!("uninstall: silent and not elevated, so Windows' disk cleanup setting is left as it is");
+        } else if saved.is_some() {
+            ilog!("uninstall: Windows' disk cleanup setting was changed, but {GPU_TOOL_NAME} is missing, so it stays");
+        }
+        return;
+    };
+    let run_dir = match create_run_dir("peebify-gpu-tool") {
+        Ok(dir) => dir,
+        Err(e) => {
+            ilog!("uninstall: Windows' disk cleanup setting stays changed ({e})");
+            return;
+        }
+    };
+    let result = run_dir.join("result.json");
+    let args = format!("--d3dscache-cleanup allow --result \"{}\"", result.display());
+    ilog!("uninstall: putting Windows' disk cleanup setting back (elevated)");
+    match run_elevated(&tool, &args, GPU_TOOL_TIMEOUT) {
+        Ok(Some(0)) => ilog!("uninstall: Windows' disk cleanup setting put back"),
+        Ok(None) => ilog!(
+            "uninstall: the GPU tool did not finish within {GPU_TOOL_TIMEOUT:?}; it is left running elevated, so {} and \
+             the files it holds may stay behind",
+            tool.display()
+        ),
+        Ok(Some(code)) => ilog!(
+            "uninstall: the GPU tool could not put Windows' disk cleanup setting back (exit {code}): {}",
+            std::fs::read_to_string(&result).unwrap_or_default().trim()
+        ),
+        Err(e) => ilog!("uninstall: Windows' disk cleanup setting stays changed ({e})"),
+    }
+    let _ = std::fs::remove_dir_all(&run_dir);
+}
+
+#[cfg(test)]
+mod tests;

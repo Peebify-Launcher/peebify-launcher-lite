@@ -9,6 +9,7 @@ use crate::common::errbuf;
 pub const SECTION_NAME: &str = "Local\\Peebify.Overlay.v1";
 pub const SIGNAL_TO_LAUNCHER: &str = "Local\\Peebify.Overlay.v1.Up";
 pub const SIGNAL_TO_HELPER: &str = "Local\\Peebify.Overlay.v1.Down";
+pub const DRAWER_TITLE: &str = "Peebify Overlay";
 
 pub const SECTION_SIZE: usize = 16384;
 pub const MAGIC: u32 = u32::from_le_bytes(*b"POVL");
@@ -73,6 +74,7 @@ const _: () = {
 };
 
 impl OverlayShared {
+    // Clears bindings, counters and status, then stamps the magic last so readers see a whole section.
     pub fn initialize(&self) {
         self.status.store(STATUS_IDLE, Ordering::Relaxed);
         self.sample_seq.store(0, Ordering::Relaxed);
@@ -92,6 +94,7 @@ impl OverlayShared {
         self.magic.store(MAGIC, Ordering::Release);
     }
 
+    // Clears what the last helper left for a new session, keeping bindings and press counters.
     pub fn reset_session(&self) {
         self.stop.store(0, Ordering::Relaxed);
         self.status.store(STATUS_IDLE, Ordering::Relaxed);
@@ -103,24 +106,29 @@ impl OverlayShared {
         self.magic.store(MAGIC, Ordering::Release);
     }
 
+    // Tells whether the section was set up by a helper of this same layout version.
     pub fn is_valid(&self) -> bool {
         self.magic.load(Ordering::Acquire) == MAGIC
             && self.layout_version.load(Ordering::Relaxed) == LAYOUT_VERSION
     }
 
+    // Empties the error message.
     pub fn clear_error(&self) {
         errbuf::clear(&self.error);
     }
 
+    // Records the error message and marks the helper as failed.
     pub fn fail(&self, message: &str) {
         self.set_error(message);
         self.status.store(STATUS_FAILED, Ordering::Release);
     }
 
+    // Records an error message without changing the helper status.
     pub fn set_error(&self, message: &str) {
         errbuf::write(&self.error, message);
     }
 
+    // Reads the error message the other side wrote.
     pub fn error_message(&self) -> String {
         errbuf::read(&self.error)
     }
@@ -130,6 +138,7 @@ impl OverlayShared {
 impl crate::common::section::Layout for OverlayShared {
     const NAME: &'static str = SECTION_NAME;
     const SIZE: usize = SECTION_SIZE;
+    // Prepares a freshly mapped section the same way as OverlayShared's own initialize.
     fn initialize(&self) {
         OverlayShared::initialize(self);
     }

@@ -1,0 +1,125 @@
+[package]
+name = "peebify-launcher"
+version = "5.3.2"
+description = "Peebify Launcher (native Windows UI, Rust backend)"
+authors = ["Peebify"]
+license = "GPL-3.0-only"
+edition = "2021"
+publish = false
+
+[package.metadata.peebify]
+build-type = "stable"
+
+[lib]
+name = "peebify_launcher_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+embed-resource = "3"
+sha2 = "0.11"
+
+[dependencies]
+rfd = { version = "0.18", default-features = false, features = ["common-controls-v6"] }
+raw-window-handle = "0.6"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "time",
+    "sync",
+    "io-util",
+    "fs",
+    "process",
+    "net"
+] }
+parking_lot = "0.13"
+futures = "0.3"
+log = "0.4"
+chrono = "0.4"
+url = "2"
+open = { version = "5", features = ["shellexecute-on-windows"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy", "stream", "json", "gzip", "http2"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+bytes = "1"
+flate2 = "1"
+deflate64 = "0.1"
+zstd = { version = "0.14", default-features = false }
+regex-lite = "0.1"
+uuid = { version = "1", features = ["v4"] }
+md-5 = "0.11"
+aes = "0.9"
+cbc = "0.2"
+sha2 = "0.11"
+base64 = "0.23"
+semver = "1"
+ed25519-dalek = "3"
+hex = "0.4"
+p384 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+peebify-helpers = { path = "../helpers", default-features = false }
+peebify-transfer = { path = "src/transfer" }
+peebify-ui = { path = "src/ui" }
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.62"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_System_Power",
+    "Win32_System_SystemInformation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_DataExchange",
+    "Win32_System_JobObjects",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_Security",
+    "Win32_System_Registry",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_HiDpi",
+] }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_System_Com",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Media_MediaFoundation",
+    "Win32_Media_Audio",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_System_Performance",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Graphics",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "Data_Xml_Dom",
+    "Foundation",
+    "UI_Notifications",
+] }
+winreg = "0.56"
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "hooks"] }
+
+[dev-dependencies]
+crc32fast = "1"
+dirs = "7"

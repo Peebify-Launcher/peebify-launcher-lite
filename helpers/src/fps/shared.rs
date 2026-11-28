@@ -64,6 +64,7 @@ const _: () = {
 };
 
 impl Shared {
+    // Resets the run state and error, then stamps the magic last so readers see a whole section.
     pub fn initialize(&self) {
         self.game_pid.store(0, Ordering::Relaxed);
         self.stop.store(STOP_NONE, Ordering::Release);
@@ -77,28 +78,34 @@ impl Shared {
         self.magic.store(MAGIC, Ordering::Release);
     }
 
+    // Tells whether the section was set up by a helper of this same layout version.
     pub fn is_valid(&self) -> bool {
         self.magic.load(Ordering::Acquire) == MAGIC
             && self.layout_version.load(Ordering::Relaxed) == LAYOUT_VERSION
     }
 
+    // Tells whether the section is valid and the launcher has published a usable target FPS.
     pub fn is_configured(&self) -> bool {
         self.is_valid() && self.target_fps.load(Ordering::Relaxed) >= MIN_FPS
     }
 
+    // Empties the error message.
     pub fn clear_error(&self) {
         errbuf::clear(&self.error);
     }
 
+    // Writes an error message and marks the session failed.
     pub fn fail(&self, message: &str) {
         errbuf::write(&self.error, message);
         self.status.store(STATUS_FAILED, Ordering::Release);
     }
 
+    // Reads the error message the other side wrote.
     pub fn error_message(&self) -> String {
         errbuf::read(&self.error)
     }
 
+    // Returns the FPS to hold now, using the background value when unfocused and one is set.
     pub fn effective_fps(&self, foreground: bool) -> i32 {
         let background = self.background_fps.load(Ordering::Relaxed);
         let target = if foreground || background <= 0 {
@@ -110,6 +117,7 @@ impl Shared {
     }
 }
 
+// Hashes the game exe's PE header values into a nonzero key for the saved scan hint.
 pub fn fingerprint(time_date_stamp: u32, check_sum: u32, size_of_image: u32) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for value in [time_date_stamp, check_sum, size_of_image] {
@@ -123,6 +131,7 @@ pub fn fingerprint(time_date_stamp: u32, check_sum: u32, size_of_image: u32) -> 
 impl crate::common::section::Layout for Shared {
     const NAME: &'static str = SECTION_NAME;
     const SIZE: usize = SECTION_SIZE;
+    // Prepares a freshly mapped section the same way as Shared's own initialize.
     fn initialize(&self) {
         Shared::initialize(self);
     }

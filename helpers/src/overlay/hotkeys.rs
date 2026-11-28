@@ -22,6 +22,7 @@ pub struct Registrations {
 }
 
 impl Default for Registrations {
+    // Starts with nothing registered and a generation that forces the first sync to register.
     fn default() -> Self {
         Self {
             registered: [false; HOTKEY_COUNT],
@@ -32,6 +33,7 @@ impl Default for Registrations {
 }
 
 impl Registrations {
+    // Registers or releases the hotkeys to match the bindings and whether they should be held.
     pub fn sync(&mut self, shared: &OverlayShared) {
         let reason = release_reason(
             shared.hotkey_suspend.load(Ordering::Acquire) != 0,
@@ -87,6 +89,7 @@ impl Registrations {
         shared.hotkey_registered.store(bits, Ordering::Release);
     }
 
+    // Releases every hotkey this helper currently holds with Windows.
     pub fn unregister_all(&mut self) {
         for index in 0..HOTKEY_COUNT {
             if self.registered[index] {
@@ -96,11 +99,13 @@ impl Registrations {
         }
     }
 
+    // Tells whether any hotkey is currently registered.
     pub fn any_registered(&self) -> bool {
         self.registered.iter().any(|r| *r)
     }
 }
 
+// Returns why the hotkeys should be let go right now, or none when they should be held.
 fn release_reason(capturing: bool, game_in_front: bool) -> Option<&'static str> {
     if capturing {
         Some("hotkeys suspended while the overlay captures a binding")
@@ -111,6 +116,7 @@ fn release_reason(capturing: bool, game_in_front: bool) -> Option<&'static str> 
     }
 }
 
+// Formats a binding like the settings show it, such as Ctrl+Alt+P.
 fn accelerator_label(vk: u32, mods: u32) -> String {
     const NAMES: [(u32, &str); 4] = [
         (0x0002, "Ctrl"),
@@ -127,6 +133,7 @@ fn accelerator_label(vk: u32, mods: u32) -> String {
     parts.join("+")
 }
 
+// Returns the readable name of a virtual key, or its number for keys without one.
 fn key_name(vk: u32) -> String {
     match vk {
         0x70..=0x87 => format!("F{}", vk - 0x6F),
@@ -149,6 +156,7 @@ fn key_name(vk: u32) -> String {
     }
 }
 
+// Handles waiting messages, bumping the press counter per hotkey and telling if any fired.
 pub fn pump(shared: &OverlayShared) -> bool {
     let mut fired = false;
     let mut message: MSG = unsafe { core::mem::zeroed() };
@@ -170,6 +178,7 @@ pub fn pump(shared: &OverlayShared) -> bool {
     fired
 }
 
+// Lets the launcher bring its own window to the front, when its pid is known.
 pub fn allow_foreground(launcher_pid: u32) {
     use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
     if launcher_pid != 0 {

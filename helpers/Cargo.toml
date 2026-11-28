@@ -1,7 +1,7 @@
 [package]
 name = "peebify-helpers"
 version = "0.1.0"
-description = "Peebify helper processes — FPS unlocker (injector + stub DLL), mod loader, overlay hotkeys, launch shim"
+description = "Peebify helper processes — FPS unlocker (injector + stub DLL), mod loader, overlay hotkeys, launch shim, shader warm"
 authors = ["Peebify"]
 license = "GPL-3.0-only"
 edition = "2021"
@@ -28,31 +28,57 @@ required-features = ["launch-shim"]
 test = false
 
 [[bin]]
+name = "peebify-gpu-tool"
+path = "src/bin/gpu.rs"
+test = false
+
+[[bin]]
+name = "peebify-shader-rec"
+path = "src/bin/rec.rs"
+
+[[bin]]
+name = "peebify-shader-warm"
+path = "src/bin/warm/main.rs"
+required-features = ["shader-warm"]
+test = false
+
+[[bin]]
+name = "peebify-shader-warm-nt"
+path = "src/bin/warm/nt.rs"
+required-features = ["shader-warm"]
+test = false
+
+[[bin]]
 name = "peebify-overlay-helper"
 path = "src/bin/overlay.rs"
 required-features = ["overlay-runtime"]
 test = false
 
 [features]
-default = ["overlay-runtime", "launch-shim"]
-stub = ["dep:memchr"]
+default = ["overlay-runtime", "shader-warm", "launch-shim"]
+stub = []
 overlay-runtime = []
+shader-warm = ["dep:windows"]
 launch-shim = ["dep:windows"]
 
 [dependencies]
-memchr = { version = "2", optional = true }
+sha1 = "0.11"
+memchr = "2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
@@ -63,10 +89,16 @@ windows-sys = { version = "0.61", features = [
 ] }
 windows = { version = "0.62", optional = true, features = [
     "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_Threading",
     "Win32_UI_Accessibility",
 ] }
 
 [build-dependencies]
-tauri-winres = "0.3"
 embed-resource = "3"

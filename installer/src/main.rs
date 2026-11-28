@@ -2,8 +2,7 @@
 
 // ------------ Installer Entry Point ------------
 // One exe does all the setup jobs. No arguments opens the install window, /S installs silently, /uninstall removes
-// the launcher (from a temp copy of itself so it can delete its own folder), and inspect is the build check that
-// scripts/build-installer.js runs on the packed setup.
+// the launcher from a temp copy of itself, /UPDATE and /STAGE install and prepare launcher updates, inspect checks a build.
 
 mod consts;
 mod ilog;
@@ -14,6 +13,7 @@ mod payload;
 mod prereqs;
 mod swap;
 mod ui;
+mod update;
 mod win;
 
 use std::path::{Path, PathBuf};
@@ -43,6 +43,9 @@ const KNOWN_FLAGS: &[&str] = &[
     "no-desktop-shortcut",
     "launch",
     "vcredist",
+    "update",
+    "stage",
+    "no-relaunch",
     "help",
     "?",
 ];
@@ -51,12 +54,14 @@ const KNOWN_OPTIONS: &[&str] = &[
     "install-dir",
     "dir",
     "file",
+    "pid",
 ];
 
 const USAGE_MODES: &[(&str, &str)] = &[
     ("(no arguments)", "Install with the setup window."),
     ("/S", "Install silently to the default location."),
     ("/uninstall", "Remove Peebify Launcher."),
+    ("/UPDATE", "Update an existing install in place."),
 ];
 
 const USAGE_OPTIONS: &[(&str, &str)] = &[
@@ -66,6 +71,8 @@ const USAGE_OPTIONS: &[(&str, &str)] = &[
     ("--vcredist", "Also install the Visual C++ runtime if it is missing."),
     ("--remove-data", "Also remove settings and launcher data (uninstall)."),
     ("--remove-games", "Also remove installed game files (uninstall)."),
+    ("--pid <id>", "Wait for this process to exit before updating."),
+    ("--no-relaunch", "Do not start the launcher after an update."),
 ];
 
 const USAGE_EXIT_CODES: &[(&str, &str)] = &[
@@ -77,6 +84,7 @@ const USAGE_EXIT_CODES: &[(&str, &str)] = &[
     ("64", "bad usage"),
 ];
 
+// Builds the help text, laid out in columns for a console or in stacked lines for a message box.
 fn usage(console: bool) -> String {
     let mut text = String::from("Peebify Launcher Setup\n");
     let mut section = |title: Option<&str>, rows: &[(&str, &str)]| {
@@ -109,6 +117,7 @@ fn usage(console: bool) -> String {
     text
 }
 
+// Checks the arguments, runs the setup job they ask for and exits with its code.
 fn main() {
     let dll_search_restricted = win::restrict_dll_search();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -147,6 +156,12 @@ fn main() {
     } else if flag(&args, "second-stage") {
         uninstall_main(&args, silent)
     } else {
+        if flag(&args, "stage") {
+            exit_with(update::stage_main(&args));
+        }
+        if flag(&args, "update") {
+            exit_with(update::main(&args, silent));
+        }
         let Some(_instance) = win::claim_single_instance() else {
             ilog!("another copy of setup is already running");
             if !silent {
@@ -168,11 +183,13 @@ fn main() {
     exit_with(code);
 }
 
+// Logs the exit code and ends the process with it.
 fn exit_with(code: i32) -> ! {
     ilog!("---- peebify-installer exit: {code}");
     std::process::exit(code);
 }
 
+// Checks every argument is a known flag or an option followed by a value, naming the first bad one.
 fn validate_args(args: &[String]) -> Result<(), String> {
     let mut i = 0;
     if args.first().map(String::as_str) == Some("inspect") {
@@ -198,6 +215,7 @@ fn validate_args(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+// Turns an engine result into the process exit code, logging failures and cancels.
 fn engine_exit_code(result: Result<(), EngineError>, context: &str) -> i32 {
     match result {
         Ok(()) => exit::OK,
@@ -212,6 +230,7 @@ fn engine_exit_code(result: Result<(), EngineError>, context: &str) -> i32 {
     }
 }
 
+// Strips the slash or dash prefix from an argument and lowercases it for matching.
 fn norm(token: &str) -> String {
     token
         .trim_start_matches('/')
@@ -220,15 +239,18 @@ fn norm(token: &str) -> String {
         .to_ascii_lowercase()
 }
 
+// Tells whether the named flag was passed, in any prefix or case.
 fn flag(args: &[String], name: &str) -> bool {
     args.iter().any(|a| norm(a) == name)
 }
 
+// Returns the argument that follows the named option, if any.
 fn value_of(args: &[String], name: &str) -> Option<String> {
     let idx = args.iter().position(|a| norm(a) == name)?;
     args.get(idx + 1).cloned()
 }
 
+// Opens the payload attached to this exe, failing when there is none.
 fn require_payload() -> Result<Payload, String> {
     match Payload::open_current_exe()? {
         Some(p) => {
@@ -239,6 +261,7 @@ fn require_payload() -> Result<Payload, String> {
     }
 }
 
+// Runs the install window, or opens the uninstaller when this copy carries no payload.
 fn gui_main() -> i32 {
     match Payload::open_current_exe() {
         Ok(Some(payload)) => {
@@ -275,6 +298,7 @@ fn gui_main() -> i32 {
     }
 }
 
+// Installs without a window from the command line options and optionally starts the launcher.
 fn silent_install_main(args: &[String]) -> i32 {
     let payload = match require_payload() {
         Ok(p) => p,
@@ -300,11 +324,7 @@ fn silent_install_main(args: &[String]) -> i32 {
     }
 
     if flag(args, "launch") {
-        if prereqs::webview2::is_installed() {
-            let _ = install::launch_app(&opts.install_dir, &payload.manifest.main_binary);
-        } else {
-            ilog!("silent install: not launching, the WebView2 runtime is missing");
-        }
+        let _ = install::launch_app(&opts.install_dir, &payload.manifest.main_binary);
     }
     exit::OK
 }
@@ -312,6 +332,7 @@ fn silent_install_main(args: &[String]) -> i32 {
 const SETUP_TITLE: &str = "Peebify Launcher Setup";
 const REMOVE_WITHOUT_WINDOW: &str = "Setup's window couldn't open on this PC. Remove Peebify Launcher anyway? Your settings and installed games are kept.";
 
+// Asks by message box, installs to the default folder, then reports the result and warnings.
 fn install_without_window(payload: &Payload) -> i32 {
     if !win::message_box_yes_no(
         SETUP_TITLE,
@@ -348,9 +369,7 @@ fn install_without_window(payload: &Payload) -> i32 {
                 text.push_str(warning);
             }
             win::message_box_info(SETUP_TITLE, &text);
-            if prereqs::webview2::is_installed() {
-                let _ = install::launch_app(&opts.install_dir, &payload.manifest.main_binary);
-            }
+            let _ = install::launch_app(&opts.install_dir, &payload.manifest.main_binary);
         }
         Err(EngineError::Failed(e)) => {
             win::message_box_error(
@@ -363,6 +382,7 @@ fn install_without_window(payload: &Payload) -> i32 {
     engine_exit_code(result, "install without a window")
 }
 
+// Asks by message box and starts an uninstall that keeps settings and games.
 fn uninstall_without_window(install_dir: PathBuf) -> i32 {
     if !win::message_box_yes_no(consts::PRODUCT_NAME, REMOVE_WITHOUT_WINDOW) {
         return exit::CANCELLED;
@@ -382,6 +402,7 @@ fn uninstall_without_window(install_dir: PathBuf) -> i32 {
     }
 }
 
+// Finds the install folder to remove and runs or stages the uninstall the arguments ask for.
 fn uninstall_main(args: &[String], silent: bool) -> i32 {
     let exe_dir = std::env::current_exe()
         .ok()
@@ -413,7 +434,7 @@ fn uninstall_main(args: &[String], silent: bool) -> i32 {
     if flag(args, "second-stage") {
         let code = if silent {
             engine_exit_code(
-                install::perform_uninstall(&opts, &msg::log_sink()),
+                install::perform_uninstall(&opts, true, &msg::log_sink()),
                 "uninstall",
             )
         } else {
@@ -434,6 +455,7 @@ fn uninstall_main(args: &[String], silent: bool) -> i32 {
     }
 }
 
+// Starts the uninstall chooser from a temp copy, falling back to running it in place.
 fn open_uninstaller(install_dir: PathBuf) -> i32 {
     let opts = UninstallOptions {
         install_dir: install_dir.clone(),
@@ -458,6 +480,7 @@ fn open_uninstaller(install_dir: PathBuf) -> i32 {
     }
 }
 
+// Runs the second stage uninstall window, or removes without it after asking when it cannot open.
 fn staged_uninstall(opts: UninstallOptions, choose: bool) -> i32 {
     let launch = ui::uninstall::Launch {
         install_dir: opts.install_dir.clone(),
@@ -478,13 +501,14 @@ fn staged_uninstall(opts: UninstallOptions, choose: bool) -> i32 {
                 return exit::CANCELLED;
             }
             engine_exit_code(
-                install::perform_uninstall(&opts, &msg::log_sink()),
+                install::perform_uninstall(&opts, false, &msg::log_sink()),
                 "uninstall",
             )
         }
     }
 }
 
+// Picks the folder to uninstall and refuses one that is not a recognised launcher install.
 fn resolve_uninstall_dir(
     explicit: Option<PathBuf>,
     exe_dir: Option<PathBuf>,
@@ -517,6 +541,7 @@ fn resolve_uninstall_dir(
     Ok(dir)
 }
 
+// Turns a tool result into an exit code, printing failures as JSON to stderr.
 fn tool_exit(result: Result<(), String>) -> i32 {
     match result {
         Ok(()) => exit::OK,
@@ -527,6 +552,7 @@ fn tool_exit(result: Result<(), String>) -> i32 {
     }
 }
 
+// Checks a built setup's payload and prints its manifest and file list as JSON.
 fn inspect_main(args: &[String]) -> i32 {
     tool_exit((|| -> Result<(), String> {
         let file = PathBuf::from(

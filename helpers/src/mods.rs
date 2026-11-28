@@ -24,6 +24,7 @@ pub const EXIT_INJECT_FAILED: i32 = 30;
 
 pub const READY_EVENT_SUFFIX: &str = "-ready";
 pub const STOP_EVENT_SUFFIX: &str = "-stop";
+pub const LAUNCHED_EVENT_SUFFIX: &str = "-launched";
 pub const STOP_ALL_EVENT: &str = "Local\\PeebifyModLoader-StopAll";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +34,7 @@ pub enum Mode {
 }
 
 impl Mode {
+    // Reads a mode name in any letter case, or none when it is neither hook nor inject.
     pub fn parse(text: &str) -> Option<Mode> {
         match text.to_ascii_lowercase().as_str() {
             "hook" => Some(Mode::Hook),
@@ -41,6 +43,7 @@ impl Mode {
         }
     }
 
+    // Returns the mode's name as written on the mod loader's command line.
     pub fn as_str(self) -> &'static str {
         match self {
             Mode::Hook => "hook",
@@ -49,6 +52,7 @@ impl Mode {
     }
 }
 
+// Returns the plain English reason the launcher shows for a mod loader exit code.
 pub fn describe_exit(code: i32) -> String {
     match code {
         EXIT_OK => "the mod loader finished".to_string(),
@@ -69,6 +73,7 @@ pub fn describe_exit(code: i32) -> String {
     }
 }
 
+// Maps the 3DMigoto hook result to the mod loader's own exit code.
 pub fn hook_exit_code(result: i32, hooked: bool) -> i32 {
     match result {
         0 if hooked => EXIT_OK,
@@ -79,6 +84,7 @@ pub fn hook_exit_code(result: i32, hooked: bool) -> i32 {
     }
 }
 
+// Returns a short log reason for a 3DMigoto hook result number.
 pub fn describe_hook_result(result: i32) -> &'static str {
     match result {
         0 => "the hook handle came back empty",
@@ -90,6 +96,7 @@ pub fn describe_hook_result(result: i32) -> &'static str {
     }
 }
 
+// Returns a short log reason for an injection error number.
 pub fn describe_inject_error(code: i32) -> &'static str {
     match code {
         100 => "the game process could not be opened",
@@ -116,8 +123,11 @@ pub struct Options {
     pub timeout: Duration,
     pub event: String,
     pub log: Option<PathBuf>,
+    pub root: Option<PathBuf>,
+    pub launcher_pid: u32,
 }
 
+// Finds the log path in raw arguments, so errors can be logged even when parsing fails.
 pub fn log_argument(arguments: &[String]) -> Option<PathBuf> {
     arguments
         .iter()
@@ -127,6 +137,7 @@ pub fn log_argument(arguments: &[String]) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+// Reads a 64-character hex SHA-256, or none when the text is not exactly that.
 pub fn parse_sha256(text: &str) -> Option<[u8; 32]> {
     if text.len() != 64 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
@@ -138,14 +149,17 @@ pub fn parse_sha256(text: &str) -> Option<[u8; 32]> {
     Some(digest)
 }
 
+// Writes a SHA-256 digest as lowercase hex.
 pub fn sha256_hex(digest: &[u8; 32]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+// Reads a checksum argument, failing with a message that quotes the bad text.
 fn checksum_argument(text: String) -> Result<[u8; 32], String> {
     parse_sha256(&text).ok_or_else(|| format!("bad checksum {text}"))
 }
 
+// Parses the mod loader's command line, failing on unknown options or missing required ones.
 pub fn parse_options(arguments: &[String]) -> Result<Options, String> {
     let mut dll = None;
     let mut dll_sha256 = None;
@@ -156,6 +170,8 @@ pub fn parse_options(arguments: &[String]) -> Result<Options, String> {
     let mut timeout = None;
     let mut event = None;
     let mut log = None;
+    let mut root = None;
+    let mut launcher_pid = 0;
 
     let mut arguments = arguments.iter().cloned();
     while let Some(argument) = arguments.next() {
@@ -181,6 +197,11 @@ pub fn parse_options(arguments: &[String]) -> Result<Options, String> {
             }
             "--event" => event = Some(value()?),
             "--log" => log = Some(PathBuf::from(value()?)),
+            "--root" => root = Some(PathBuf::from(value()?)),
+            "--launcher" => {
+                let text = value()?;
+                launcher_pid = text.parse().map_err(|_| format!("bad launcher pid {text}"))?;
+            }
             other => return Err(format!("unexpected argument {other}")),
         }
     }
@@ -195,6 +216,8 @@ pub fn parse_options(arguments: &[String]) -> Result<Options, String> {
         timeout: timeout.ok_or("--timeout is required")?,
         event: event.ok_or("--event is required")?,
         log,
+        root,
+        launcher_pid,
     })
 }
 
@@ -219,6 +242,7 @@ pub struct TargetWatch {
 }
 
 impl TargetWatch {
+    // Starts watching the game, counting the first process as seen from now.
     pub fn new(grace: Duration, first: u32, now: Instant) -> TargetWatch {
         TargetWatch {
             grace,
@@ -227,6 +251,7 @@ impl TargetWatch {
         }
     }
 
+    // Updates the watch with the running game pids and reports who came, who left and presence.
     pub fn observe(&mut self, pids: &[u32], now: Instant) -> Tick {
         let exited: Vec<u32> = self
             .seen
@@ -260,6 +285,7 @@ impl TargetWatch {
         }
     }
 
+    // Returns how long a game process has been seen, or zero when it is not known.
     pub fn seen_for(&self, pid: u32, now: Instant) -> Duration {
         self.seen
             .iter()
@@ -383,6 +409,21 @@ mod tests {
             parse_options(&arguments).err().unwrap(),
             "--module-sha256 needs a value"
         );
+    }
+
+    #[test]
+    fn the_install_folder_and_launcher_pid_are_optional() {
+        let mut arguments = strings(&[
+            "--dll", "a.dll", "--module", "d3d11.dll", "--target", "Game.exe", "--mode", "hook", "--timeout", "30",
+            "--event", "Local\\E",
+        ]);
+        let options = parse_options(&arguments).unwrap();
+        assert_eq!((options.root, options.launcher_pid), (None, 0));
+        arguments.extend(strings(&["--root", "D:\\Games\\Game", "--launcher", "4242"]));
+        let options = parse_options(&arguments).unwrap();
+        assert_eq!((options.root, options.launcher_pid), (Some(PathBuf::from("D:\\Games\\Game")), 4242));
+        arguments.extend(strings(&["--launcher", "x"]));
+        assert_eq!(parse_options(&arguments).err().unwrap(), "bad launcher pid x");
     }
 
     #[test]

@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The launcher's manifest, embedded by peebify.rc. It carries the Common-Controls 6
+  dependency that rfd's folder and file pickers need; the reason this file exists is
+  longPathAware.
+
+  Without it the launcher is capped at MAX_PATH no matter what the machine's
+  LongPathsEnabled registry value says, because Windows only honours that value for a
+  process whose manifest opts in. Game trees go deeper than 260 characters, and a
+  download that lands a file we then cannot checksum or replace reads to the player as
+  a repair that never finishes.
+
+  It also asks for the segment heap, which hands memory back to Windows sooner after a
+  big download than the classic heap does.
+-->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity
+        type="win32"
+        name="Microsoft.Windows.Common-Controls"
+        version="6.0.0.0"
+        processorArchitecture="*"
+        publicKeyToken="6595b64144ccf1df"
+        language="*"
+      />
+    </dependentAssembly>
+  </dependency>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings
+      xmlns:ws2005="http://schemas.microsoft.com/SMI/2005/WindowsSettings"
+      xmlns:ws2016="http://schemas.microsoft.com/SMI/2016/WindowsSettings"
+      xmlns:ws2020="http://schemas.microsoft.com/SMI/2020/WindowsSettings">
+      <ws2005:dpiAware>true/pm</ws2005:dpiAware>
+      <ws2016:dpiAwareness>PerMonitorV2, PerMonitor</ws2016:dpiAwareness>
+      <ws2016:longPathAware>true</ws2016:longPathAware>
+      <ws2020:heapType>SegmentHeap</ws2020:heapType>
+    </windowsSettings>
+  </application>
+</assembly>

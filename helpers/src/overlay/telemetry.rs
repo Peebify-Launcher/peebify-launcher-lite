@@ -3,12 +3,14 @@
 
 const MAX_LOG_BYTES: u64 = 1024 * 1024;
 
+// Moves the helper log aside once it has grown past 1 MB.
 pub fn rotate_log() {
     if let Some(path) = log_path() {
         rotate_if_larger(&path, MAX_LOG_BYTES);
     }
 }
 
+// Renames the log to its old copy when larger than the limit and tells whether it did.
 fn rotate_if_larger(path: &std::path::Path, limit: u64) -> bool {
     let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     if size <= limit {
@@ -19,6 +21,7 @@ fn rotate_if_larger(path: &std::path::Path, limit: u64) -> bool {
     std::fs::rename(path, rotated).is_ok()
 }
 
+// Writes a time-stamped line to the helper log and stderr, silently skipping on failure.
 pub fn log_line(message: &str) {
     eprintln!("[overlay-helper] {message}");
     let Some(path) = log_path() else { return };
@@ -33,6 +36,7 @@ pub fn log_line(message: &str) {
     let _ = writeln!(file, "[{}] {message}", stamp());
 }
 
+// Returns the helper log path in the launcher's logs folder, creating the folder.
 fn log_path() -> Option<std::path::PathBuf> {
     let roaming = std::env::var_os("APPDATA")?;
     let dir = std::path::PathBuf::from(roaming)
@@ -42,6 +46,7 @@ fn log_path() -> Option<std::path::PathBuf> {
     Some(dir.join("overlay-helper.log"))
 }
 
+// Returns the current UTC time in the stamp format the logs use.
 fn stamp() -> String {
     use windows_sys::Win32::Foundation::SYSTEMTIME;
     use windows_sys::Win32::System::SystemInformation::GetSystemTime;
@@ -50,6 +55,7 @@ fn stamp() -> String {
     format_stamp(&now)
 }
 
+// Formats a system time as an ISO UTC stamp with milliseconds.
 fn format_stamp(now: &windows_sys::Win32::Foundation::SYSTEMTIME) -> String {
     format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",

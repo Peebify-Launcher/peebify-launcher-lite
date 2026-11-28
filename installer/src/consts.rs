@@ -1,6 +1,6 @@
 // ------------ Installer Constants ------------
-// Names and places shared by install and uninstall: product and binary names, the registry keys for the uninstall
-// entry and start with Windows, the .staged and .backup swap folders, the helper exes and the default install folder.
+// Names and places install and uninstall share: product names, registry keys, swap folders and helper files.
+// Also the default install folder, the user data and cache folders, and the update attempt record.
 
 pub const PRODUCT_NAME: &str = "Peebify Launcher";
 pub const PUBLISHER: &str = "Peebify";
@@ -18,20 +18,28 @@ pub const INSTALL_MANIFEST_NAME: &str = "install-manifest.json";
 pub const UPDATE_STATE_NAME: &str = ".update-state.json";
 pub const STAGED_DIR_NAME: &str = ".staged";
 pub const BACKUP_DIR_NAME: &str = ".backup";
+pub const STAGE_STAMP_NAME: &str = "stage.json";
 
 pub const GAMES_DIR_NAME: &str = "games";
 
 pub const RESOURCES_DIR_NAME: &str = "resources";
-pub const HOOK_DLL_NAME: &str = "peebify_helpers.dll";
-pub const HELPER_BINARIES: [&str; 4] = [
+pub const HOOK_DLLS: [&str; 2] = ["peebify_helpers.dll", "peebify_shader_recorder.dll"];
+pub const HELPER_BINARIES: [&str; 10] = [
     "peebify-fps-helper.exe",
     "peebify-mod-loader.exe",
     "peebify-launch-shim.exe",
     "peebify-overlay-helper.exe",
+    "peebify-shader-rec.exe",
+    "peebify-shader-warm.exe",
+    "peebify-shader-warm-nt.exe",
+    "peebify-gpu-tool.exe",
+    "7z.exe",
+    "hpatchz.exe",
 ];
 
 pub const SHORTCUT_NAME: &str = "Peebify Launcher.lnk";
 
+// Gives the default install folder under the user's local Programs folder.
 pub fn default_install_dir() -> std::path::PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
@@ -39,10 +47,65 @@ pub fn default_install_dir() -> std::path::PathBuf {
     base.join("Programs").join(PRODUCT_NAME)
 }
 
+// Gives the launcher's user data folder under AppData, or none when it is unknown.
 pub fn user_data_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("APPDATA").map(|p| std::path::PathBuf::from(p).join(DATA_DIR_NAME))
 }
 
+// Gives the launcher's cache folder under local AppData, or none when it is unknown.
 pub fn app_cache_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|p| std::path::PathBuf::from(p).join(APP_IDENTIFIER))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RELEASE_SCRIPT: &str = include_str!("../../xtask/src/build_installer.rs");
+
+    fn shipped_helpers() -> Vec<&'static str> {
+        let list = RELEASE_SCRIPT
+            .split("const HELPER_ARTIFACTS: &[Helper] = &[")
+            .nth(1)
+            .and_then(|rest| rest.split("];").next())
+            .expect("build_installer.rs lists HELPER_ARTIFACTS");
+        list.split("file: \"").skip(1).filter_map(|item| item.split('"').next()).collect()
+    }
+
+    fn shipped_tools() -> Vec<String> {
+        let list = RELEASE_SCRIPT
+            .split("const RESOURCES: &[(&str, &str)] = &[")
+            .nth(1)
+            .and_then(|rest| rest.split("];").next())
+            .expect("build_installer.rs lists RESOURCES");
+        list.lines()
+            .filter_map(|line| line.split(", ").nth(1))
+            .filter_map(|dest| dest.trim().trim_end_matches(',').trim_end_matches(')').trim_matches('"').strip_prefix("resources/"))
+            .filter(|name| name.ends_with(".exe"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn every_shipped_helper_is_released_before_an_update() {
+        let helpers = shipped_helpers();
+        for name in &helpers {
+            if name.ends_with(".dll") {
+                assert!(HOOK_DLLS.contains(name), "{name} is shipped but not in HOOK_DLLS");
+            } else {
+                assert!(HELPER_BINARIES.contains(name), "{name} is shipped but not in HELPER_BINARIES");
+            }
+        }
+        let tools = shipped_tools();
+        assert!(tools.iter().any(|name| name == "7z.exe") && tools.iter().any(|name| name == "hpatchz.exe"));
+        for name in &tools {
+            assert!(HELPER_BINARIES.contains(&name.as_str()), "{name} is shipped but not in HELPER_BINARIES");
+        }
+        for name in HELPER_BINARIES.iter().chain(HOOK_DLLS.iter()) {
+            assert!(
+                helpers.contains(name) || tools.iter().any(|tool| tool == name),
+                "{name} is listed but never shipped"
+            );
+        }
+    }
 }

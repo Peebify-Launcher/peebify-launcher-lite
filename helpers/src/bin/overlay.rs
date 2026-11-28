@@ -5,6 +5,7 @@
 // peebify-overlay-helper.exe is a small background process that registers the overlay hotkeys while the game is in
 // front and tells the launcher when one is pressed. It stops on request or when the launcher exits. Windows only.
 
+// Keeps the overlay hotkeys registered and signals the launcher on each press until stopped or orphaned.
 #[cfg(windows)]
 fn main() {
     use std::sync::atomic::Ordering;
@@ -106,6 +107,7 @@ fn main() {
     log_line("exiting");
 }
 
+// Prints that the overlay helper only runs on Windows and exits with an error.
 #[cfg(not(windows))]
 fn main() {
     eprintln!("The Peebify overlay helper only runs on Windows.");

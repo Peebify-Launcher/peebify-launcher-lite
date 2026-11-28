@@ -17,6 +17,7 @@ pub enum ScanError {
 }
 
 impl ScanError {
+    // Returns the message the launcher shows when the frame-rate scan fails this way.
     pub fn message(&self) -> String {
         match self {
             ScanError::PatternMissing => {
@@ -40,16 +41,21 @@ pub struct Resolution {
 }
 
 pub trait Image {
+    // Returns how many bytes the image spans, readable or not.
     fn len(&self) -> usize;
+    // Copies bytes at an offset into the buffer, telling whether the whole read succeeded.
     fn read(&self, at: usize, out: &mut [u8]) -> bool;
+    // Returns the next readable stretch at or after an offset, cut at the end, or none.
     fn readable_run(&self, at: usize, end: usize) -> Option<Range<usize>>;
 }
 
 impl Image for [u8] {
+    // Returns the length of the byte buffer.
     fn len(&self) -> usize {
         <[u8]>::len(self)
     }
 
+    // Copies bytes from the buffer, returning false when the read runs past its end.
     fn read(&self, at: usize, out: &mut [u8]) -> bool {
         match at.checked_add(out.len()).and_then(|end| self.get(at..end)) {
             Some(bytes) => {
@@ -60,6 +66,7 @@ impl Image for [u8] {
         }
     }
 
+    // Returns the stretch from the offset to the end, since a byte buffer is readable throughout.
     fn readable_run(&self, at: usize, end: usize) -> Option<Range<usize>> {
         let end = end.min(<[u8]>::len(self));
         (at < end).then_some(at..end)
@@ -68,19 +75,23 @@ impl Image for [u8] {
 
 const CHUNK: usize = 1 << 20;
 
+// Reads a fixed number of bytes at an offset, or none when they cannot be read.
 fn read_array<const N: usize, I: Image + ?Sized>(image: &I, at: usize) -> Option<[u8; N]> {
     let mut out = [0u8; N];
     image.read(at, &mut out).then_some(out)
 }
 
+// Reads one byte at an offset, or none when it cannot be read.
 fn read_u8<I: Image + ?Sized>(image: &I, at: usize) -> Option<u8> {
     read_array::<1, I>(image, at).map(|[byte]| byte)
 }
 
+// Reads a little-endian signed 32-bit value at an offset.
 fn read_i32<I: Image + ?Sized>(image: &I, at: usize) -> Option<i32> {
     read_array::<4, I>(image, at).map(i32::from_le_bytes)
 }
 
+// Returns where a relative call or jump lands, or none when it points outside the image.
 fn branch_target<I: Image + ?Sized>(image: &I, at: usize) -> Option<usize> {
     let displacement = read_i32(image, at.checked_add(1)?)?;
     let end = at.checked_add(5)?;
@@ -89,6 +100,7 @@ fn branch_target<I: Image + ?Sized>(image: &I, at: usize) -> Option<usize> {
     (target < image.len()).then_some(target)
 }
 
+// Follows chains of calls and jumps to the first real instruction, giving up on loops.
 fn follow_thunks<I: Image + ?Sized>(image: &I, mut at: usize) -> Option<usize> {
     for _ in 0..MAX_HOPS {
         match read_u8(image, at)? {
@@ -105,6 +117,7 @@ fn follow_thunks<I: Image + ?Sized>(image: &I, mut at: usize) -> Option<usize> {
     None
 }
 
+// Returns the global a RIP-relative mov reads or writes, or none for any other instruction.
 fn rip_relative_target<I: Image + ?Sized>(image: &I, at: usize) -> Option<usize> {
     let mut at = at;
     if matches!(read_u8(image, at)?, 0x40..=0x4F) {
@@ -123,6 +136,7 @@ fn rip_relative_target<I: Image + ?Sized>(image: &I, at: usize) -> Option<usize>
     (target.checked_add(4)? <= image.len()).then_some(target)
 }
 
+// Resolves one pattern match to the frame-rate field it writes, or none when it does not fit.
 fn resolve_one<I: Image + ?Sized>(image: &I, call_site: usize) -> Option<usize> {
     let call = call_site + PATTERN.len() - 1;
     if read_u8(image, branch_target(image, call)?)? != 0xE9 {
@@ -131,6 +145,7 @@ fn resolve_one<I: Image + ?Sized>(image: &I, call_site: usize) -> Option<usize> 
     rip_relative_target(image, follow_thunks(image, call)?)
 }
 
+// Reports every pattern match in the range, skipping unreadable runs and chunk overlaps once.
 fn for_each_match<I: Image + ?Sized>(image: &I, range: Range<usize>, mut found: impl FnMut(usize)) {
     let finder = memchr::memmem::Finder::new(&PATTERN);
     let overlap = PATTERN.len() - 1;
@@ -158,6 +173,7 @@ fn for_each_match<I: Image + ?Sized>(image: &I, range: Range<usize>, mut found: 
     }
 }
 
+// Finds the frame-rate field by majority vote over all matching call sites, refusing ties.
 pub fn resolve_framerate_rva<I: Image + ?Sized>(
     image: &I,
     range: Range<usize>,

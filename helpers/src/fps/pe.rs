@@ -18,16 +18,19 @@ pub struct MappedImage {
     pub code_section: Range<usize>,
 }
 
+// Reads a little-endian 16-bit value at the offset, or nothing when it runs past the end.
 fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
     let slice = bytes.get(at..at + 2)?;
     Some(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
+// Reads a little-endian 32-bit value at the offset, or nothing when it runs past the end.
 fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
     let slice = bytes.get(at..at + 4)?;
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
+// Reads the loaded game's headers into its size, build fingerprint and il2cpp section, or nothing.
 pub unsafe fn parse(base: *const u8) -> Option<MappedImage> {
     let headers = core::slice::from_raw_parts(base, HEADER_SPAN);
 

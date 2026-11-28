@@ -67,6 +67,7 @@ thread_local! {
 struct Owned(HANDLE);
 
 impl Drop for Owned {
+    // Closes the wake event.
     fn drop(&mut self) {
         if !self.0.is_null() {
             unsafe { CloseHandle(self.0) };
@@ -75,6 +76,7 @@ impl Drop for Owned {
 }
 
 impl Owned {
+    // Tells whether the process is still running.
     fn alive(&self) -> bool {
         unsafe { WaitForSingleObject(self.0, 0) != WAIT_OBJECT_0 }
     }
@@ -82,6 +84,7 @@ impl Owned {
 
 // ------------ Ready Line ------------
 
+// Tells whether the ready line appears after this launcher's own pid in its log.
 pub fn says_ready(log: &str, pid: u32, line: &str) -> bool {
     let marker = format!("pid={pid}");
     let mut from = 0;
@@ -95,6 +98,7 @@ pub fn says_ready(log: &str, pid: u32, line: &str) -> bool {
     false
 }
 
+// Reads the launcher's log as text, or an empty string when it cannot be read.
 fn read_log(path: &Path) -> String {
     std::fs::read(path)
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
@@ -103,10 +107,12 @@ fn read_log(path: &Path) -> String {
 
 // ------------ Windows ------------
 
+// Sets which of the launcher's windows the hiding rule should hide from now on.
 fn set_rule(rule: Rule) {
     HIDING.with(|hiding| hiding.borrow_mut().rule = rule);
 }
 
+// Hides a window when the current rule wants it and remembers it for later.
 fn hide(window: HWND) {
     let wanted = HIDING.with(|hiding| match hiding.borrow().rule {
         Rule::Every => true,
@@ -125,10 +131,12 @@ fn hide(window: HWND) {
     });
 }
 
+// Returns every window the driver has hidden so far.
 fn hidden_windows() -> Vec<HWND> {
     HIDING.with(|hiding| hiding.borrow().hidden.clone())
 }
 
+// Hides each top-level window of the launcher the moment it is shown.
 unsafe extern "system" fn on_show(
     _hook: HWINEVENTHOOK,
     _event: u32,
@@ -143,12 +151,14 @@ unsafe extern "system" fn on_show(
     }
 }
 
+// Hides any visible windows of the launcher that the show hook missed.
 fn sweep(pid: u32) {
     for window in visible_windows_of(pid) {
         hide(window);
     }
 }
 
+// Stops hiding and shows the hidden windows again, returning how many came back.
 fn reveal() -> usize {
     set_rule(Rule::Nothing);
     hidden_windows()
@@ -157,6 +167,7 @@ fn reveal() -> usize {
         .count()
 }
 
+// Handles window messages for the given time so hooks and posted clicks get through.
 fn pump(wait: Duration) {
     let until = Instant::now() + wait;
     loop {
@@ -180,6 +191,7 @@ fn pump(wait: Duration) {
 struct Automation(IUIAutomation);
 
 impl Automation {
+    // Starts UI Automation, or returns none when Windows cannot provide it.
     fn new() -> Option<Self> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -187,6 +199,7 @@ impl Automation {
         }
     }
 
+    // Finds a button among the window's children whose class starts with the prefix.
     fn button(&self, window: HWND, prefix: &str) -> Option<RECT> {
         unsafe {
             let root = self.0.ElementFromHandle(windows::Win32::Foundation::HWND(window)).ok()?;
@@ -206,6 +219,7 @@ impl Automation {
         }
     }
 
+    // Finds the Play button in any of the hidden launcher windows, with its window.
     fn find(&self, prefix: &str) -> Option<(HWND, RECT)> {
         hidden_windows()
             .into_iter()
@@ -214,6 +228,7 @@ impl Automation {
     }
 }
 
+// Clicks the middle of the button by posting mouse messages to its window.
 fn press(window: HWND, button: RECT) {
     let mut point = POINT {
         x: (button.left + button.right) / 2,
@@ -230,6 +245,7 @@ fn press(window: HWND, button: RECT) {
 
 // ------------ Processes ------------
 
+// Starts the official launcher in its own folder and returns its handle and pid.
 fn start(plan: &Plan) -> Result<(Owned, u32), String> {
     let image = plan.launcher.to_string_lossy().to_string();
     let application = wide(&image);
@@ -265,10 +281,12 @@ fn start(plan: &Plan) -> Result<(Owned, u32), String> {
     Ok((Owned(process.hProcess), process.dwProcessId))
 }
 
+// Tells whether the game client process is running.
 fn client_running(client: &str) -> bool {
     !find_processes(client).is_empty()
 }
 
+// Returns the full exe path of a process, or none when it cannot be opened.
 fn image_of(pid: u32) -> Option<PathBuf> {
     let process = Owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) });
     if process.0.is_null() {
@@ -280,6 +298,7 @@ fn image_of(pid: u32) -> Option<PathBuf> {
     (read != 0).then(|| PathBuf::from(String::from_utf16_lossy(&buffer[..length as usize])))
 }
 
+// Ends the launcher and its child processes from its folder, returning how many closed.
 fn close_launcher(launcher: &Owned, pid: u32, folder: &Path) -> usize {
     let processes = list_processes();
     let mut tree = vec![pid];
@@ -311,6 +330,7 @@ fn close_launcher(launcher: &Owned, pid: u32, folder: &Path) -> usize {
 
 // ------------ Run ------------
 
+// Starts the launcher out of sight, drives it until the game ends and returns the exit code.
 pub fn run(plan: &Plan, log: &mut dyn FnMut(&str)) -> i32 {
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     set_rule(Rule::Every);
@@ -335,6 +355,7 @@ pub fn run(plan: &Plan, log: &mut dyn FnMut(&str)) -> i32 {
     code
 }
 
+// Presses Play when ready, waits out the game and its restarts, then closes the launcher.
 fn drive(plan: &Plan, launcher: &Owned, pid: u32, log: &mut dyn FnMut(&str)) -> i32 {
     let automation = Automation::new();
     if automation.is_none() {

@@ -1,0 +1,8 @@
+# ------------ Cargo Aliases ------------
+# cargo dev runs the launcher, cargo update-all updates every dependency, cargo build-exe builds the release installer.
+
+[alias]
+dev = "run -p peebify-launcher"
+update-all = "run --quiet -p xtask -- update"
+build-exe = "run --quiet -p xtask -- build"
+xtask = "run --quiet -p xtask --"

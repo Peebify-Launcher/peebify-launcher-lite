@@ -11,6 +11,7 @@ use crate::install::InstallManifest;
 use crate::paths;
 use crate::win;
 
+// Tells whether a top level entry must never be moved: staging, backup, update state or games.
 fn is_preserved(name: &std::ffi::OsStr) -> bool {
     let n = name.to_string_lossy();
     n == consts::STAGED_DIR_NAME
@@ -19,10 +20,12 @@ fn is_preserved(name: &std::ffi::OsStr) -> bool {
         || n.eq_ignore_ascii_case(consts::GAMES_DIR_NAME)
 }
 
+// Returns the first folder or file name of a relative path.
 fn top_name(rel: &str) -> &str {
     rel.split(['/', '\\']).find(|s| !s.is_empty()).unwrap_or("")
 }
 
+// Returns the top level names a launcher install always has.
 pub fn expected_top_names() -> Vec<String> {
     [consts::MAIN_BINARY, "resources", "icons"]
         .iter()
@@ -30,6 +33,7 @@ pub fn expected_top_names() -> Vec<String> {
         .collect()
 }
 
+// Lists existing entries in a folder that is not ours which the new files would overwrite.
 pub fn foreign_collisions(dir: &Path, staged_files: &[String]) -> Vec<String> {
     let ours_already = [
         consts::INSTALL_MANIFEST_NAME,
@@ -60,6 +64,7 @@ pub fn foreign_collisions(dir: &Path, staged_files: &[String]) -> Vec<String> {
     hits
 }
 
+// Builds the message that names the clashing items and asks for an empty folder.
 pub fn collision_message(names: &[String]) -> String {
     format!(
         "This folder already has {} named {}, which setup would replace. Choose an empty folder, or add \"{}\" to the end of the path.",
@@ -69,6 +74,7 @@ pub fn collision_message(names: &[String]) -> String {
     )
 }
 
+// Returns the lowercase top level names setup may replace, from the old record and the new files.
 pub fn replaceable_names(old: Option<&InstallManifest>, staged_files: &[String]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     let mut push = |name: String| {
@@ -91,15 +97,18 @@ pub fn replaceable_names(old: Option<&InstallManifest>, staged_files: &[String])
     names
 }
 
+// Moves our old entries into the backup and the staged ones into place, recording what went in.
 pub fn swap(
     dir: &Path,
     staged: &Path,
     backup: &Path,
     replaceable: &[String],
     installed: &mut Vec<PathBuf>,
+    mut progress: impl FnMut(f32),
 ) -> Result<(), String> {
     std::fs::create_dir_all(backup).map_err(|e| format!("create backup dir: {e}"))?;
 
+    let mut old = Vec::new();
     for entry in std::fs::read_dir(dir).map_err(|e| format!("read install dir: {e}"))? {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name();
@@ -110,27 +119,36 @@ pub fn swap(
             ilog!("swap: leaving {} alone (not ours)", name.to_string_lossy());
             continue;
         }
-        let from = entry.path();
-        let to = backup.join(&name);
+        old.push(entry.path());
+    }
+    let mut new = Vec::new();
+    for entry in std::fs::read_dir(staged).map_err(|e| format!("read staged dir: {e}"))? {
+        new.push(entry.map_err(|e| e.to_string())?.path());
+    }
+    let total = (old.len() + new.len()).max(1) as f32;
+
+    for (done, from) in old.iter().enumerate() {
+        let to = backup.join(from.file_name().unwrap_or_default());
         win::retry(20, Duration::from_millis(250), || {
-            std::fs::rename(&from, &to)
+            std::fs::rename(from, &to)
         })
         .map_err(|e| format!("backup {}: {e}", from.display()))?;
+        progress((done + 1) as f32 / total);
     }
 
-    for entry in std::fs::read_dir(staged).map_err(|e| format!("read staged dir: {e}"))? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let from = entry.path();
-        let to = dir.join(entry.file_name());
+    for (done, from) in new.iter().enumerate() {
+        let to = dir.join(from.file_name().unwrap_or_default());
         win::retry(20, Duration::from_millis(250), || {
-            std::fs::rename(&from, &to)
+            std::fs::rename(from, &to)
         })
         .map_err(|e| format!("install {}: {e}", to.display()))?;
         installed.push(to);
+        progress((old.len() + done + 1) as f32 / total);
     }
     Ok(())
 }
 
+// Deletes a file or folder, treating one that is already gone as success.
 fn remove_entry(path: &Path) -> std::io::Result<()> {
     let result = if path.is_dir() {
         std::fs::remove_dir_all(path)
@@ -143,6 +161,7 @@ fn remove_entry(path: &Path) -> std::io::Result<()> {
     }
 }
 
+// Removes the newly moved in entries and puts the backup back, collecting every failure.
 pub fn roll_back_swap(dir: &Path, backup: &Path, installed: &[PathBuf]) -> Result<(), String> {
     let mut failures: Vec<String> = Vec::new();
     for path in installed {
@@ -169,6 +188,7 @@ pub fn roll_back_swap(dir: &Path, backup: &Path, installed: &[PathBuf]) -> Resul
     }
 }
 
+// Moves everything in the backup folder back into the install folder, then deletes the backup.
 pub fn restore_backup(dir: &Path, backup: &Path) -> Result<(), String> {
     for entry in std::fs::read_dir(backup).map_err(|e| format!("read backup dir: {e}"))? {
         let entry = entry.map_err(|e| e.to_string())?;
@@ -184,6 +204,7 @@ pub fn restore_backup(dir: &Path, backup: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// Restores the backup of an update that was cut off, doing nothing when there is none.
 pub fn recover_interrupted(dir: &Path) -> Result<(), String> {
     let marker_path = dir.join(consts::UPDATE_STATE_NAME);
     let backup = dir.join(consts::BACKUP_DIR_NAME);
@@ -261,8 +282,10 @@ mod tests {
         let replaceable = vec![consts::MAIN_BINARY.to_lowercase()];
 
         let mut installed = Vec::new();
-        swap(&dir, &staged, &backup, &replaceable, &mut installed).unwrap();
+        let mut moved = Vec::new();
+        swap(&dir, &staged, &backup, &replaceable, &mut installed, |fraction| moved.push(fraction)).unwrap();
         assert_eq!(installed.len(), 3);
+        assert_eq!(moved, [0.25, 0.5, 0.75, 1.0], "one backup and three installs, each counted as it moves");
         std::fs::remove_file(dir.join(consts::INSTALL_MANIFEST_NAME)).unwrap();
         installed.retain(|path| !path.ends_with(consts::INSTALL_MANIFEST_NAME));
         assert_eq!(installed.len(), 2);

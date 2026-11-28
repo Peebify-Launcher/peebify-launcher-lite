@@ -25,6 +25,7 @@ use crate::fps::section::{SectionView, Signal};
 use crate::fps::shared::{
     Shared, SIGNAL_EVENT_NAME, STATUS_ATTACHED, STATUS_IDLE, STATUS_READY, STOP_NONE, STOP_PAUSED,
 };
+use crate::overlay::shared::DRAWER_TITLE as COMPANION_TITLE;
 
 const POLL_ACTIVE_MS: u32 = 16;
 const POLL_BURST_MS: u32 = 4;
@@ -32,7 +33,6 @@ const POLL_BACKGROUND_MS: u32 = 100;
 const POLL_PAUSED_MS: u32 = 250;
 const BURST_WINDOW: Duration = Duration::from_secs(2);
 const BACKGROUND_DELAY: Duration = Duration::from_secs(1);
-const COMPANION_TITLE: &str = "Peebify Overlay";
 
 const PAGE_ACCESS_MASK: u32 = 0xFF;
 
@@ -41,14 +41,17 @@ const LDR_ADDREF_DLL_PIN: u32 = 1;
 
 #[link(name = "ntdll")]
 extern "system" {
+    // Pins a loaded module so it stays in the process until it exits.
     fn LdrAddRefDll(flags: u32, base: *mut c_void) -> i32;
 }
 
+// Passes every hook message on untouched, since the hook exists only to load the stub.
 #[no_mangle]
 pub unsafe extern "system" fn WndProc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     CallNextHookEx(core::ptr::null_mut(), code, wparam, lparam)
 }
 
+// Starts the stub's worker thread when the DLL is first attached to the game.
 #[no_mangle]
 pub unsafe extern "system" fn DllMain(
     instance: *mut c_void,
@@ -73,6 +76,7 @@ pub unsafe extern "system" fn DllMain(
     1
 }
 
+// Runs the stub's whole session in the game, from finding the field to holding the FPS.
 unsafe extern "system" fn worker(instance: *mut c_void) -> u32 {
     let Ok(section) = SectionView::open() else {
         return 0;
@@ -103,6 +107,7 @@ unsafe extern "system" fn worker(instance: *mut c_void) -> u32 {
     0
 }
 
+// Finds a writable frame-rate field, trying the saved hint before a full scan.
 unsafe fn locate(shared: &Shared) -> Result<*mut i32, String> {
     let base = GetModuleHandleW(core::ptr::null()) as *const u8;
     if base.is_null() {
@@ -149,6 +154,7 @@ unsafe fn locate(shared: &Shared) -> Result<*mut i32, String> {
     Ok(pointer)
 }
 
+// Resolves the saved call site alone, or none when it is not a matching site in code.
 fn hinted_field<I: scan::Image + ?Sized>(
     image: &I,
     code: Range<usize>,
@@ -163,6 +169,7 @@ fn hinted_field<I: scan::Image + ?Sized>(
     usize::try_from(found.rva).ok()
 }
 
+// Publishes the call site and exe fingerprint for the launcher to save as the next hint.
 fn publish(shared: &Shared, site: u64, fingerprint: u64) {
     shared.found_rva.store(site, Ordering::Relaxed);
     shared
@@ -176,6 +183,7 @@ struct LiveImage {
 }
 
 impl LiveImage {
+    // Returns where the memory region at an offset ends and whether it is readable.
     fn region(&self, at: usize) -> Option<(usize, bool)> {
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { core::mem::zeroed() };
         let size = core::mem::size_of::<MEMORY_BASIC_INFORMATION>();
@@ -192,10 +200,12 @@ impl LiveImage {
 }
 
 impl scan::Image for LiveImage {
+    // Returns the size of the game's loaded image.
     fn len(&self) -> usize {
         self.size
     }
 
+    // Copies live game memory, refusing any read that touches an unreadable page.
     fn read(&self, at: usize, out: &mut [u8]) -> bool {
         let Some(end) = at.checked_add(out.len()) else {
             return false;
@@ -214,6 +224,7 @@ impl scan::Image for LiveImage {
         true
     }
 
+    // Returns the next stretch of readable pages in the game's image, skipping unreadable ones.
     fn readable_run(&self, at: usize, end: usize) -> Option<Range<usize>> {
         let end = end.min(self.size);
         let mut start = at;
@@ -238,6 +249,7 @@ impl scan::Image for LiveImage {
     }
 }
 
+// Tells whether a memory region is committed, unguarded and allows reading.
 fn is_readable(info: &MEMORY_BASIC_INFORMATION) -> bool {
     info.State == MEM_COMMIT
         && info.Protect & PAGE_GUARD == 0
@@ -252,6 +264,7 @@ fn is_readable(info: &MEMORY_BASIC_INFORMATION) -> bool {
         )
 }
 
+// Copies bytes with volatile reads so the compiler cannot skip or merge them.
 unsafe fn copy_volatile(source: *const u8, out: &mut [u8]) {
     const WORD: usize = core::mem::size_of::<usize>();
     let head = source.align_offset(WORD).min(out.len());
@@ -270,6 +283,7 @@ unsafe fn copy_volatile(source: *const u8, out: &mut [u8]) {
     }
 }
 
+// Tells whether the page holding the pointer allows writing.
 unsafe fn is_writable(pointer: *const i32) -> bool {
     let mut info: MEMORY_BASIC_INFORMATION = core::mem::zeroed();
     let size = core::mem::size_of::<MEMORY_BASIC_INFORMATION>();
@@ -282,6 +296,7 @@ unsafe fn is_writable(pointer: *const i32) -> bool {
     )
 }
 
+// Keeps writing the wanted FPS until stopped, telling whether the session ended cleanly.
 unsafe fn hold(shared: &Shared, framerate: *mut i32, signal: Option<&Signal>) -> bool {
     let pid = GetCurrentProcessId();
     let mut focus = Focus::new(pid);
@@ -322,6 +337,7 @@ unsafe fn hold(shared: &Shared, framerate: *mut i32, signal: Option<&Signal>) ->
     }
 }
 
+// Waits while the session is paused and returns the next command that is not a pause.
 unsafe fn paused(shared: &Shared, pid: u32, signal: Option<&Signal>) -> Command {
     loop {
         match command(shared, pid) {
@@ -339,6 +355,7 @@ enum Command {
     Leave,
 }
 
+// Reads what the launcher wants now, leaving when the section belongs to another launch.
 fn command(shared: &Shared, pid: u32) -> Command {
     let stop = shared.stop.load(Ordering::Acquire);
     if shared.game_pid.load(Ordering::Acquire) != pid {
@@ -351,6 +368,7 @@ fn command(shared: &Shared, pid: u32) -> Command {
     }
 }
 
+// Waits for the launcher's signal or the interval, sleeping when there is no signal.
 unsafe fn wait(signal: Option<&Signal>, interval: u32) {
     match signal {
         Some(signal) => {
@@ -367,6 +385,7 @@ struct Field {
 }
 
 impl Field {
+    // Records the game's own value and tells whether the game reset the held value.
     fn observe(&mut self, current: i32) -> bool {
         match self.held {
             None => {
@@ -381,16 +400,19 @@ impl Field {
         }
     }
 
+    // Remembers the value the stub just wrote.
     fn hold(&mut self, value: i32) {
         self.held = Some(value);
     }
 
+    // Returns the game's own value to put back on pause, only if the field still holds ours.
     fn release(&mut self, current: i32) -> Option<i32> {
         let ours = self.held.take() == Some(current);
         self.own.filter(|&own| ours && own != current)
     }
 }
 
+// Returns how long to wait between writes, polling faster right after the game resets it.
 fn poll_interval(focused: bool, last_reset: Option<Instant>) -> u32 {
     if !focused {
         return POLL_BACKGROUND_MS;
@@ -413,6 +435,7 @@ struct Focus {
 }
 
 impl Focus {
+    // Starts focus tracking for the game process, treated as focused.
     fn new(self_pid: u32) -> Self {
         Self {
             self_pid,
@@ -421,6 +444,7 @@ impl Focus {
         }
     }
 
+    // Checks the foreground window and tells whether the game counts as focused.
     unsafe fn poll(&mut self) -> bool {
         let owner = foreground_window().map(|(window, pid)| Foreground {
             pid,
@@ -429,6 +453,7 @@ impl Focus {
         self.observe(owner, Instant::now())
     }
 
+    // Updates focus from the foreground owner, going background only after a short delay.
     fn observe(&mut self, owner: Option<Foreground>, now: Instant) -> bool {
         match owner {
             None => {}
@@ -447,6 +472,7 @@ impl Focus {
     }
 }
 
+// Returns the foreground window and its process id, or none when there is none.
 unsafe fn foreground_window() -> Option<(HWND, u32)> {
     let window: HWND = GetForegroundWindow();
     if window.is_null() {
@@ -457,12 +483,14 @@ unsafe fn foreground_window() -> Option<(HWND, u32)> {
     (pid != 0).then_some((window, pid))
 }
 
+// Tells whether the window is the overlay's companion drawer, judged by its title.
 unsafe fn is_companion(window: HWND) -> bool {
     let mut buffer = [0u16; 32];
     let length = GetWindowTextW(window, buffer.as_mut_ptr(), buffer.len() as i32);
     length > 0 && is_companion_title(&buffer[..length as usize])
 }
 
+// Tells whether a window title exactly matches the companion drawer's title.
 fn is_companion_title(title: &[u16]) -> bool {
     title.iter().copied().eq(COMPANION_TITLE.encode_utf16())
 }

@@ -24,12 +24,14 @@ pub enum EngineError {
 }
 
 impl From<String> for EngineError {
+    // Turns a plain error message into a failed engine result.
     fn from(message: String) -> Self {
         EngineError::Failed(message)
     }
 }
 
 impl std::fmt::Display for EngineError {
+    // Writes the failure message, or the word cancelled for a cancelled run.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             EngineError::Failed(m) => f.write_str(m),
@@ -42,14 +44,17 @@ impl std::fmt::Display for EngineError {
 pub struct Cancel(Arc<AtomicBool>);
 
 impl Cancel {
+    // Asks the running install or uninstall to stop at its next check.
     pub fn cancel(&self) {
         self.0.store(true, Ordering::Relaxed);
     }
 
+    // Tells whether the user has asked the running work to stop.
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Relaxed)
     }
 
+    // Returns a cancelled error once a stop was asked for, so work can bail out with a question mark.
     pub fn check(&self) -> Result<(), EngineError> {
         if self.is_cancelled() {
             Err(EngineError::Cancelled)
@@ -63,10 +68,12 @@ pub type EventSink = std::sync::mpsc::Sender<EngineEvent>;
 
 static LAST_LOGGED: Mutex<Option<(String, i32)>> = Mutex::new(None);
 
+// Returns the phase name without the detail after its colon, so repeated phases compare equal.
 pub(crate) fn phase_key(phase: &str) -> &str {
     phase.split(": ").next().unwrap_or(phase)
 }
 
+// Puts a percentage into a ten percent bucket, with its own buckets for unknown and complete.
 fn progress_bucket(percent: f32) -> i32 {
     if percent < 0.0 {
         -1
@@ -77,6 +84,7 @@ fn progress_bucket(percent: f32) -> i32 {
     }
 }
 
+// Tells whether a progress report is worth logging, once per phase and ten percent step.
 fn should_log(last: &mut Option<(String, i32)>, phase: &str, percent: f32) -> bool {
     let entry = (phase_key(phase).to_string(), progress_bucket(percent));
     if last.as_ref() == Some(&entry) {
@@ -86,6 +94,7 @@ fn should_log(last: &mut Option<(String, i32)>, phase: &str, percent: f32) -> bo
     true
 }
 
+// Sends a progress report to the window and logs it when it moved on enough to matter.
 pub fn status(sink: &EventSink, phase: &str, percent: f32) {
     let log_it = LAST_LOGGED
         .lock()
@@ -104,16 +113,19 @@ pub fn status(sink: &EventSink, phase: &str, percent: f32) {
     });
 }
 
+// Logs and reports that the new files are in place and the install can no longer roll back.
 pub fn committed(sink: &EventSink) {
     crate::ilog::ilog!("install: committed");
     let _ = sink.send(EngineEvent::Committed);
 }
 
+// Logs a warning and passes it to the window to show at the end.
 pub fn warn(sink: &EventSink, text: String) {
     crate::ilog::ilog!("WARN: {text}");
     let _ = sink.send(EngineEvent::Warning(text));
 }
 
+// Returns a sink that quietly drains events, for runs with no window, which still get logged.
 pub fn log_sink() -> EventSink {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || while rx.recv().is_ok() {});

@@ -1,9 +1,9 @@
 [package]
 name = "peebify-installer"
 version = "0.1.0"
-description = "Peebify Launcher Setup (installer / updater / uninstaller)"
+description = "Peebify Launcher Setup (installer / uninstaller)"
 authors = ["Peebify"]
-license = "Proprietary"
+license = "GPL-3.0-only"
 edition = "2021"
 publish = false
 
@@ -13,10 +13,10 @@ path = "src/main.rs"
 
 [dependencies]
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "glow"] }
-rfd = "0.17"
+rfd = "0.18"
 
 tar = "0.4"
-lzma-rust2 = { version = "0.24", default-features = false, features = ["std", "xz"] }
+lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "xz"] }
 sha2 = "0.11"
 
 serde = { version = "1", features = ["derive"] }
@@ -53,5 +53,5 @@ windows = { version = "0.62", features = [
 ] }
 
 [build-dependencies]
-tauri-winres = "0.3"
+embed-resource = "3"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }

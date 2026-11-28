@@ -1,9 +1,8 @@
 #![windows_subsystem = "windows"]
 
 // ------------ Mod Loader ------------
-// peebify-mod-loader.exe, run as administrator, gets the 3DMigoto loader library into a game. Hook mode installs a
-// Windows hook and waits for the game to pick the library up, inject mode writes it into the running game.
-// The library is checked against its expected SHA-256 first.
+// Runs as administrator to get the 3DMigoto loader library into a game, by Windows hook or by injection.
+// The loader library and the module are pinned and checked against their expected SHA-256 before use.
 
 #[cfg(windows)]
 mod host {
@@ -29,12 +28,14 @@ mod host {
     use windows_sys::Win32::UI::WindowsAndMessaging::HHOOK;
 
     use peebify_helpers::common::process::{
-        create_log_file, find_processes, process_alive, visible_windows_of, PinnedLibrary,
+        create_log_file, find_processes_under, process_alive, root_forms, visible_windows_of, PinnedLibrary,
     };
     use peebify_helpers::common::wide;
     use peebify_helpers::mods::*;
+    use peebify_helpers::overlay::section::watchdog;
 
     const POLL: Duration = Duration::from_millis(100);
+    const HANDOFF_LIMIT: Duration = Duration::from_secs(10 * 60);
     const MAPPED_TIMEOUT: Duration = Duration::from_secs(180);
     const UNREADABLE_GRACE: Duration = Duration::from_secs(15);
     const RELAUNCH_GRACE: Duration = Duration::from_secs(20);
@@ -51,10 +52,12 @@ mod host {
     struct Log(Option<File>);
 
     impl Log {
+        // Opens the log file at the path, or a log that writes nowhere when there is none.
         fn open(path: Option<&Path>) -> Log {
             Log(path.and_then(|p| create_log_file(p).ok()))
         }
 
+        // Writes one line to the log file and flushes it, doing nothing when there is no log.
         fn line(&mut self, text: &str) {
             if let Some(file) = self.0.as_mut() {
                 let _ = writeln!(file, "{text}");
@@ -63,16 +66,19 @@ mod host {
         }
     }
 
+    // Creates or opens the named manual-reset event.
     fn open_event(name: &str) -> HANDLE {
         let name = wide(name);
         unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) }
     }
 
+    // Opens an existing named event for waiting, or gives a null handle when it does not exist.
     fn open_existing_event(name: &str) -> HANDLE {
         let name = wide(name);
         unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) }
     }
 
+    // Tells whether the event is set, without waiting, and false for a null handle.
     fn signalled(event: HANDLE) -> bool {
         !event.is_null() && unsafe { WaitForSingleObject(event, 0) } == WAIT_OBJECT_0
     }
@@ -80,17 +86,26 @@ mod host {
     struct Stop {
         own: HANDLE,
         all: HANDLE,
+        launched: HANDLE,
+        launcher: Option<watchdog::Launcher>,
     }
 
     impl Stop {
+        // Tells whether the loader was asked to stop or the launcher has gone away.
         fn requested(&self) -> bool {
-            signalled(self.own) || signalled(self.all)
+            signalled(self.own) || signalled(self.all) || watchdog::gone(&self.launcher)
+        }
+
+        // Tells whether the launcher has signalled that it handed the game off.
+        fn handed_off(&self) -> bool {
+            signalled(self.launched)
         }
     }
 
     impl Drop for Stop {
+        // Closes the stop, stop-all and launched event handles that were opened.
         fn drop(&mut self) {
-            for handle in [self.own, self.all] {
+            for handle in [self.own, self.all, self.launched] {
                 if !handle.is_null() {
                     unsafe { CloseHandle(handle) };
                 }
@@ -98,8 +113,11 @@ mod host {
         }
     }
 
+    static ROOTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+    // Returns the running processes with the target name inside the allowed roots.
     fn live_targets(name: &str) -> Vec<u32> {
-        find_processes(name)
+        find_processes_under(name, ROOTS.get().map_or(&[], Vec::as_slice))
             .into_iter()
             .filter(|&pid| process_alive(pid))
             .collect()
@@ -112,6 +130,7 @@ mod host {
         Unreadable(u32),
     }
 
+    // Tells whether the module is loaded in the process, or that its module list cannot be read yet.
     fn module_mapped(pid: u32, module: &Path) -> Mapped {
         let snapshot =
             unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) };
@@ -162,8 +181,10 @@ mod host {
         }
     }
 
+    // Waits for the target to start, timing out after the handoff wait or the overall handoff limit.
     fn wait_for_target(options: &Options, stop: &Stop, log: &mut Log) -> Result<u32, i32> {
-        let deadline = Instant::now() + options.timeout;
+        let started = Instant::now();
+        let mut deadline = None;
         loop {
             if let Some(&pid) = live_targets(&options.target).first() {
                 log.line(&format!("target {} is running as pid {pid}", options.target));
@@ -173,7 +194,11 @@ mod host {
                 log.line("stopped by the launcher before the target appeared");
                 return Err(EXIT_STOPPED);
             }
-            if Instant::now() >= deadline {
+            if deadline.is_none() && stop.handed_off() {
+                log.line("the launcher handed the game off");
+                deadline = Some(Instant::now() + options.timeout);
+            }
+            if deadline.map_or(started.elapsed() >= HANDOFF_LIMIT, |deadline| Instant::now() >= deadline) {
                 log.line(&format!(
                     "target {} did not appear within {} s",
                     options.target,
@@ -185,6 +210,7 @@ mod host {
         }
     }
 
+    // Waits until the module is mapped into a target process, following the game through a quick relaunch.
     fn wait_until_mapped(
         options: &Options,
         module: &Path,
@@ -259,6 +285,7 @@ mod host {
         TimedOut,
     }
 
+    // Waits for the process to show a visible window, reporting exit, stop or timeout instead.
     fn wait_for_window(pid: u32, stop: &Stop) -> WindowWait {
         let deadline = Instant::now() + WINDOW_TIMEOUT;
         loop {
@@ -278,6 +305,7 @@ mod host {
         }
     }
 
+    // Keeps the hook in place until the game's window is up, following up to three restarts.
     fn hold_hook(options: &Options, module: &Path, first: u32, stop: &Stop, log: &mut Log) -> i32 {
         let mut next = first;
         for _ in 0..HOOK_FOLLOWS {
@@ -329,6 +357,7 @@ mod host {
         inject: InjectFn,
     }
 
+    // Opens and pins the library file and checks its SHA-256, loading it unchecked when no hash was passed.
     fn pin_checked(
         path: &Path,
         expected: Option<[u8; 32]>,
@@ -369,6 +398,7 @@ mod host {
         }
     }
 
+    // Loads the checked 3DMigoto loader and finds its hook, unhook and inject exports.
     fn load_library(options: &Options, log: &mut Log) -> Result<Library, i32> {
         let pinned = pin_checked(&options.dll, options.dll_sha256, log).ok_or(EXIT_DLL_LOAD)?;
         let module = pinned.load().map_err(|error| {
@@ -399,6 +429,7 @@ mod host {
         })
     }
 
+    // Returns the path as a null-terminated wide string.
     fn wide_path(path: &Path) -> Vec<u16> {
         path.as_os_str()
             .encode_wide()
@@ -406,6 +437,7 @@ mod host {
             .collect()
     }
 
+    // Installs the loader's hook, signals ready, holds it until the module lands, then removes it.
     fn run_hook(
         options: &Options,
         library: &Library,
@@ -443,6 +475,7 @@ mod host {
         outcome
     }
 
+    // Signals ready, waits for the target and injects the module into it, retrying on a fresh pid.
     fn run_inject(
         options: &Options,
         library: &Library,
@@ -480,6 +513,7 @@ mod host {
         EXIT_OK
     }
 
+    // Reads the options, sets up the stop events and log, and runs hook or inject mode to an exit code.
     pub fn main() -> i32 {
         let arguments: Vec<String> = std::env::args().skip(1).collect();
         let options = match parse_options(&arguments) {
@@ -508,9 +542,19 @@ mod host {
         let stop = Stop {
             own: open_event(&format!("{}{STOP_EVENT_SUFFIX}", options.event)),
             all: open_existing_event(STOP_ALL_EVENT),
+            launched: open_event(&format!("{}{LAUNCHED_EVENT_SUFFIX}", options.event)),
+            launcher: watchdog::open(options.launcher_pid),
         };
         if stop.all.is_null() {
             log.line("the launcher's shared stop event is not available");
+        }
+        if stop.launcher.is_none() {
+            log.line("the launcher cannot be watched, so this loader only stops when asked or when its wait runs out");
+        }
+        if let Some(root) = &options.root {
+            let roots = root_forms(root);
+            log.line(&format!("only a target inside {} counts", roots.join(" or ")));
+            let _ = ROOTS.set(roots);
         }
 
         let library = match load_library(&options, &mut log) {
@@ -534,11 +578,13 @@ mod host {
     }
 }
 
+// Exits with the code the mod loader run returns.
 #[cfg(windows)]
 fn main() {
     std::process::exit(host::main());
 }
 
+// Exits with a failure code, since the launch shim only works on Windows.
 #[cfg(not(windows))]
 fn main() {
     std::process::exit(1);

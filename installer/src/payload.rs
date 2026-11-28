@@ -1,6 +1,6 @@
 // ------------ Installer Payload ------------
 // The launcher files travel inside setup.exe: tar + xz (x86 filter) glued to the end, then a manifest and a footer
-// with a SHA-256. scripts/build-installer.js packs it, and install checks and unpacks it into the install folder.
+// with a SHA-256. xtask/src/pack.rs packs it, and install checks and unpacks it into the install folder.
 
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
@@ -28,6 +28,7 @@ pub struct Footer {
 }
 
 impl Footer {
+    // Reads the footer fields from its fixed layout, or nothing when the magic tag is missing.
     pub fn from_bytes(buf: &[u8; FOOTER_LEN]) -> Option<Self> {
         if &buf[0..8] != FOOTER_MAGIC {
             return None;
@@ -66,6 +67,7 @@ pub struct Payload {
 }
 
 impl Payload {
+    // Opens the payload glued to a setup exe, giving nothing for a plain stub and failing on a damaged one.
     pub fn open(exe: &Path) -> Result<Option<Payload>, String> {
         let mut f = File::open(exe).map_err(|e| format!("open {}: {e}", exe.display()))?;
         let total = f.seek(SeekFrom::End(0)).map_err(|e| format!("seek: {e}"))?;
@@ -121,15 +123,18 @@ impl Payload {
         }))
     }
 
+    // Opens the payload attached to the running setup exe.
     pub fn open_current_exe() -> Result<Option<Payload>, String> {
         let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
         Self::open(&exe)
     }
 
+    // Checks the payload and manifest against the footer's checksum.
     pub fn verify(&self) -> Result<(), String> {
         self.verify_with_progress(|_| {})
     }
 
+    // Checks the payload against its checksum while reporting how far it got.
     pub fn verify_with_progress(&self, mut progress: impl FnMut(f32)) -> Result<(), String> {
         let mut f = File::open(&self.exe_path).map_err(|e| format!("open: {e}"))?;
         f.seek(SeekFrom::Start(self.footer.payload_offset))
@@ -152,6 +157,7 @@ impl Payload {
         Ok(())
     }
 
+    // Returns a reader that unpacks the xz stream, plus a counter of compressed bytes read so far.
     fn decoder(&self) -> Result<(Decoder, Arc<AtomicU64>), String> {
         let f = File::open(&self.exe_path).map_err(|e| format!("open: {e}"))?;
         let region = SectionReader::new(f, self.footer.payload_offset, self.footer.payload_len)
@@ -162,6 +168,7 @@ impl Payload {
         Ok((reader, counter))
     }
 
+    // Lists the files in the payload by reading it through to the end.
     pub fn list(&self) -> Result<Vec<String>, String> {
         let (reader, _) = self.decoder()?;
         let mut archive = tar::Archive::new(reader);
@@ -183,6 +190,7 @@ impl Payload {
         Ok(files)
     }
 
+    // Unpacks the payload into a folder, refusing links and unsafe paths, and returns the files written.
     pub fn extract_to(
         &self,
         dest: &Path,
@@ -225,6 +233,7 @@ impl Payload {
         Ok(written)
     }
 
+    // Writes the setup exe without its payload, which becomes the installed uninstaller.
     pub fn write_stub_copy(&self, dest: &Path) -> Result<(), String> {
         let mut src = File::open(&self.exe_path).map_err(|e| format!("open: {e}"))?;
         let mut out = File::create(dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
@@ -242,6 +251,7 @@ impl Payload {
     }
 }
 
+// Tells whether a name is a single plain file name with no folders, drive or stream part.
 fn is_plain_file_name(name: &str) -> bool {
     let mut components = Path::new(name).components();
     matches!(components.next(), Some(std::path::Component::Normal(_)))
@@ -255,6 +265,7 @@ struct SectionReader {
 }
 
 impl SectionReader {
+    // Opens a reader over one section of the file, starting at its offset.
     fn new(mut file: File, offset: u64, len: u64) -> std::io::Result<Self> {
         file.seek(SeekFrom::Start(offset))?;
         Ok(Self {
@@ -265,6 +276,7 @@ impl SectionReader {
 }
 
 impl Read for SectionReader {
+    // Reads from the section and stops at its end, even when the file goes on.
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.remaining == 0 {
             return Ok(0);
@@ -282,18 +294,21 @@ struct CountingReader<R> {
 }
 
 impl<R> CountingReader<R> {
+    // Wraps a reader so the bytes passing through it are counted.
     fn new(inner: R) -> Self {
         Self {
             inner,
             count: Default::default(),
         }
     }
+    // Returns a shared handle to the running byte count, readable from elsewhere.
     fn counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
         self.count.clone()
     }
 }
 
 impl<R: Read> Read for CountingReader<R> {
+    // Reads from the wrapped reader and adds what came through to the count.
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
         self.count
@@ -320,5 +335,34 @@ mod tests {
         for bad in ["", ".", "..", r"..\x.exe", "a/b.exe", r"C:\x.exe", "C:x.exe", "x.exe:ads", r"\\s\x.exe"] {
             assert!(!is_plain_file_name(bad), "{bad}");
         }
+    }
+
+    fn setup_in_format(tag: &str, format_version: u32) -> PathBuf {
+        let (stub, payload) = (b"MZ stub".as_slice(), b"packed".as_slice());
+        let manifest = br#"{"formatVersion":2,"version":"1.2.3","mainBinary":"peebify-launcher.exe","estimatedSizeKb":1,"fileCount":1,"createdAt":""}"#;
+        let mut footer = [0u8; FOOTER_LEN];
+        footer[0..8].copy_from_slice(FOOTER_MAGIC);
+        footer[8..12].copy_from_slice(&format_version.to_le_bytes());
+        for (at, value) in [(16, stub.len()), (24, payload.len()), (32, stub.len() + payload.len()), (40, manifest.len())] {
+            footer[at..at + 8].copy_from_slice(&(value as u64).to_le_bytes());
+        }
+        let path = std::env::temp_dir().join(format!("peebify-payload-test-{tag}-{}.exe", std::process::id()));
+        std::fs::write(&path, [stub, payload, manifest.as_slice(), footer.as_slice()].concat()).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_payload_in_a_format_this_stub_does_not_know_is_refused() {
+        let known = setup_in_format("known", FORMAT_VERSION);
+        assert_eq!(Payload::open(&known).unwrap().map(|p| p.manifest.version), Some("1.2.3".to_string()));
+        for other in [FORMAT_VERSION - 1, FORMAT_VERSION + 1] {
+            let setup = setup_in_format(&format!("v{other}"), other);
+            assert_eq!(
+                Payload::open(&setup).err(),
+                Some(format!("payload format v{other} is not supported by this stub (expected v{FORMAT_VERSION})"))
+            );
+            let _ = std::fs::remove_file(setup);
+        }
+        let _ = std::fs::remove_file(known);
     }
 }

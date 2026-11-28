@@ -1,0 +1,28 @@
+[package]
+name = "peebify-shader-recorder"
+version = "0.1.0"
+description = "Peebify shader recorder — the DLL a helper hooks into a game to save the shaders it creates"
+authors = ["Peebify"]
+license = "GPL-3.0-only"
+edition = "2021"
+publish = false
+
+[lib]
+name = "peebify_shader_recorder"
+crate-type = ["cdylib"]
+
+[dependencies]
+peebify-helpers = { path = "..", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }

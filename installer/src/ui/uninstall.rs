@@ -1,7 +1,6 @@
 // ------------ Uninstall Window ------------
-// What opens from Installed apps or uninstall.exe, running from the temp copy setup makes of itself. Lets you also
-// delete settings and installed games (Steam and protected folders are kept), then removes everything in the same
-// window and ends on All done, a partial result or Failed with Retry.
+// Opens from Installed apps or uninstall.exe and runs from the temp copy setup makes of itself.
+// Can also delete settings and games (Steam and protected folders are kept), ending on done, partial or Failed.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -26,6 +25,7 @@ pub struct Launch {
     pub start: Start,
 }
 
+// Returns the rail's version line, or a plain installed note when the manifest cannot be read.
 fn identity_line(install_dir: &Path) -> String {
     match InstallManifest::load(install_dir) {
         Ok(manifest) => format!("Version {}", manifest.version),
@@ -39,6 +39,7 @@ struct GameDir {
 }
 
 impl GameDir {
+    // Returns the game folder's own name, or its full path when it has none.
     fn name(&self) -> String {
         self.path
             .file_name()
@@ -47,6 +48,7 @@ impl GameDir {
     }
 }
 
+// Measures each game folder on a background thread, filling its size slot and repainting as it goes.
 fn measure_games(dirs: Vec<PathBuf>, sizes: Arc<Mutex<Vec<Option<u64>>>>, ctx: egui::Context) {
     std::thread::spawn(move || {
         for (i, dir) in dirs.iter().enumerate() {
@@ -59,6 +61,7 @@ fn measure_games(dirs: Vec<PathBuf>, sizes: Arc<Mutex<Vec<Option<u64>>>>, ctx: e
     });
 }
 
+// Opens the uninstall window, starting on the choices page or straight on removal when already chosen.
 pub fn run(launch: Launch) -> eframe::Result<i32> {
     let identity = identity_line(&launch.install_dir);
     let games: Vec<GameDir> = match launch.start {
@@ -135,12 +138,14 @@ struct UninstallApp {
 }
 
 impl UninstallApp {
+    // Tells whether any listed game folder may actually be deleted.
     fn any_removable(&self) -> bool {
         self.games
             .iter()
             .any(|g| g.verdict == GameDirVerdict::Removable)
     }
 
+    // Builds the uninstall options from the ticked boxes, dropping games when none are removable.
     fn options(&self) -> UninstallOptions {
         UninstallOptions {
             install_dir: self.install_dir.clone(),
@@ -149,6 +154,7 @@ impl UninstallApp {
         }
     }
 
+    // Clears the last result and starts the removal engine with the given options.
     fn start_removal(&mut self, opts: UninstallOptions) {
         self.error = None;
         self.warnings.clear();
@@ -156,9 +162,10 @@ impl UninstallApp {
         self.pacer = ui::Pacer::new("Closing the launcher…");
         self.screen = Screen::Removing;
         self.last_run = Some(opts.clone());
-        self.rx = Some(ui::spawn_engine(move |sink| perform_uninstall(&opts, sink)));
+        self.rx = Some(ui::spawn_engine(move |sink| perform_uninstall(&opts, false, sink)));
     }
 
+    // Takes the engine's events, collecting warnings and switching to Failed or back to Choose.
     fn drain_events(&mut self) {
         while let Some(event) = ui::next_event(&mut self.rx, &mut self.pacer) {
             match event {
@@ -178,6 +185,7 @@ impl UninstallApp {
         }
     }
 
+    // Starts removal here when already staged, otherwise relaunches from a temp copy and closes.
     fn begin(&mut self, ctx: &egui::Context) {
         let opts = self.options();
         if self.staged {
@@ -192,10 +200,12 @@ impl UninstallApp {
 }
 
 impl eframe::App for UninstallApp {
+    // Gives the window's clear color so the glass background shows through.
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         ui::clear_color()
     }
 
+    // Draws the current page in the split layout and keeps the window open while removal runs.
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &root.ctx().clone();
         self.chrome.apply();
@@ -244,6 +254,7 @@ impl eframe::App for UninstallApp {
 }
 
 impl UninstallApp {
+    // Draws the choices page with the delete boxes and the Uninstall and Keep it buttons.
     fn page_choose(&mut self, ui_: &mut egui::Ui, ctx: &egui::Context) {
         ui::page_title(ui_, 12.0, "Uninstall", 26.0);
 
@@ -283,6 +294,7 @@ impl UninstallApp {
         }
     }
 
+    // Draws the sliding list of game folders with their sizes, or a kept tag for Steam and protected ones.
     fn game_list(&mut self, ui_: &mut egui::Ui) {
         let ctx = ui_.ctx().clone();
         let id = egui::Id::unique("uninstall-games");
@@ -377,6 +389,7 @@ impl UninstallApp {
         ui_.allocate_exact_size(egui::vec2(width, shown), egui::Sense::hover());
     }
 
+    // Draws the removing page with the paced progress bar and its current phase.
     fn page_removing(&mut self, ui_: &mut egui::Ui) {
         ui::page_title(ui_, 14.0, "Uninstalling", 25.0);
         let percent = self.pacer.percent();
@@ -384,6 +397,7 @@ impl UninstallApp {
         ui::progress_block(ui_, "uninstall-progress", &label, percent);
     }
 
+    // Draws the finished page, showing the warnings and an Open log link when some items stayed.
     fn page_removed(&mut self, ui_: &mut egui::Ui, ctx: &egui::Context) {
         let partial = !self.warnings.is_empty();
         ui::page_title(ui_, 16.0, if partial { "Mostly done" } else { "All done" }, 32.0);
@@ -429,6 +443,7 @@ impl UninstallApp {
         }
     }
 
+    // Draws the failure page and retries the last removal or closes, as the user picks.
     fn page_failed(&mut self, ui_: &mut egui::Ui, ctx: &egui::Context) {
         let err = self.error.clone().unwrap_or_default();
         let can_retry = self.last_run.is_some();
