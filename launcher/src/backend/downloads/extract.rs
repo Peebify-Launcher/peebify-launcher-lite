@@ -1,22 +1,24 @@
 // ------------ Archive Extraction ------------
 // Runs the unpacking tools games ship in (7-Zip and hpatchz) below normal priority while a game runs, flushes what
 // they wrote before anything records it as installed, and weighs each archive's share of the unpacking progress.
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
-use peebify_transfer::part::discard_part;
 use peebify_transfer::Sealed;
+use peebify_transfer::part::discard_part;
 use serde_json::json;
 
+use crate::backend::downloads::engine::JobCore;
+use crate::backend::downloads::install::GameDownloadManager;
+use crate::backend::downloads::manifest::{Container, Entry, PatchFile, PatchJob, Patched, Patcher};
+use crate::backend::downloads::queue::Phase;
+use crate::backend::downloads::validator::PART_ARTIFACT_SUFFIXES;
 use crate::backend::system::fs_util::{manifest_key, safe_join};
-use crate::backend::system::process_utils::CREATE_NO_WINDOW;
-use super::engine::{GameDownloadManager, JobCore};
-use super::manifest::{Container, Entry, PatchFile, PatchJob, Patched, Patcher};
-use super::queue::Phase;
-use super::validator::PART_ARTIFACT_SUFFIXES;
+use crate::backend::system::process::CREATE_NO_WINDOW;
 
 // ------------ 7-Zip ------------
 // Finds the extractor (the bundled copy, or one on the system) and runs it with progress.
@@ -232,7 +234,7 @@ pub(super) fn remove_downloaded_packages(packages: &[PathBuf]) {
 
 // Tells whether the archives still need unpacking, false when that version is already installed.
 pub(in crate::backend) fn needs_unpack(install_path: &Path, version: &str) -> bool {
-    match crate::backend::library::game_manager::local_game_version_at(install_path) {
+    match crate::backend::library::launch::local_game_version_at(install_path) {
         Some(local) if crate::backend::system::fs_util::same_version(&local, version) => {
             log::info!(
                 "Split-archive install: installed version {local} matches remote {version}; skipping package validation (installer archives may already be removed after extraction)."
@@ -379,41 +381,44 @@ pub(super) async fn split_archives(
 }
 
 // ------------ Packages ------------
-// A game that ships one package unpacks it with its own reader or tool, which its container carries.
+// A game that ships its own packages unpacks each with its own reader or tool, which its container carries.
 pub(in crate::backend) const VERIFIED_SUFFIX: &str = ".verified";
 
-// Unpacks a single-package game with its container's unpacker and flushes what it wrote.
+// Unpacks every package of a container with its unpacker, in order, and flushes what they wrote.
 pub(super) async fn unpack_package(
     job: &Arc<JobCore>,
     dir: &Path,
     container: &Container,
     wanted: Option<&HashSet<String>>,
 ) -> Result<(Vec<Entry>, Sealed), String> {
-    let (Some(unpacker), Some(part)) = (&container.unpack, container.parts.first()) else {
+    let (Some(unpacker), false) = (&container.unpack, container.parts.is_empty()) else {
         return Err("There is no package to unpack.".to_string());
     };
-    let unpacked = unpacker.unpack(job, dir, &safe_join(dir, &part.path)?, wanted).await?;
-    Ok((unpacked.files, seal_extracted(vec![unpacked.written]).await?))
+    let (mut files, mut written) = (Vec::new(), Vec::new());
+    for part in &container.parts {
+        let unpacked = unpacker.unpack(job, dir, &safe_join(dir, &part.path)?, wanted).await?;
+        files.extend(unpacked.files);
+        written.push(unpacked.written);
+    }
+    Ok((files, seal_extracted(written).await?))
 }
 
-// Removes package files of other versions an older download left beside the current one.
+// Removes package files of other versions an older download left beside the current ones.
 pub(in crate::backend) fn remove_other_packages(dir: &Path, container: &Container) {
-    let (Some(unpacker), Some(part)) = (&container.unpack, container.parts.first()) else {
+    let Some(unpacker) = &container.unpack else {
         return;
     };
-    let Ok(keep) = safe_join(dir, &part.path) else {
-        return;
-    };
-    let (Some(folder), Some(keep_name)) = (keep.parent(), keep.file_name().map(|n| n.to_string_lossy().into_owned())) else {
-        return;
-    };
-    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+    let kept: Vec<PathBuf> = container.parts.iter().filter_map(|part| safe_join(dir, &part.path).ok()).collect();
+    let names: HashSet<String> =
+        kept.iter().filter_map(|path| path.file_name()).map(|name| name.to_string_lossy().into_owned()).collect();
+    let folders: HashSet<&Path> = kept.iter().filter_map(|path| path.parent()).collect();
+    for entry in folders.into_iter().flat_map(|folder| std::fs::read_dir(folder).into_iter().flatten().flatten()) {
         let name = entry.file_name().to_string_lossy().into_owned();
         let stem = name
             .strip_suffix(VERIFIED_SUFFIX)
             .or_else(|| PART_ARTIFACT_SUFFIXES.iter().find_map(|suffix| name.strip_suffix(suffix)))
             .unwrap_or(&name);
-        if stem != keep_name && unpacker.is_package(stem) {
+        if !names.contains(stem) && unpacker.is_package(stem) {
             match std::fs::remove_file(entry.path()) {
                 Ok(()) => log::info!("Removed {name}, left by an older download."),
                 Err(e) => log::warn!("Could not remove the old download {name} ({e})."),
@@ -816,11 +821,16 @@ pub(super) fn archive_weights(archives: &[PathBuf], parts: &[Entry]) -> HashMap<
 }
 
 // ------------ Tests ------------
-// The 7-Zip listing parser, damaged archive detection, the size weighting of unpacking progress and single-file patches.
+
 #[cfg(test)]
 mod tests {
     use crate::backend::system::fs_util::TempDir;
+
     use super::*;
+
+    // ------------ Archive Extraction Tests ------------
+    // The 7-Zip listing parser, damaged archive detection, the size weighting of unpacking progress and single-file
+    // patches.
 
     fn res(dest: &str, size: u64) -> Entry {
         Entry::new(dest, size, crate::backend::downloads::manifest::Hash::None, "")

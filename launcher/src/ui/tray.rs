@@ -3,7 +3,6 @@
 
 use std::sync::Mutex;
 
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, NOTIFY_ICON_MESSAGE,
@@ -14,10 +13,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MSGFLT_ALLOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
     WM_RBUTTONUP, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPED,
 };
+use windows::core::PCWSTR;
 
+use crate::Px;
 use crate::thread::{lock, Message, Ui};
 use crate::window::{self, taskbar_created, wide, Answers, Spec, WindowId, TRAY_CALLBACK};
-use crate::Px;
 
 const WINDOW_CLASS: &str = "PeebifyTray";
 const TIP_ROOM: usize = 127;
@@ -334,23 +334,26 @@ fn build(entries: &[Entry]) -> Option<HMENU> {
 }
 
 // ------------ Tests ------------
-// Every test uses a fake shell that writes down its calls, so none puts an icon in the notification area, and no
-// test shows a menu.
 
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
     use std::time::Duration;
 
-    use windows::core::{GUID, PWSTR};
     use windows::Win32::UI::Shell::NIF_GUID;
     use windows::Win32::UI::WindowsAndMessaging::{
         DestroyIcon, GetMenuItemCount, GetMenuItemInfoW, IsWindow, SendMessageW, MENUITEMINFOW, MFS_GRAYED,
         MFT_SEPARATOR, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, WM_CLOSE, WM_MOUSEMOVE,
     };
+    use windows::core::{GUID, PWSTR};
+
+    use crate::thread::{seat, Running};
 
     use super::*;
-    use crate::thread::{seat, Running};
+
+    // ------------ Tray Icon Tests ------------
+    // Every test uses a fake shell that writes down its calls, so none puts an icon in the notification area, and no
+    // test shows a menu.
 
     const TIP: &str = "Peebify Launcher";
 

@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use parking_lot::Mutex;
@@ -631,10 +631,15 @@ pub fn record_rpc(channel: &str, elapsed: Duration, result: &Result<Value, Strin
     }
 }
 
+// ------------ Tests ------------
+
 #[cfg(test)]
 mod tests {
-    use super::*;
     use serde_json::json;
+
+    use super::*;
+
+    // ------------ Launcher Logger Tests ------------
 
     #[test]
     fn reply_error_reads_only_real_failures() {

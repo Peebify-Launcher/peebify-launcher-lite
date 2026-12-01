@@ -352,11 +352,13 @@ pub(crate) fn spots(editor: &mut Editor, look: &FieldLook, size: (f32, f32), sca
 }
 
 // ------------ Tests ------------
-// The steps read from copied messages, and the clauses and kept range of a composition.
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------ Input Methods Tests ------------
+    // The steps read from copied messages, and the clauses and kept range of a composition.
 
     fn composed(lparam: isize, composition: &str, result: &str, attrs: &[u8], cursor: i32) -> Message {
         let payload = Payload::Ime {

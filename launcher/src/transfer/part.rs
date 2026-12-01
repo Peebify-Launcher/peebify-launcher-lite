@@ -304,9 +304,13 @@ pub fn set_sparse(_file: &std::fs::File, _sparse: bool) -> bool {
     false
 }
 
+// ------------ Tests ------------
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------ Part Files Tests ------------
 
     #[test]
     fn an_old_v1_sidecar_loads_as_the_ranges_it_claims() {

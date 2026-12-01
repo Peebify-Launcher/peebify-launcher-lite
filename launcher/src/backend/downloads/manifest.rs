@@ -1,34 +1,33 @@
 // ------------ Game Manifests ------------
 // What a publisher says its game holds: files with their sources and checksums, folders, archives and patches.
 // Also the file and chunk executors that fetch entries, and the Publisher trait every game implements.
+
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use futures::future::BoxFuture;
 use md5::{Digest, Md5};
 use parking_lot::Mutex;
-use peebify_transfer::control::{FileEvent as Event, FileHooks as Hooks};
+use peebify_transfer::control::{Control, FileEvent, FileEvent as Event, FileHooks, FileHooks as Hooks, RunGate};
 use peebify_transfer::files::SharedFile;
 use peebify_transfer::part::with_suffix;
-use peebify_transfer::{FileSpec, Sealed};
+use peebify_transfer::{ChunkError, ChunkSink, FileSpec, Sealed};
 use serde_json::{json, Value};
 
+use crate::backend::downloads::engine::{note_write, BeforeWrite, JobCore, JobKind};
+use crate::backend::downloads::extract::Extracted;
+use crate::backend::downloads::install::{file_url, Preview};
+use crate::backend::downloads::validator::{update_game_config_file, FileCheck, Record, Triage};
 use crate::backend::games::{bd2, bluepoch, dna, gf2, hypergryph, kuro, nte, sophon, yostar};
-use crate::backend::library::game_manager::local_game_version_at;
 use crate::backend::library::game_profiles::InstallMode;
-use crate::backend::system::fs_util::{json_version, md5_hex, safe_join, write_all_at, CRC32_PREFIX, CRC64_PREFIX};
+use crate::backend::library::launch::local_game_version_at;
+use crate::backend::system::fs_util::{
+    json_version, md5_hex, safe_join, write_all_at, write_atomic, CRC32_PREFIX, CRC64_PREFIX,
+};
 use crate::backend::system::host::App;
-use super::engine::{combine_url, note_write, BeforeWrite, JobCore, JobKind, Preview};
-use super::extract::Extracted;
-use super::validator::{update_game_config_file, FileCheck, Record, Triage};
-
-mod delta;
-
-pub(in crate::backend) use delta::{Base, Delta, Patch, PatchFile, PatchJob, Patched, Patcher};
-pub(super) use delta::PATCH_CANCELLED;
 
 pub(in crate::backend) const MAX_CHUNK_BYTES: u64 = 64 << 20;
 
@@ -42,6 +41,8 @@ pub(in crate::backend) struct Manifest {
     pub(in crate::backend) groups: Vec<String>,
     pub(in crate::backend) listed: Vec<Entry>,
     pub(in crate::backend) deltas: Vec<Delta>,
+    pub(in crate::backend) unpatched: bool,
+    pub(in crate::backend) expiring: bool,
 }
 
 impl Manifest {
@@ -111,6 +112,7 @@ pub(crate) struct Segment {
 pub(crate) struct Store {
     pub(in crate::backend) prefix: Box<str>,
     pub(in crate::backend) compressed: bool,
+    pub(in crate::backend) local: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -236,13 +238,13 @@ impl Entry {
         Self { source: Source::Member { packs: Arc::clone(packs), at: None }, ..self }
     }
 
-    // Reads an entry from a file list item, using its own URL first and else joining the base and path.
+    // Reads an entry from a file list item, using its own URL first and else joining the base and encoded path.
     pub(in crate::backend) fn from_json(value: &Value, base: &str) -> Self {
         let dest = value.get("dest").and_then(Value::as_str).unwrap_or("");
         let url = match value.get("fullUrl").and_then(Value::as_str).filter(|u| !u.is_empty()) {
             Some(url) => url.to_string(),
             None if base.is_empty() => String::new(),
-            None => combine_url(base, dest),
+            None => file_url(base, dest),
         };
         let md5 = value.get("md5").and_then(Value::as_str).unwrap_or("");
         Self::new(dest, json_u64(value.get("size")).unwrap_or(0), Hash::parse(md5), url)
@@ -285,6 +287,164 @@ pub(super) fn make_dirs(dir: &Path, dirs: &[Box<str>]) {
     }
 }
 
+// ------------ Deltas ------------
+// A delta is one patch that turns files of the installed build into files of the new one.
+// Each output keeps its entry's own source, which the engine falls back to whenever a patch cannot be used.
+
+pub(in crate::backend) struct Delta {
+    pub(in crate::backend) patch: Patch,
+    pub(in crate::backend) bases: Vec<Base>,
+    pub(in crate::backend) outputs: Vec<Box<str>>,
+    pub(in crate::backend) apply: Arc<dyn Patcher>,
+}
+
+impl Delta {
+    // Makes a delta from a patch, the old files it reads, the files it writes and its patcher.
+    pub(in crate::backend) fn new(patch: Patch, bases: Vec<Base>, outputs: Vec<Box<str>>, apply: Arc<dyn Patcher>) -> Self {
+        Self { patch, bases, outputs, apply }
+    }
+
+    // Makes a delta that turns one old file into one new file.
+    pub(in crate::backend) fn single(patch: Patch, base: Base, output: impl Into<Box<str>>, apply: Arc<dyn Patcher>) -> Self {
+        Self::new(patch, vec![base], vec![output.into()], apply)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::backend) struct Patch {
+    pub(in crate::backend) url: Box<str>,
+    pub(in crate::backend) offset: Option<u64>,
+    pub(in crate::backend) size: u64,
+    pub(in crate::backend) hash: Hash,
+}
+
+impl Patch {
+    // Describes a patch that is a whole file of its own with a known checksum.
+    pub(in crate::backend) fn whole(url: impl Into<Box<str>>, size: u64, hash: Hash) -> Self {
+        Self { url: url.into(), offset: None, size, hash }
+    }
+
+    // Describes a patch that is a byte range inside a larger file, with no checksum of its own.
+    pub(in crate::backend) fn range(url: impl Into<Box<str>>, offset: u64, length: u64) -> Self {
+        Self { url: url.into(), offset: Some(offset), size: length, hash: Hash::None }
+    }
+
+    // Returns the manifest entry that fetches this patch to the given path.
+    pub(in crate::backend) fn entry(&self, path: impl Into<Box<str>>) -> Entry {
+        let source = match self.offset {
+            Some(offset) => Source::Range { url: self.url.clone(), offset },
+            None => Source::Url(self.url.clone()),
+        };
+        Entry { path: path.into(), size: self.size, hash: self.hash, source, live: false }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::backend) struct Base {
+    pub(in crate::backend) path: Box<str>,
+    pub(in crate::backend) size: u64,
+    pub(in crate::backend) hash: Hash,
+}
+
+impl Base {
+    // Describes an old file a patch reads, with the size and checksum it must have.
+    pub(in crate::backend) fn new(path: impl Into<Box<str>>, size: u64, hash: Hash) -> Self {
+        Self { path: path.into(), size, hash }
+    }
+}
+
+// ------------ Patchers ------------
+// The engine hands a patcher the fetched patch, the checked old files and where each output goes.
+// A patch job is also the transfer core's file hooks, so an applier written against those takes it as it is.
+pub(in crate::backend) trait Patcher: Send + Sync {
+    // Applies the patch, writing every output, and returns the checksums it already knows.
+    fn apply<'a>(&'a self, job: &'a PatchJob) -> BoxFuture<'a, Result<Patched, String>>;
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::backend) struct PatchFile {
+    pub(in crate::backend) rel: Box<str>,
+    pub(in crate::backend) path: PathBuf,
+    pub(in crate::backend) size: u64,
+    pub(in crate::backend) hash: Hash,
+}
+
+#[derive(Clone)]
+pub(in crate::backend) struct PatchJob {
+    pub(in crate::backend) patch: PathBuf,
+    pub(in crate::backend) bases: Vec<PatchFile>,
+    pub(in crate::backend) outputs: Vec<PatchFile>,
+    pub(in crate::backend) control: Arc<dyn Control>,
+    pub(in crate::backend) progress: Arc<dyn Fn(u64) + Send + Sync>,
+}
+
+pub(in crate::backend) const PATCH_CANCELLED: &str = "Download aborted by user.";
+
+impl PatchJob {
+    // Tells whether the job has been cancelled.
+    pub(in crate::backend) fn cancelled(&self) -> bool {
+        self.control.is_cancelled()
+    }
+
+    // Tells whether the job is paused.
+    pub(in crate::backend) fn paused(&self) -> bool {
+        self.control.is_paused()
+    }
+
+    // Returns the cancelled error once the job has been cancelled, and success otherwise.
+    pub(in crate::backend) fn check(&self) -> Result<(), String> {
+        peebify_transfer::check_cancel(self.control.as_ref(), PATCH_CANCELLED)
+    }
+
+    // Reports bytes written to the job's progress.
+    pub(in crate::backend) fn wrote(&self, bytes: u64) {
+        (self.progress)(bytes);
+    }
+}
+
+impl Control for PatchJob {
+    // Tells whether the patch job's underlying job has been cancelled.
+    fn is_cancelled(&self) -> bool {
+        self.control.is_cancelled()
+    }
+
+    // Returns the underlying job's run gate, if it has one.
+    fn gate(&self) -> Option<&RunGate> {
+        self.control.gate()
+    }
+
+    // Tells whether the patch job's underlying job is paused.
+    fn is_paused(&self) -> bool {
+        self.control.is_paused()
+    }
+}
+
+impl FileHooks for PatchJob {
+    // Counts written bytes toward the patch job's progress and ignores other file events.
+    fn event(&self, event: FileEvent) {
+        if let FileEvent::Written { delta } = event {
+            self.wrote(delta);
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub(in crate::backend) struct Patched {
+    pub(in crate::backend) hashes: Vec<Option<Hash>>,
+}
+
+impl Patched {
+    // Returns a result that leaves every output to be checked by hashing.
+    pub(in crate::backend) fn unchecked() -> Self {
+        Self::default()
+    }
+
+    // Returns a result carrying the checksums the patcher computed for each output.
+    pub(in crate::backend) fn hashed(hashes: Vec<Option<Hash>>) -> Self {
+        Self { hashes }
+    }
+}
+
 // ------------ File Executor ------------
 // Entries from a URL, pieces of a shared object and zips go to the transfer core as files. Pieces are written straight
 // into their file, which carries a marker until every piece is in; a zip is fetched beside its file, then unpacked.
@@ -308,7 +468,7 @@ pub(super) fn file_specs(dir: &Path, files: &[Entry], before_write: &BeforeWrite
             }
             Source::Range { url, offset } => {
                 let (md5, url) = (entry.hash.expected(), url.to_string());
-                specs.files.push(FileSpec { md5, url, source_offset: *offset, ..spec });
+                specs.files.push(FileSpec { md5, url, source_offset: *offset, slice: true, ..spec });
             }
             Source::Zip { url, size, hash } => {
                 let zip = with_suffix(&path, ".peebify-zip");
@@ -485,11 +645,18 @@ pub(super) fn scan_segments(
 }
 
 // ------------ Chunk Executor ------------
-// Entries that come from a chunk store are checked chunk by chunk, so only the chunks that fail come again. A chunk
-// several files share is fetched once and written into each of them, in place.
+// Chunked entries are checked chunk by chunk, so only failing chunks come again, and a shared chunk is fetched once.
+// A store may name a folder of pre-downloaded chunks, read before the network; a pre-download fills such a folder.
+
+// Returns where a chunk is kept in a staging folder, or nothing when its name is not a plain file name.
+fn staged_chunk(dir: &Path, name: &str) -> Option<PathBuf> {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.');
+    let fits = !name.is_empty() && name.len() <= 200 && !name.starts_with('.') && name.bytes().all(plain);
+    fits.then(|| dir.join(name))
+}
 
 // Checks a chunked file and returns the entry narrowed to the chunks that fail, or nothing when whole.
-pub(super) fn scan_chunks(
+pub(in crate::backend::downloads) fn scan_chunks(
     path: &Path,
     entry: &Entry,
     scratch: &mut Vec<u8>,
@@ -545,6 +712,7 @@ fn open_asset_file(install_dir: &Path, name: &str, size: u64) -> Result<(PathBuf
     if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
         let _ = std::fs::remove_dir(&path);
     }
+    crate::backend::system::fs_util::ready_for_write(&path);
     let file = crate::backend::system::fs_util::retry_while_locked(|| {
         std::fs::OpenOptions::new()
             .create(true)
@@ -627,7 +795,9 @@ struct ChunkJob {
     compressed: bool,
     md5: [u8; 16],
     size: u64,
+    compressed_size: u64,
     targets: Vec<JobTarget>,
+    local: Option<PathBuf>,
 }
 
 // Plans the chunk fetches so a chunk shared by several files is downloaded only once.
@@ -661,10 +831,12 @@ fn build_chunk_jobs(files: &[Entry]) -> (Vec<Target>, Vec<ChunkJob>, Vec<peebify
                         size_hint: chunk.compressed_size,
                     });
                     jobs.push(ChunkJob {
+                        local: store.local.as_deref().and_then(|dir| staged_chunk(dir, &name)),
                         name,
                         compressed: store.compressed,
                         md5: chunk.md5,
                         size: chunk.size,
+                        compressed_size: chunk.compressed_size,
                         targets: vec![target],
                     });
                 }
@@ -718,10 +890,9 @@ struct ChunkWriter {
     ledger: Arc<peebify_transfer::Ledger>,
 }
 
-impl peebify_transfer::ChunkSink for ChunkWriter {
+impl ChunkSink for ChunkWriter {
     // Writes a fetched chunk into every file that holds it and hands finished files to the ledger.
-    fn accept(&self, index: usize, raw: bytes::Bytes) -> Result<(), peebify_transfer::ChunkError> {
-        use peebify_transfer::ChunkError;
+    fn accept(&self, index: usize, raw: bytes::Bytes) -> Result<(), ChunkError> {
         let job = &self.jobs[index];
         let bytes = decode_chunk(job, &raw).map_err(ChunkError::Corrupt)?;
         for t in &job.targets {
@@ -751,8 +922,54 @@ impl peebify_transfer::ChunkSink for ChunkWriter {
     }
 }
 
-// Downloads chunked entries into their files in place and creates the ones that have no chunks.
-pub(super) async fn fetch_chunked(
+struct Remaining {
+    writer: Arc<ChunkWriter>,
+    indexes: Vec<usize>,
+}
+
+impl ChunkSink for Remaining {
+    // Hands a fetched chunk to the writer under its place in the full list of chunks.
+    fn accept(&self, index: usize, raw: bytes::Bytes) -> Result<(), ChunkError> {
+        match self.indexes.get(index) {
+            Some(at) => self.writer.accept(*at, raw),
+            None => Err(ChunkError::Fatal(format!("chunk {index} was not planned"))),
+        }
+    }
+}
+
+// Writes the chunks found staged on disk through the writer and returns the indexes it served.
+async fn take_staged(writer: &Arc<ChunkWriter>) -> Result<HashSet<usize>, String> {
+    let staged: Vec<(usize, PathBuf)> =
+        writer.jobs.iter().enumerate().filter_map(|(index, job)| Some((index, job.local.clone()?))).collect();
+    if staged.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let writer = Arc::clone(writer);
+    crate::backend::system::host::spawn_blocking(move || {
+        let mut served = HashSet::new();
+        for (index, path) in staged {
+            if writer.hooks.is_cancelled() {
+                return Err("Operation cancelled by user.".to_string());
+            }
+            let Ok(raw) = std::fs::read(&path) else {
+                continue;
+            };
+            match writer.accept(index, bytes::Bytes::from(raw)) {
+                Ok(()) => {
+                    served.insert(index);
+                }
+                Err(ChunkError::Corrupt(e)) => log::warn!("A pre-downloaded chunk is damaged, so it comes again: {e}"),
+                Err(ChunkError::Fatal(e)) => return Err(e),
+            }
+        }
+        Ok(served)
+    })
+    .await
+    .map_err(|e| format!("pre-downloaded chunk task failed: {e}"))?
+}
+
+// Downloads chunked entries into their files in place, reading staged chunks first, and creates the empty ones.
+async fn fetch_chunked(
     install_dir: &Path,
     files: &[Entry],
     job: Arc<dyn peebify_transfer::JobHooks>,
@@ -805,12 +1022,23 @@ pub(super) async fn fetch_chunked(
         hooks,
         ledger: Arc::clone(&ledger),
     });
+    let served = take_staged(&writer).await?;
+    let sink: Arc<dyn ChunkSink> = if served.is_empty() {
+        writer
+    } else {
+        let left = unique - served.len();
+        log::info!("Read {} chunk(s) from the pre-download, {left} still come from the network.", served.len());
+        let indexes = (0..unique).filter(|index| !served.contains(index)).collect();
+        Arc::new(Remaining { writer, indexes })
+    };
+    let specs: Vec<peebify_transfer::ChunkSpec> =
+        specs.into_iter().enumerate().filter(|(index, _)| !served.contains(index)).map(|(_, spec)| spec).collect();
     let (report, sealed) = peebify_transfer::fetch_chunks(
         &crate::backend::system::http::shared_transfer(),
         job,
         &ledger,
         specs,
-        writer as Arc<dyn peebify_transfer::ChunkSink>,
+        sink,
         MAX_CHUNK_BYTES,
     )
     .await?;
@@ -821,6 +1049,82 @@ pub(super) async fn fetch_chunked(
         report.refetched
     );
     Ok(sealed)
+}
+
+// ------------ Staged Chunks ------------
+// A pre-download keeps each chunk's body as it came, named after the chunk, once its contents check out.
+// A chunk already kept at its size is not fetched again.
+struct Stash {
+    dir: PathBuf,
+    jobs: Vec<ChunkJob>,
+    hooks: Arc<dyn Hooks>,
+}
+
+impl ChunkSink for Stash {
+    // Checks a fetched chunk and keeps its body in the staging folder.
+    fn accept(&self, index: usize, raw: bytes::Bytes) -> Result<(), ChunkError> {
+        let job = self.jobs.get(index).ok_or_else(|| ChunkError::Fatal(format!("chunk {index} was not planned")))?;
+        decode_chunk(job, &raw).map_err(ChunkError::Corrupt)?;
+        let unnamed = || ChunkError::Fatal(format!("chunk {} has no plain name", job.name));
+        let path = staged_chunk(&self.dir, &job.name).ok_or_else(unnamed)?;
+        write_atomic(&path, &raw).map_err(ChunkError::Fatal)?;
+        self.hooks.event(Event::Written { delta: raw.len() as u64 });
+        self.hooks.event(Event::Bytes { path: &job.name, delta: job.compressed_size });
+        self.hooks.event(Event::FileDone { path: &job.name });
+        Ok(())
+    }
+}
+
+// Narrows chunked entries to the chunks not kept in the folder yet, and lists those chunks once each as entries.
+pub(in crate::backend) fn unstaged_chunks(dir: &Path, files: &[Entry]) -> (Vec<Entry>, Vec<Entry>) {
+    let kept = |chunk: &Chunk| {
+        staged_chunk(dir, &chunk.name)
+            .and_then(|path| std::fs::metadata(path).ok())
+            .is_some_and(|meta| meta.is_file() && meta.len() == chunk.compressed_size)
+    };
+    let narrowed: Vec<Entry> = files
+        .iter()
+        .filter_map(|file| {
+            let Source::Chunks { store, chunks } = &file.source else {
+                return None;
+            };
+            let missing: Vec<Chunk> = chunks.iter().filter(|chunk| !kept(chunk)).cloned().collect();
+            if missing.is_empty() {
+                return None;
+            }
+            Some(Entry { source: Source::Chunks { store: Arc::clone(store), chunks: missing.into() }, ..file.clone() })
+        })
+        .collect();
+    let (_, jobs, _) = build_chunk_jobs(&narrowed);
+    let listed = jobs.iter().map(|job| Entry::new(&*job.name, job.compressed_size, Hash::None, "")).collect();
+    (narrowed, listed)
+}
+
+// Fetches the chunks of the entries into the staging folder, keeping each chunk's body as it came.
+pub(in crate::backend) async fn stash_chunks(
+    dir: &Path,
+    files: &[Entry],
+    job: Arc<dyn peebify_transfer::JobHooks>,
+    hooks: Arc<dyn Hooks>,
+) -> Result<(), String> {
+    let (_, jobs, specs) = build_chunk_jobs(files);
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+    let ledger = peebify_transfer::Ledger::new(None);
+    let stash = Arc::new(Stash { dir: dir.to_path_buf(), jobs, hooks });
+    let (report, _) = peebify_transfer::fetch_chunks(
+        &crate::backend::system::http::shared_transfer(),
+        job,
+        &ledger,
+        specs,
+        stash as Arc<dyn ChunkSink>,
+        MAX_CHUNK_BYTES,
+    )
+    .await?;
+    log::info!("Pre-downloaded {} chunk(s), {:.2} GB.", report.chunks, report.bytes as f64 / f64::from(1u32 << 30));
+    Ok(())
 }
 
 // ------------ Publishers ------------
@@ -929,6 +1233,11 @@ pub(in crate::backend) trait Publisher: Send + Sync {
         Box::pin(async { Ok(Vec::new()) })
     }
 
+    // Builds the manifest of the next version a pre-download fetches ahead of its release, by default none offered.
+    fn predownload<'a>(&'a self, _cx: &'a Cx<'a>) -> BoxFuture<'a, Result<Option<Manifest>, String>> {
+        Box::pin(async { Ok(None) })
+    }
+
     // Returns the game's own repair when it has one, or nothing to use the engine's repair.
     fn repair<'a>(&'a self, _job: &'a Arc<JobCore>, _dir: &'a Path, _start_ms: i64) -> Option<BoxFuture<'a, Result<(), String>>> {
         None
@@ -961,6 +1270,16 @@ pub(in crate::backend) trait Publisher: Send + Sync {
     fn keeps_local_index(&self) -> bool {
         false
     }
+
+    // Raises the game's own frame-rate option before a launch, by default doing nothing.
+    fn set_frame_rate(&self, _profile: &Value, _root: &Path) -> Result<(), String> {
+        Ok(())
+    }
+
+    // Writes a chosen window size and windowed mode into the game's own settings, by default doing nothing.
+    fn set_display(&self, _profile: &Value, _size: Option<(u32, u32)>, _windowed: bool) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 // Returns the publisher for the game's install mode, the default one when the mode is unknown.
@@ -979,6 +1298,347 @@ pub(in crate::backend) fn publisher(profile: &Value) -> Arc<dyn Publisher> {
 }
 
 // ------------ Tests ------------
-// Checksum parsing, file list entries, and the file, segment and chunk executors.
+
 #[cfg(test)]
-mod tests;
+mod tests {
+    use peebify_transfer::control::FileEvent as Event;
+
+    use crate::backend::system::fs_util::{md5_hex, TempDir};
+
+    use super::*;
+
+    // ------------ Game Manifests Tests ------------
+    // Checksum parsing, file list entries, and the file, segment and chunk executors.
+
+    #[test]
+    fn checksums_round_trip_and_anything_else_checks_by_size() {
+        let md5 = "5D41402ABC4B2A76B9719D911017C592";
+        assert_eq!(Hash::parse(md5).expected(), md5.to_lowercase());
+        assert_eq!(Hash::parse("crc64:1157254865370011820"), Hash::Crc64(1157254865370011820));
+        assert_eq!(Hash::Crc64(0).expected(), "crc64:0");
+        assert_eq!(Hash::parse("crc32:3421780262"), Hash::Crc32(3421780262));
+        assert_eq!(Hash::Crc32(7).expected(), "crc32:7");
+        for other in ["", "abc", "crc64:x", "crc32:-1", "crc32:4294967296", "zz41402abc4b2a76b9719d911017c592"] {
+            assert_eq!(Hash::parse(other), Hash::None, "{other}");
+        }
+        assert_eq!(Hash::None.expected(), "");
+    }
+
+    #[test]
+    fn each_game_repairs_the_way_it_always_did() {
+        let policy = |game: &dyn Fn(&Path) -> Policy| {
+            let p = game(Path::new("no-such-install"));
+            (p.latest, p.checksums, p.records, p.nested)
+        };
+        assert_eq!(
+            policy(&|d| kuro::Kuro::default().policy(d)),
+            (false, true, true, false),
+            "an install nothing recorded"
+        );
+        assert_eq!(policy(&|d| yostar::Yostar.policy(d)), (false, false, true, false));
+        assert_eq!(policy(&|d| gf2::Gf2.policy(d)), (false, true, true, false), "an install nothing recorded");
+        assert_eq!(policy(&|d| bluepoch::Bluepoch.policy(d)), (false, false, false, true));
+        assert_eq!(policy(&|d| nte::Nte.policy(d)), (true, false, true, false));
+        assert_eq!(policy(&|d| sophon::Sophon.policy(d)), (true, true, true, true));
+        assert_eq!(
+            policy(&|d| hypergryph::Hypergryph.policy(d)),
+            (true, true, true, true),
+            "an install nothing recorded"
+        );
+        assert_eq!(
+            policy(&|d| bd2::Bd2::default().policy(d)),
+            (false, true, true, false),
+            "an install nothing recorded"
+        );
+        assert_eq!(policy(&|d| dna::Dna.policy(d)), (false, true, true, false));
+    }
+
+    #[test]
+    fn every_game_that_installs_a_local_index_writes_it_on_repair_too() {
+        assert!(kuro::Kuro::default().keeps_local_index());
+        assert!(yostar::Yostar.keeps_local_index());
+        assert!(gf2::Gf2.keeps_local_index(), "a GF2 repair writes the index its install writes");
+        assert!(bluepoch::Bluepoch.keeps_local_index());
+        assert!(!sophon::Sophon.keeps_local_index());
+        assert!(!nte::Nte.keeps_local_index());
+        assert!(!hypergryph::Hypergryph.keeps_local_index());
+        assert!(!bd2::Bd2::default().keeps_local_index());
+        assert!(!dna::Dna.keeps_local_index());
+    }
+
+    #[test]
+    fn the_latest_version_is_read_from_the_feeds_version() {
+        assert_eq!(
+            gf2::Gf2.latest_version(&json!({ "version": " 1.2.3 ", "clientVersion": "9" })).as_deref(),
+            Some("1.2.3")
+        );
+        assert_eq!(yostar::Yostar.latest_version(&json!({ "version": 7 })).as_deref(), Some("7"));
+        assert_eq!(sophon::Sophon.latest_version(&json!({ "version": null })), None);
+        assert_eq!(nte::Nte.latest_version(&json!({})), None);
+    }
+
+    #[test]
+    fn file_list_entries_read_either_size_and_their_own_url_first() {
+        let listed = json!({ "dest": "Client/a.pak", "size": "12", "md5": "5d41402abc4b2a76b9719d911017c592" });
+        let entry = Entry::from_json(&listed, "https://cdn.example/game/");
+        assert_eq!((&*entry.path, entry.size), ("Client/a.pak", 12));
+        assert_eq!(entry.url(), "https://cdn.example/game/Client/a.pak");
+        let own = json!({ "dest": "b.pak", "size": 3, "fullUrl": "https://other.example/b.pak" });
+        assert_eq!(Entry::from_json(&own, "https://cdn.example").url(), "https://other.example/b.pak");
+        assert_eq!(Entry::from_json(&json!({ "dest": "c.pak" }), "").url(), "");
+        let named = Entry::from_json(&json!({ "dest": "Res/kr_goback@2x.png", "size": 1 }), "https://cdn.example/g");
+        assert_eq!(&*named.path, "Res/kr_goback@2x.png");
+        assert_eq!(named.url(), "https://cdn.example/g/Res/kr_goback%402x.png");
+        let own = json!({ "dest": "d e.pak", "fullUrl": "https://other.example/d%20e.pak" });
+        assert_eq!(Entry::from_json(&own, "https://cdn.example").url(), "https://other.example/d%20e.pak");
+        assert_eq!(json_u64(Some(&json!(" 7 "))), Some(7));
+        assert_eq!(json_u64(Some(&json!(null))), None);
+        let shown = entry.to_json();
+        assert_eq!(shown["size"], "12");
+        assert_eq!(shown["fullUrl"], "https://cdn.example/game/Client/a.pak");
+    }
+
+    #[test]
+    fn url_entries_become_transfer_specs_under_the_install() {
+        let dir = Path::new(if cfg!(windows) { r"C:\game" } else { "/game" });
+        let files = [
+            Entry::new("Client/a.pak", 4, Hash::Crc64(9), "https://cdn.example/a.pak").live(),
+            Entry::new("game.7z.001", 8, Hash::None, "https://cdn.example/game.7z.001"),
+        ];
+        let specs = file_specs(dir, &files, &None).unwrap().files;
+        assert_eq!(specs[0].id, "Client/a.pak");
+        assert_eq!(specs[0].path, dir.join("Client").join("a.pak"));
+        assert_eq!((specs[0].size, specs[0].md5.as_str(), specs[0].live), (4, "crc64:9", true));
+        assert_eq!((specs[1].md5.as_str(), specs[1].live), ("", false));
+        assert_eq!(specs[1].url, "https://cdn.example/game.7z.001");
+        assert!(file_specs(dir, &[Entry::new("../x", 1, Hash::None, "")], &None).is_err());
+    }
+
+    struct NoHooks;
+
+    impl peebify_transfer::control::Control for NoHooks {
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+    }
+
+    impl Hooks for NoHooks {
+        fn event(&self, _event: Event) {}
+    }
+
+    fn md5_of(bytes: &[u8]) -> [u8; 16] {
+        let mut md5 = [0u8; 16];
+        hex::decode_to_slice(md5_hex(bytes), &mut md5).unwrap();
+        md5
+    }
+
+    fn chunked(name: &str, compressed: bool, parts: &[&[u8]]) -> Entry {
+        let mut offset = 0u64;
+        let chunks: Vec<Chunk> = parts
+            .iter()
+            .map(|bytes| {
+                let chunk = Chunk {
+                    name: hex::encode(md5_of(bytes)).into(),
+                    md5: md5_of(bytes),
+                    offset,
+                    compressed_size: bytes.len() as u64,
+                    size: bytes.len() as u64,
+                };
+                offset += bytes.len() as u64;
+                chunk
+            })
+            .collect();
+        let store = Arc::new(Store { prefix: "https://cdn.example.com/chunks/".into(), compressed, local: None });
+        Entry {
+            path: name.into(),
+            size: offset,
+            hash: Hash::Md5(md5_of(&parts.concat())),
+            source: Source::Chunks { store, chunks: chunks.into() },
+            live: false,
+        }
+    }
+
+    fn chunk_offsets(entry: &Entry) -> Vec<u64> {
+        match &entry.source {
+            Source::Chunks { chunks, .. } => chunks.iter().map(|c| c.offset).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_chunked_entry_fetches_its_chunks() {
+        let entry = chunked("Data/blob.blk", false, &[b"aaaa", b"bbbbbb"]);
+        assert!(entry.chunked());
+        assert_eq!(entry.url(), "");
+        assert_eq!(entry.fetch_size(), 10);
+        assert!(entry.to_json()["fullUrl"].is_null());
+    }
+
+    #[test]
+    fn a_scan_narrows_a_chunked_file_to_the_chunks_that_fail() {
+        let dir = TempDir::new("chunk-scan");
+        let entry = chunked("Data/blob.blk", false, &[b"aaaa", b"bbbb", b"cccc"]);
+        let path = dir.0.join("Data").join("blob.blk");
+        let scan =
+            |scratch: &mut Vec<u8>| scan_chunks(&path, &entry, scratch, &AtomicBool::new(false), |_| {}).unwrap();
+        let mut scratch = Vec::new();
+
+        let (missing, check) = scan(&mut scratch).unwrap();
+        assert_eq!((chunk_offsets(&missing), check), (vec![0, 4, 8], FileCheck::Missing));
+        dir.write("Data/blob.blk", b"aaaa");
+        assert_eq!(scan(&mut scratch).unwrap().1, FileCheck::SizeMismatch);
+
+        dir.write("Data/blob.blk", b"aaaa\0\0\0\0cccc");
+        let (gap, check) = scan(&mut scratch).unwrap();
+        assert_eq!((chunk_offsets(&gap), check), (vec![4], FileCheck::HashMismatch));
+        assert_eq!((gap.size, gap.fetch_size()), (12, 4));
+
+        dir.write("Data/blob.blk", b"aaaabbbbcccc");
+        assert!(scan(&mut scratch).is_none());
+    }
+
+    fn segmented(path: &str, parts: &[(&[u8], u64)]) -> Entry {
+        let whole = parts.iter().flat_map(|(bytes, _)| bytes.iter().copied()).collect::<Vec<u8>>();
+        let mut dst = 0;
+        let segments: Vec<Segment> = parts
+            .iter()
+            .map(|(bytes, src)| {
+                let part = Segment { src: *src, dst, size: bytes.len() as u64, md5: md5_of(bytes) };
+                dst += part.size;
+                part
+            })
+            .collect();
+        Entry {
+            path: path.into(),
+            size: whole.len() as u64,
+            hash: Hash::Md5(md5_of(&whole)),
+            source: Source::Segments { object: "https://cdn.example/Res/pak".into(), parts: segments.into() },
+            live: true,
+        }
+    }
+
+    fn pieces(entry: &Entry) -> Vec<(u64, u64)> {
+        match &entry.source {
+            Source::Segments { parts, .. } => parts.iter().map(|p| (p.src, p.dst)).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn pieces_and_zips_are_fetched_into_their_files_and_empty_files_are_only_made() {
+        let dir = Path::new(if cfg!(windows) { r"C:\game" } else { "/game" });
+        let zipped = Entry {
+            source: Source::Zip { url: "https://cdn.example/a.dll.zip".into(), size: 3, hash: Hash::Md5([1; 16]) },
+            ..Entry::new("NTEGlobal/a.dll", 9, Hash::None, "")
+        };
+        let files = [segmented("big.pak", &[(b"head", 0), (b"tail", 40)]), segmented("none.bin", &[]), zipped];
+        let specs = file_specs(dir, &files, &None).unwrap();
+        assert_eq!(specs.empty, vec![("none.bin".into(), 0)]);
+        let ranges: Vec<_> = specs.files.iter().map(|s| (s.id.as_str(), s.size, s.source_offset)).collect();
+        assert_eq!(ranges, vec![("big.pak", 4, 0), ("big.pak", 4, 40), ("NTEGlobal/a.dll", 3, 0)]);
+        assert_eq!(specs.files[0].url, "https://cdn.example/Res/pak");
+        assert_eq!(specs.files[2].path, dir.join("NTEGlobal").join("a.dll.peebify-zip"));
+        assert_eq!(specs.zips[0].1.as_ref(), "NTEGlobal/a.dll");
+        assert_eq!(files[0].fetch_size(), 8);
+        assert!(!files[2].in_place());
+    }
+
+    #[test]
+    fn a_scan_narrows_a_segmented_file_to_the_pieces_that_fail() {
+        let dir = TempDir::new("segment-scan");
+        let entry = segmented("big.pak", &[(b"first block", 0), (b"second block", 100)]);
+        let path = dir.0.join("big.pak");
+        let scan =
+            |quick| scan_segments(&path, &entry, quick, &mut Vec::new(), &AtomicBool::new(false), |_| {}).unwrap();
+        let narrowed = |found: Option<(Entry, FileCheck)>| found.map(|(e, check)| (pieces(&e), check));
+        let second = vec![(100, 11)];
+
+        assert_eq!(narrowed(scan(false)), Some((vec![(0, 0), (100, 11)], FileCheck::Missing)));
+        dir.write("big.pak", b"first blockSECOND BLOCK");
+        assert_eq!(narrowed(scan(false)), Some((second.clone(), FileCheck::HashMismatch)));
+        assert_eq!(scan(true), None, "a quick check compares sizes only");
+        dir.write("big.pak", b"first block");
+        assert_eq!(
+            narrowed(scan(false)),
+            Some((second.clone(), FileCheck::HashMismatch)),
+            "a short file keeps its good block"
+        );
+        assert_eq!(scan(true).map(|(_, check)| check), Some(FileCheck::SizeMismatch));
+        dir.write("big.pak", b"first blocksecond block and more");
+        assert_eq!(
+            narrowed(scan(false)),
+            Some((second.clone(), FileCheck::HashMismatch)),
+            "a long file is cut by its last block"
+        );
+
+        dir.write("big.pak", b"first block\0\0\0\0\0\0\0\0\0\0\0\0");
+        dir.write("big.pak.peebify-pending", b"");
+        assert_eq!(
+            narrowed(scan(true)),
+            Some((second, FileCheck::HashMismatch)),
+            "an unfinished file is checked block by block"
+        );
+        assert!(pending_marker(&path).exists());
+        dir.write("big.pak", b"first blocksecond block");
+        assert_eq!(scan(true), None);
+        assert!(!pending_marker(&path).exists(), "a whole file loses its marker");
+        assert!(scan_segments(&path, &entry, false, &mut Vec::new(), &AtomicBool::new(true), |_| {}).is_err());
+    }
+
+    fn writer_for(dir: &TempDir, files: &[Entry]) -> (ChunkWriter, Arc<peebify_transfer::Ledger>) {
+        let (targets, jobs, _) = build_chunk_jobs(files);
+        let ledger = peebify_transfer::Ledger::new(None);
+        let writer = ChunkWriter {
+            install_dir: dir.0.clone(),
+            jobs,
+            targets,
+            files: AssetFiles::new(None),
+            hooks: Arc::new(NoHooks),
+            ledger: Arc::clone(&ledger),
+        };
+        (writer, ledger)
+    }
+
+    #[tokio::test]
+    async fn one_fetched_chunk_lands_in_every_file_that_holds_it_and_finished_files_wait_for_the_ledger() {
+        use peebify_transfer::ChunkSink;
+        let dir = TempDir::new("chunk-writer");
+        let files = [chunked("a.bin", false, &[b"hello ", b"world"]), chunked("sub/b.bin", false, &[b"world", b"!!"])];
+        let (writer, ledger) = writer_for(&dir, &files);
+        assert_eq!(writer.jobs.len(), 3, "the shared chunk is fetched once");
+
+        for (index, job) in writer.jobs.iter().enumerate() {
+            let body = [&b"hello "[..], b"world", b"!!"].into_iter().find(|b| md5_of(b) == job.md5).unwrap();
+            writer.accept(index, bytes::Bytes::copy_from_slice(body)).unwrap();
+        }
+        let waiting = ledger.has_pending();
+        let open_after = writer.files.open.lock().len();
+        ledger.seal().await.unwrap();
+
+        assert_eq!(std::fs::read(dir.0.join("a.bin")).unwrap(), b"hello world");
+        assert_eq!(std::fs::read(dir.0.join("sub").join("b.bin")).unwrap(), b"world!!");
+        assert!(waiting, "finished files wait for the ledger instead of a flush each");
+        assert_eq!(open_after, 0);
+    }
+
+    #[test]
+    fn a_damaged_or_mismatched_chunk_is_sent_back_for_another_fetch() {
+        use peebify_transfer::{ChunkError, ChunkSink};
+        let dir = TempDir::new("chunk-damaged");
+        let (writer, _ledger) = writer_for(&dir, &[chunked("a.bin", true, &[b"payload"])]);
+
+        let garbage = writer.accept(0, bytes::Bytes::from_static(b"not zstd at all"));
+        assert!(matches!(garbage, Err(ChunkError::Corrupt(ref why)) if why.contains("not valid zstd")), "{garbage:?}");
+
+        let wrong = zstd::bulk::compress(b"PAYLOAD", 0).unwrap();
+        let mismatch = writer.accept(0, bytes::Bytes::from(wrong));
+        assert!(
+            matches!(mismatch, Err(ChunkError::Corrupt(ref why)) if why.contains("failed verification")),
+            "{mismatch:?}"
+        );
+
+        let right = zstd::bulk::compress(b"payload", 0).unwrap();
+        writer.accept(0, bytes::Bytes::from(right)).unwrap();
+        assert_eq!(std::fs::read(dir.0.join("a.bin")).unwrap(), b"payload");
+    }
+}

@@ -431,16 +431,19 @@ pub fn untrap(scene: &mut Scene, trap: TrapId) {
 }
 
 // ------------ Tests ------------
-// Over a scene on the flush's recording canvas: the tab order, groups and their arrows, disabled nodes, the ring,
-// traps and their openers, and what each change raises.
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::event::{Access, Mods, Role};
     use crate::field::FieldLook;
     use crate::flush::tests::{scene, words};
     use crate::scroll::{Axis, Bar, ScrollLook};
+
+    use super::*;
+
+    // ------------ Focus Tests ------------
+    // Over a scene on the flush's recording canvas: the tab order, groups and their arrows, disabled nodes, the ring,
+    // traps and their openers, and what each change raises.
 
     fn fresh() -> Scene {
         let (scene, _) = scene();

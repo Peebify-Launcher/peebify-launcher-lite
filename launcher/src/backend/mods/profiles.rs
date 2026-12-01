@@ -6,8 +6,9 @@ use std::path::PathBuf;
 
 use serde_json::{json, Value};
 
+use crate::backend::library::game_profiles;
 use crate::backend::system::host::App;
-use crate::backend::{arg_str, err_response, library::game_profiles, ok_with, resolve_profile};
+use crate::backend::{arg_str, err_response, ok_with, resolve_profile};
 
 const PROFILES_FILE: &str = "profiles.json";
 pub(crate) const MAX_PROFILES_PER_GAME: usize = 50;
@@ -135,7 +136,7 @@ fn seeded_profiles(app: &App, game_id: &str, store: &mut Value) -> (Vec<Value>, 
         return (profiles, active);
     }
 
-    let enabled: Vec<String> = super::snapshot(app, game_id)
+    let enabled: Vec<String> = super::files::snapshot(app, game_id)
         .into_iter()
         .filter(|m| m.enabled)
         .map(|m| m.mod_id)
@@ -307,7 +308,7 @@ pub(in crate::backend) async fn list_mod_profiles(app: &App, args: &[Value]) -> 
     }
     let (profiles, active) = ensure_game(app, &game_id);
 
-    let present: std::collections::HashSet<String> = super::snapshot(app, &game_id)
+    let present: std::collections::HashSet<String> = super::files::snapshot(app, &game_id)
         .into_iter()
         .map(|m| m.mod_id)
         .collect();
@@ -467,7 +468,7 @@ pub(crate) async fn apply_mod_profile(app: &App, args: &[Value]) -> Result<Value
         Ok(id) => id,
         Err(e) => return Ok(err_response(e)),
     };
-    let mods_dir = match super::mods_dir_for(app, &game_id) {
+    let mods_dir = match super::files::mods_dir_for(app, &game_id) {
         Ok(dir) => dir,
         Err(e) => return Ok(err_response(e)),
     };
@@ -480,7 +481,7 @@ pub(crate) async fn apply_mod_profile(app: &App, args: &[Value]) -> Result<Value
 
     let wanted: std::collections::HashSet<String> =
         mod_ids_of(&profiles[index]).into_iter().collect();
-    let present = super::snapshot(app, &game_id);
+    let present = super::files::snapshot(app, &game_id);
 
     let on_disk: std::collections::HashSet<&str> =
         present.iter().map(|m| m.mod_id.as_str()).collect();
@@ -498,7 +499,7 @@ pub(crate) async fn apply_mod_profile(app: &App, args: &[Value]) -> Result<Value
         })
         .collect();
 
-    let (changed, failed) = super::apply_enabled(app, &game_id, &mods_dir, &plan).await;
+    let (changed, failed) = super::files::apply_enabled(app, &game_id, &mods_dir, &plan).await;
 
     let set_active = mutate(app, &game_id, |profiles, active| {
         if find_index(profiles, &profile_id).is_none() {
@@ -553,7 +554,7 @@ pub(in crate::backend) async fn set_mod_profile_members(
     if add.is_empty() && remove.is_empty() {
         return Ok(err_response("Nothing to change."));
     }
-    let known: std::collections::HashSet<String> = super::snapshot(app, &game_id)
+    let known: std::collections::HashSet<String> = super::files::snapshot(app, &game_id)
         .into_iter()
         .map(|m| m.mod_id)
         .collect();
@@ -600,9 +601,13 @@ pub(in crate::backend) async fn set_mod_profile_members(
     })
 }
 
+// ------------ Tests ------------
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------ Mod Profiles Tests ------------
 
     #[test]
     fn copy_suffix_is_stripped_only_when_numeric() {

@@ -8,25 +8,26 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use windows::core::{Interface, BSTR};
 use windows::Win32::Foundation::{RECT, S_OK};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Media::MediaFoundation::{
-    CLSID_MFMediaEngineClassFactory, IMFMediaEngine, IMFMediaEngineClassFactory, IMFMediaEngineEx,
-    IMFMediaEngineNotify, IMFMediaEngineNotify_Impl, MFCreateAttributes, MFVideoNormalizedRect, MFARGB,
-    MF_MEDIA_ENGINE_CALLBACK, MF_MEDIA_ENGINE_DXGI_MANAGER, MF_MEDIA_ENGINE_EVENT, MF_MEDIA_ENGINE_EVENT_ENDED,
-    MF_MEDIA_ENGINE_EVENT_ERROR, MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY, MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA,
-    MF_MEDIA_ENGINE_EVENT_SEEKED, MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,
+    CLSID_MFMediaEngineClassFactory, IMFMediaEngine, IMFMediaEngineClassFactory, IMFMediaEngineEx, IMFMediaEngineNotify,
+    IMFMediaEngineNotify_Impl, MFCreateAttributes, MFVideoNormalizedRect, MFARGB, MF_MEDIA_ENGINE_CALLBACK,
+    MF_MEDIA_ENGINE_DXGI_MANAGER, MF_MEDIA_ENGINE_EVENT, MF_MEDIA_ENGINE_EVENT_ENDED, MF_MEDIA_ENGINE_EVENT_ERROR,
+    MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY, MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA, MF_MEDIA_ENGINE_EVENT_SEEKED,
+    MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
+use windows::core::{Interface, BSTR};
 use windows_core::implement;
 
 use crate::event::{PlayerId, VideoId};
 use crate::thread::{lock, Ui};
-use crate::video::reader::{device, error_of, fits, playback, Device, Fault, Handle, Swap};
-use crate::video::{self, chain_size, issue, next_size, Feed, VideoError};
+use crate::video::{
+    self, chain_size, device, error_of, fits, issue, next_size, playback, Device, Fault, Feed, Handle, Swap, VideoError,
+};
 
 const TICK: Duration = Duration::from_micros(16_667);
 const FRESH: u32 = 60;
@@ -486,12 +487,14 @@ fn quit(ui: &mut Ui) {
 }
 
 // ------------ Tests ------------
-// The player's rules without an engine: seconds and milliseconds, a position kept inside the clip, the volume, the
-// URL of a path, and what the thread does after each order.
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------ Player Tests ------------
+    // The player's rules without an engine: seconds and milliseconds, a position kept inside the clip, the volume, the
+    // URL of a path, and what the thread does after each order.
 
     #[test]
     fn engine_seconds_become_whole_milliseconds_and_unknown_lengths_zero() {

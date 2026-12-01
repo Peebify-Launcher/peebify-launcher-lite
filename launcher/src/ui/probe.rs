@@ -4,11 +4,11 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows::core::Interface;
+use windows::UI::Composition::Visual;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{WHEEL_DELTA, WM_MOUSEWHEEL};
-use windows::UI::Composition::Visual;
+use windows::core::Interface;
 use windows_numerics::Vector2;
 
 use crate::access::{bounds, covers, text_of};

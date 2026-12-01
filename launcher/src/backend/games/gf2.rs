@@ -1,6 +1,7 @@
 // ------------ Girls' Frontline 2 ------------
 // Girls' Frontline 2: Exilium, from its own launcher config, resource list and client archive.
 // Its Version.txt keeps the bundles the game downloaded itself, so an update never removes those.
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -8,17 +9,20 @@ use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
+use peebify_transfer::Sealed;
 use peebify_transfer::net::url_host;
 use peebify_transfer::part::discard_part;
-use peebify_transfer::Sealed;
 use serde_json::{json, Value};
 
-use crate::backend::downloads::engine::{combine_url, merge_parts, JobCore, JobKind, Preview};
+use crate::backend::downloads::engine::{JobCore, JobKind};
 use crate::backend::downloads::extract::resolve_7z_binary;
+use crate::backend::downloads::install::{combine_url, file_url, merge_parts, Preview};
 use crate::backend::downloads::manifest::{self, Container, Cx, Hash, Manifest, Pack, Policy, Publisher};
+use crate::backend::downloads::members;
 use crate::backend::downloads::validator::{recorded, Record, Triage};
+use crate::backend::library::game_profiles;
 use crate::backend::system::fs_util::manifest_key;
-use crate::backend::{downloads::members, library::game_profiles, system::{host, http}};
+use crate::backend::system::{host, http};
 
 pub const AB_DIR_PARTS: [&str; 4] = [
     "GF2_Exilium_Data",
@@ -86,7 +90,7 @@ impl Entry {
 
     // Turns the bundle into a manifest entry under the asset bundle folder with its CDN URL.
     fn entry(&self, ab_base: &str) -> manifest::Entry {
-        let url = combine_url(ab_base, &format!("{AB_REMOTE_DIR}/{}/{}", self.bucket, self.name));
+        let url = file_url(ab_base, &format!("{AB_REMOTE_DIR}/{}/{}", self.bucket, self.name));
         manifest::Entry::new(format!("{AB_DEST_PREFIX}{}", self.name), self.size, Hash::parse(&self.md5), url).live()
     }
 }
@@ -105,13 +109,9 @@ fn voice_language(name: &str) -> Option<String> {
     looks_like_pack.then(|| prefix.to_string())
 }
 
-// Returns the profile's launcher config URL, or an error when it has none.
-fn config_url(profile: &Value) -> Result<&str, String> {
-    profile
-        .get("gf2ConfigUrl")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "no gf2ConfigUrl for profile".to_string())
+// Returns the profile's launcher config URL, or the server's override for it, or an error when it has none.
+fn config_url(profile: &Value) -> Result<String, String> {
+    game_profiles::endpoint(profile, "gf2ConfigUrl").ok_or_else(|| "no gf2ConfigUrl for profile".to_string())
 }
 
 // Returns the client archive's file name, defaulting to the origin zip.
@@ -151,26 +151,27 @@ pub fn parse_manifest(text: &str) -> Vec<Entry> {
     text.lines().filter_map(Entry::parse).collect()
 }
 
-type ConfigCache = Mutex<Option<(Value, Instant)>>;
+type ConfigCache = Mutex<HashMap<String, (Value, Instant)>>;
 
-// Returns the shared five-minute cache of the plug config.
+// Returns the shared five-minute cache of the plug config, one copy per launcher config URL.
 fn config_cache() -> &'static ConfigCache {
     static CACHE: OnceLock<ConfigCache> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(None))
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-// Returns the plug config, reusing a cached copy under five minutes old unless asked fresh.
+// Returns the plug config of the game's own server, reusing a cached copy under five minutes old unless asked fresh.
 async fn fetch_plug(profile: &Value, fresh: bool) -> Result<Value, String> {
+    let url = config_url(profile)?;
     if !fresh {
-        if let Some((plug, at)) = config_cache().lock().as_ref() {
+        if let Some((plug, at)) = config_cache().lock().get(&url) {
             if at.elapsed() < CONFIG_CACHE_TIMEOUT {
                 return Ok(plug.clone());
             }
         }
     }
-    let response = http::get_json(config_url(profile)?).await?;
+    let response = http::get_json(&url).await?;
     let plug = plug_config(&response)?;
-    *config_cache().lock() = Some((plug.clone(), Instant::now()));
+    config_cache().lock().insert(url, (plug.clone(), Instant::now()));
     Ok(plug)
 }
 
@@ -467,7 +468,7 @@ impl Publisher for Gf2 {
 
     // Checks checksums and keeps records only for an install with no version file yet, such as a Steam copy.
     fn policy(&self, dir: &Path) -> Policy {
-        let unrecorded = crate::backend::library::game_manager::local_game_version_at(dir).is_none();
+        let unrecorded = crate::backend::library::launch::local_game_version_at(dir).is_none();
         Policy { checksums: unrecorded, records: unrecorded, ..Policy::default() }
     }
 
@@ -638,10 +639,15 @@ fn note_client_version(profile: &Value, install_path: &Path, version: &str, seal
     record_client_version(sealed, install_path, version)
 }
 
+// ------------ Tests ------------
+
 #[cfg(test)]
 mod tests {
     use crate::backend::system::fs_util::TempDir;
+
     use super::*;
+
+    // ------------ Girls' Frontline 2 Tests ------------
 
     fn bundle(dir: &TempDir, name: &str, bytes: &[u8]) -> PathBuf {
         let folder = ab_dir(dir.path());
@@ -656,6 +662,22 @@ mod tests {
     fn res(name: &str, size: u64) -> manifest::Entry {
         let url = format!("https://cdn.example/prod/{AB_REMOTE_DIR}/27767/{name}");
         manifest::Entry::new(format!("{AB_DEST_PREFIX}{name}"), size, Hash::parse(MD5), url).live()
+    }
+
+    #[test]
+    fn the_china_feed_names_its_own_cdn_folder_without_a_prod_segment() {
+        let plug = json!({
+            "ab_resource_addr": "https://gf2-cn.cdn.sunborngame.com/game_resources/",
+            "ab_resource_version": "4.0.5136.15428.29758"
+        });
+        let response = json!({ "code": 0, "data": { "flexible_config": { "nexon_plug": plug.to_string() } } });
+        let plug = plug_config(&response).unwrap();
+        let base = plug_string(&plug, "ab_resource_addr").unwrap();
+        let version = plug_string(&plug, "ab_resource_version").unwrap();
+        let line = format!("{{0}}/a.bundle#{MD5}#5#{}", ab_bucket(&version));
+        let bundle = Entry::parse(&line).unwrap().entry(&base);
+        let wanted = "https://gf2-cn.cdn.sunborngame.com/game_resources/AssetBundles_Windows/29758/a.bundle";
+        assert_eq!(bundle.url(), wanted);
     }
 
     #[test]

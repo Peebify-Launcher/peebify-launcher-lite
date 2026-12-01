@@ -12,6 +12,7 @@ pub const UNINSTALL_KEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Peebify Launcher";
 pub const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 pub const RUN_VALUE: &str = "PeebifyLauncher";
+pub const LINK_KEY: &str = r"Software\Classes\peebify";
 
 pub const UNINSTALLER_NAME: &str = "uninstall.exe";
 pub const INSTALL_MANIFEST_NAME: &str = "install-manifest.json";

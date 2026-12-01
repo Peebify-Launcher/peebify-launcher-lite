@@ -1,18 +1,18 @@
 // ------------ FPS Unlocker ------------
 // Lets supported games run above their built in frame cap. The game is started through a small helper (peebify-fps-helper.exe) that Windows asks permission for, and this file tracks its status so the UI can show it.
-// Only used for games whose profile has fpsUnlock turned on.
+// Used for games whose profile has fpsUnlock on; a game with fpsSetting instead has its own frame-rate option raised.
+
 use std::path::{Path, PathBuf};
 
+pub use live::{holding, watch};
+use peebify_helpers::fps::shared::{
+    MAX_FPS, MIN_FPS, STATUS_ATTACHED, STATUS_FAILED, STATUS_INJECTING, STATUS_LAUNCHING, STATUS_READY,
+};
 use serde_json::{json, Value};
 
-use peebify_helpers::fps::shared::{
-    MAX_FPS, MIN_FPS, STATUS_ATTACHED, STATUS_FAILED, STATUS_INJECTING, STATUS_LAUNCHING,
-    STATUS_READY,
-};
-
-use crate::backend::BackendState;
+use crate::backend::library::game_profiles;
 use crate::backend::system::host::App;
-use crate::backend::{err_response, library::game_profiles, ok_with};
+use crate::backend::{err_response, ok_with, BackendState};
 
 const HELPER_NAME: &str = "peebify-fps-helper.exe";
 
@@ -38,6 +38,16 @@ pub fn supported(profile: &Value) -> bool {
         && profile.get("frontEnd").is_none()
 }
 
+// Tells whether the page offers the unlock, through the helper or the game's own frame-rate option.
+fn offered(profile: &Value) -> bool {
+    supported(profile) || game_profiles::frame_rate_setting(profile).is_some()
+}
+
+// Tells whether this launch should raise the game's own frame-rate option, which needs the unlock turned on.
+pub fn raises_setting(app: &App, game_id: &str, profile: &Value) -> bool {
+    game_profiles::frame_rate_setting(profile).is_some() && settings(&app.backend().config, game_id).enabled
+}
+
 // Reads a whole number setting stored as a number or text, using the fallback otherwise.
 fn number(config: &crate::backend::system::config::LauncherConfig, key: &str, fallback: i64) -> i64 {
     match config.get(key) {
@@ -47,9 +57,10 @@ fn number(config: &crate::backend::system::config::LauncherConfig, key: &str, fa
     }
 }
 
-// Reads a game's unlocker settings, with the background rate zero when power saving is off.
+// Reads a game's unlocker settings, off while mod support is off and the background rate zero without power saving.
 pub fn settings(config: &crate::backend::system::config::LauncherConfig, game_id: &str) -> Settings {
-    let enabled = config.get(&format!("games.{game_id}.fpsUnlock")) == Value::Bool(true);
+    let mods_on = config.get("behavior.modsEnabled") == Value::Bool(true);
+    let enabled = mods_on && config.get(&format!("games.{game_id}.fpsUnlock")) == Value::Bool(true);
     let target = number(
         config,
         &format!("games.{game_id}.fpsUnlockTarget"),
@@ -188,7 +199,7 @@ mod live {
 
         let helper = crate::backend::system::fs_util::resource(HELPER_NAME)
             .ok_or("The FPS unlocker's helper is missing from this install.")?;
-        let helper = crate::backend::system::process_utils::resolve_subst(&helper);
+        let helper = crate::backend::system::process::resolve_subst(&helper);
         if !helper.with_file_name(STUB_NAME).is_file() {
             return Err("The FPS unlocker's stub is missing from this install.".to_string());
         }
@@ -217,11 +228,11 @@ mod live {
                 "--attach".to_string(),
                 process.to_string(),
                 "--root".to_string(),
-                crate::backend::system::process_utils::resolve_subst(root).to_string_lossy().to_string(),
+                crate::backend::system::process::resolve_subst(root).to_string_lossy().to_string(),
             ],
             None => vec![
                 "--game".to_string(),
-                crate::backend::system::process_utils::resolve_subst(executable)
+                crate::backend::system::process::resolve_subst(executable)
                     .to_string_lossy()
                     .to_string(),
             ],
@@ -530,8 +541,6 @@ pub fn prepare(
     live::prepare(app, game_id, executable, game_arguments, attach_to)
 }
 
-pub use live::{holding, watch};
-
 // Ends a game's unlock session and tells the page it is idle.
 pub fn end_session(app: &App, game_id: &str) {
     if live::end(game_id) {
@@ -560,7 +569,8 @@ pub(in crate::backend) async fn get_fps_unlock(app: &App, args: &[Value]) -> Res
 
     Ok(ok_with(json!({
         "gameId": game_id,
-        "supported": supported(profile),
+        "supported": offered(profile),
+        "fixedFps": game_profiles::frame_rate_setting(profile),
         "enabled": settings.enabled,
         "targetFps": settings.target_fps,
         "powerSave": power_save,
@@ -582,7 +592,7 @@ pub(crate) async fn set_fps_unlock(app: &App, args: &[Value]) -> Result<Value, S
     if !game_profiles::is_known_game_id(game_id) {
         return Ok(err_response("unknown game id"));
     }
-    if !supported(game_profiles::profile(game_id)) {
+    if !offered(game_profiles::profile(game_id)) {
         return Ok(err_response(
             "The FPS unlocker isn't available for this game.",
         ));

@@ -1,5 +1,7 @@
 // ------------ File System Helpers ------------
-// Error classification, atomic replaces, safe manifest paths, positional reads and writes, and MD5/CRC32/CRC64 hashing.
+// Error classification, atomic replaces, readying locked, read-only or internet-marked files, safe manifest paths,
+// positional reads and writes, and MD5/CRC32/CRC64 hashing.
+
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -128,6 +130,9 @@ pub fn fmt_io(context: &str, e: &std::io::Error) -> String {
 
 const REPLACE_ATTEMPTS: u32 = 5;
 const REPLACE_RETRY_BASE_MS: u64 = 200;
+const LOCKED_RETRIES: u32 = 10;
+const LOCKED_RETRY: Duration = Duration::from_millis(50);
+const ZONE_STREAM: &str = ":Zone.Identifier";
 
 // Moves a temporary file over its destination, retrying briefly and naming a locked file in the error.
 pub fn finalize_replace(tmp_path: &Path, dest: &Path) -> Result<(), String> {
@@ -197,7 +202,7 @@ pub fn replace_retrying(tmp_path: &Path, dest: &Path) -> std::io::Result<()> {
     }
 }
 
-// Runs a file operation again a few times while the file is locked or denied.
+// Runs a file operation again while the file is in use, ten times 50 ms apart, or a few slower times while denied.
 pub fn retry_while_locked<T>(
     mut op: impl FnMut() -> std::io::Result<T>,
 ) -> std::io::Result<T> {
@@ -207,17 +212,60 @@ pub fn retry_while_locked<T>(
             Ok(value) => return Ok(value),
             Err(e) => {
                 attempt += 1;
-                let retryable = matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33));
-                if attempt >= REPLACE_ATTEMPTS || !retryable {
+                let Some(delay) = locked_retry_delay(&e, attempt) else {
                     return Err(e);
+                };
+                if attempt == 1 {
+                    log::warn!("A file is locked ({e}), trying again.");
                 }
-                log::warn!("A file is locked ({e}), retry {attempt}/{REPLACE_ATTEMPTS}");
-                std::thread::sleep(Duration::from_millis(
-                    REPLACE_RETRY_BASE_MS * u64::from(attempt),
-                ));
+                std::thread::sleep(delay);
             }
         }
     }
+}
+
+// Returns how long to wait before retry number attempt of a blocked file operation, or nothing to give up.
+fn locked_retry_delay(e: &std::io::Error, attempt: u32) -> Option<Duration> {
+    match e.raw_os_error() {
+        Some(32) | Some(33) => (attempt <= LOCKED_RETRIES).then_some(LOCKED_RETRY),
+        Some(5) => (attempt < REPLACE_ATTEMPTS)
+            .then(|| Duration::from_millis(REPLACE_RETRY_BASE_MS * u64::from(attempt))),
+        _ => None,
+    }
+}
+
+// Readies an existing file to be changed: drops the mark Windows puts on files from the internet and its read-only flag.
+pub fn ready_for_write(path: &Path) {
+    strip_zone_mark(path);
+    clear_read_only(path);
+}
+
+// Removes the Zone.Identifier stream that marks a file as downloaded from the internet, when it has one.
+#[cfg(windows)]
+fn strip_zone_mark(path: &Path) {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(ZONE_STREAM);
+    if std::fs::remove_file(PathBuf::from(stream)).is_ok() {
+        log::info!("{} carried the downloaded-from-the-internet mark, which was removed.", path.display());
+    }
+}
+
+// Does nothing, since only Windows marks files downloaded from the internet.
+#[cfg(not(windows))]
+fn strip_zone_mark(_path: &Path) {}
+
+// Turns off a file's read-only flag when it is set, telling whether it was turned off.
+fn clear_read_only(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    let mut perms = meta.permissions();
+    if !meta.is_file() || !perms.readonly() {
+        return false;
+    }
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    std::fs::set_permissions(path, perms).is_ok()
 }
 
 // Tells whether an IO error means access was denied.
@@ -362,16 +410,7 @@ fn try_replace(tmp_path: &Path, dest: &Path) -> std::io::Result<()> {
         Ok(()) => return Ok(()),
         Err(e) => e,
     };
-    let Ok(meta) = std::fs::metadata(dest) else {
-        return Err(first);
-    };
-    let mut perms = meta.permissions();
-    if !perms.readonly() {
-        return Err(first);
-    }
-    #[allow(clippy::permissions_set_readonly_false)]
-    perms.set_readonly(false);
-    if std::fs::set_permissions(dest, perms).is_err() {
+    if !clear_read_only(dest) {
         return Err(first);
     }
     std::fs::rename(tmp_path, dest)
@@ -562,9 +601,13 @@ pub fn with_hash_buf<T>(f: impl FnOnce(&mut [u8]) -> T) -> T {
     })
 }
 
+// ------------ Tests ------------
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------ File System Helpers Tests ------------
 
     pub(crate) fn scratch(tag: &str) -> PathBuf {
         crate::testing::scratch_dir(tag)
@@ -681,6 +724,52 @@ mod tests {
         assert!(replaced.is_ok());
         assert_eq!(after, b"new");
         assert!(!tmp_left);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_readied_file_loses_its_internet_mark_and_read_only_flag() {
+        let dir = scratch("ready");
+        let file = dir.join("Game.exe");
+        let mark = dir.join("Game.exe:Zone.Identifier");
+        std::fs::write(&file, b"exe").unwrap();
+        std::fs::write(&mark, b"[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+        let mut perms = std::fs::metadata(&file).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&file, perms).unwrap();
+        let marked = mark.exists();
+        ready_for_write(&file);
+        let still_marked = mark.exists();
+        let read_only = std::fs::metadata(&file).unwrap().permissions().readonly();
+        let body = std::fs::read(&file).unwrap();
+        ready_for_write(&dir.join("missing.bin"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(marked);
+        assert!(!still_marked);
+        assert!(!read_only);
+        assert_eq!(body, b"exe");
+    }
+
+    #[test]
+    fn a_locked_file_is_tried_ten_more_times_and_a_missing_one_never() {
+        let locked = std::io::Error::from_raw_os_error(32);
+        assert_eq!(locked_retry_delay(&locked, 1), Some(LOCKED_RETRY));
+        assert_eq!(locked_retry_delay(&std::io::Error::from_raw_os_error(33), 10), Some(LOCKED_RETRY));
+        assert_eq!(locked_retry_delay(&locked, 11), None);
+        assert!(locked_retry_delay(&std::io::Error::from_raw_os_error(5), 4).is_some());
+        assert_eq!(locked_retry_delay(&std::io::Error::from_raw_os_error(5), 5), None);
+        assert_eq!(locked_retry_delay(&std::io::Error::from_raw_os_error(2), 1), None);
+        let mut calls = 0;
+        let out = retry_while_locked(|| {
+            calls += 1;
+            if calls < 3 {
+                Err(std::io::Error::from_raw_os_error(32))
+            } else {
+                Ok(calls)
+            }
+        });
+        assert_eq!(out.unwrap(), 3);
     }
 
     #[test]

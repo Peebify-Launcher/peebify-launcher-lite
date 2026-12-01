@@ -5,10 +5,10 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+use crate::Rect;
 use crate::look::Content;
 use crate::scene::NodeId;
 use crate::video::VideoState;
-use crate::Rect;
 
 // ------------ Input Roles ------------
 // How a node takes the pointer and the keyboard, and the looks it lerps to while hovered or pressed.

@@ -1,8 +1,9 @@
 // ------------ Pause, Cancel and the Gaming Hold ------------
 // The controls a running download obeys: the user's pause and cancel, and the hold that stops game downloads while a game runs.
+
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::sync::Notify;
@@ -319,9 +320,13 @@ impl RunGate {
     }
 }
 
+// ------------ Tests ------------
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------ Pause, Cancel and the Gaming Hold Tests ------------
 
     #[tokio::test]
     async fn an_overridden_gate_ignores_the_hold_and_an_unheld_gate_never_sees_it() {

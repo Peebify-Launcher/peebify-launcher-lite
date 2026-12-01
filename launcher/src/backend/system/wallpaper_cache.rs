@@ -3,8 +3,8 @@
 // server's hashes, syncing in the background so wallpapers still show when offline.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::{FutureExt, StreamExt};
 use parking_lot::RwLock;
@@ -13,9 +13,9 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 use crate::backend::library::game_profiles;
-use super::api_config::ApiConfig;
-use super::host::{self, App};
-use super::http;
+use crate::backend::system::host::{self, App};
+use crate::backend::system::http;
+use crate::backend::system::remote_config::ApiConfig;
 
 // Gives the server folder a game's wallpapers live in, its wallpaper slug or else its id.
 fn server_wallpaper_dir(game_id: &str) -> &str {
@@ -137,12 +137,18 @@ fn parse_state(text: &str) -> Result<Value, String> {
     }
 }
 
-// Gives the games to sync, the active one first, then the visible library once setup is done.
+// Gives the game whose wallpapers an entry shows: its base game for a regional entry, else the entry itself.
+fn art_id(game_id: &str) -> &str {
+    game_profiles::known_profile(game_id).map_or(game_id, game_profiles::base_id)
+}
+
+// Gives the games to sync, the active one first, then the visible library once setup is done, regions as their base.
 fn sync_order(active_id: &str, visible: &Value, setup_complete: bool) -> Vec<&'static str> {
+    let active_id = art_id(active_id);
     let listed: Vec<&str> = if setup_complete {
         visible
             .as_array()
-            .map(|ids| ids.iter().filter_map(Value::as_str).collect())
+            .map(|ids| ids.iter().filter_map(Value::as_str).map(art_id).collect())
             .unwrap_or_default()
     } else {
         Vec::new()
@@ -226,7 +232,7 @@ impl WallpaperCache {
 
     // Wakes the sync loop when the game has no cache folder yet.
     pub fn wake_if_uncached(&self, game_id: &str) {
-        if !self.cache_dir_for(game_id).is_dir() {
+        if !self.cache_dir_for(art_id(game_id)).is_dir() {
             self.wake(&format!("because {game_id} has no cache yet"));
         }
     }
@@ -296,7 +302,7 @@ impl WallpaperCache {
         if let Some(url) = api_config.wallpapers_slogan_url_for_client(Some(game_id)) {
             return url;
         }
-        let origin = super::api_config::api_origin();
+        let origin = super::remote_config::api_origin();
         format!(
             "{origin}/launcher/wallpaper/{}/wallpapers-slogan.json",
             server_wallpaper_dir(game_id)
@@ -548,7 +554,7 @@ impl WallpaperCache {
             log::debug!("Wallpaper cache: offline, serving the existing cache.");
             return true;
         }
-        if !super::api_config::peebify_content_on(&self.app) {
+        if !super::remote_config::peebify_content_on(&self.app) {
             log::debug!("Wallpaper cache: Peebify online content is off, serving the existing cache.");
             return false;
         }
@@ -647,7 +653,7 @@ impl WallpaperCache {
         host::spawn(async move {
             me.wait_for_sync(STARTUP_DELAY).await;
             loop {
-                if super::window_manager::is_backgrounded() {
+                if super::window::is_backgrounded() {
                     me.deferred.store(true, Ordering::SeqCst);
                     me.wake.notified().await;
                     me.deferred.store(false, Ordering::SeqCst);
@@ -765,9 +771,13 @@ pub(in crate::backend) async fn get_wallpaper_media(app: &App) -> Result<Value, 
     Ok(crate::backend::ok_with(json!({ "media": cache.media_map() })))
 }
 
+// ------------ Tests ------------
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------ Wallpaper Cache Tests ------------
 
     #[test]
     fn only_video_extensions_count_as_animated() {
@@ -852,6 +862,7 @@ mod tests {
         assert_eq!(sync_order("gf1", &visible, true), vec!["gf1", "wuwa", "zzz"]);
         assert_eq!(sync_order("zzz", &visible, false), vec!["zzz"]);
         assert_eq!(sync_order("zzz", &json!([]), true), vec!["zzz"]);
+        assert_eq!(sync_order("genshin-cn", &json!(["genshin", "hi3-sea"]), true), vec!["genshin", "hi3"]);
     }
 
     fn serve_once(body: &'static [u8]) -> String {

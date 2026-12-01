@@ -326,22 +326,26 @@ fn quit(ui: &mut Ui) {
 }
 
 // ------------ Tests ------------
-// The flush through the fake mailbox, then a real compositor and devices behind windows that are never shown.
-// A toast drawn, dropped with its devices and drawn again, events reaching views next turn, and a large upload.
 
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
 
-    use super::*;
     use crate::event::Event;
     use crate::look::{Border, BoxLook, Content, Corners, Fill, Shadow, Sides};
     use crate::motion::Timed;
     use crate::runs::Trim;
     use crate::scene::Property;
     use crate::text::{Font, LineHeight};
-    use crate::thread::seat::{self, TimerCall};
+    use crate::thread::seat;
+    use crate::thread::seat::TimerCall;
     use crate::{devices as gpu, Color, Curve, Px, Rect};
+
+    use super::*;
+
+    // ------------ Stage Tests ------------
+    // The flush through the fake mailbox, then a real compositor and devices behind windows that are never shown. A
+    // toast drawn, dropped with its devices and drawn again, events reaching views next turn, and a large upload.
 
     const EASE: Timed = Timed { curve: Curve { x1: 0.25, y1: 0.1, x2: 0.25, y2: 1.0 }, ms: 160 };
 

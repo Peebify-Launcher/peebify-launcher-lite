@@ -5,26 +5,39 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use windows::Foundation::TimeSpan;
+use windows::UI::Composition::{
+    AnimationIterationBehavior, CompositionColorBrush, CompositionDrawingSurface, CompositionStretch,
+    CompositionSurfaceBrush, Compositor, ContainerVisual, ICompositionSurface, SpriteVisual, Visual,
+};
+use windows::Win32::Foundation::POINT;
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1DeviceContext, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+};
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextLayout, DWRITE_CLUSTER_METRICS, DWRITE_LINE_METRICS, DWRITE_TEXT_METRICS,
 };
+use windows::Win32::System::WinRT::Composition::ICompositionDrawingSurfaceInterop;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F24, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_PROCESSKEY,
     VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
 };
-use windows_numerics::Matrix3x2;
+use windows::Win32::UI::WindowsAndMessaging::GetCaretBlinkTime;
+use windows::core::{Interface, Result as Tried, HSTRING};
+use windows_numerics::{Matrix3x2, Vector2, Vector3};
 
+use crate::compose::Compose;
 use crate::event::{Cursor, Event, Focus, Hit, Input, Key};
 use crate::ime::{self, Composition};
 use crate::look::Content;
-use crate::scene::{NodeId, Scene};
+use crate::scene::{NodeId, Property, Scene};
+use crate::spring::Motion;
 use crate::text::{self, TextLook};
 use crate::thread::{Message, Ui};
 use crate::window::{self, WindowId};
 use crate::{clipboard, focus, Color, Px, Rect};
-
-mod canvas;
-pub(crate) use canvas::{animate, discard, dress, make, restyle};
 
 const BULLET: u16 = 0x2022;
 const SURFACE_KEY: u64 = crate::devices::HANDED_KEY;
@@ -813,9 +826,565 @@ fn handed(id: NodeId) -> Option<Shown> {
     taken.ok().flatten().map(|(_, shown)| shown)
 }
 
+// ------------ On The Canvas ------------
+// A field on the compositor is its drawn text and a caret sprite blinking at the system's caret rate.
+// It keeps what it was last handed, so a resize, a new scale or new devices draw it again.
+
+struct Drawn {
+    id: NodeId,
+    sprite: SpriteVisual,
+    brush: CompositionSurfaceBrush,
+    caret: SpriteVisual,
+    tint: CompositionColorBrush,
+    surface: Option<(u32, (i32, i32), CompositionDrawingSurface)>,
+    size: (i32, i32),
+    look: Option<FieldLook>,
+    shown: Shown,
+    blinking: Option<u32>,
+}
+
+#[derive(Default)]
+struct Fields(HashMap<u32, Drawn>);
+
+// Makes a field's container with its text sprite and a hidden caret sprite.
+fn made(compositor: &Compositor, id: NodeId) -> Tried<(ContainerVisual, Drawn)> {
+    let root = compositor.CreateContainerVisual()?;
+    let sprite = compositor.CreateSpriteVisual()?;
+    let brush = compositor.CreateSurfaceBrush()?;
+    brush.SetStretch(CompositionStretch::None)?;
+    brush.SetHorizontalAlignmentRatio(0.0)?;
+    brush.SetVerticalAlignmentRatio(0.0)?;
+    sprite.SetBrush(&brush)?;
+    let caret = compositor.CreateSpriteVisual()?;
+    let tint = compositor.CreateColorBrush()?;
+    caret.SetBrush(&tint)?;
+    caret.SetOpacity(0.0)?;
+    root.Children()?.InsertAtTop(&sprite)?;
+    root.Children()?.InsertAtTop(&caret)?;
+    let drawn = Drawn {
+        id,
+        sprite,
+        brush,
+        caret,
+        tint,
+        surface: None,
+        size: (0, 0),
+        look: None,
+        shown: Shown::default(),
+        blinking: None,
+    };
+    Ok((root, drawn))
+}
+
+// Makes a field's visuals on the compositor and keeps them by its node.
+pub(crate) fn make(c: &mut Compose, id: NodeId, content: &Content) -> Option<Visual> {
+    let compositor = c.compositor().clone();
+    let (root, mut drawn) = match made(&compositor, id) {
+        Ok(made) => made,
+        Err(error) => {
+            log::error!("A field's visuals could not be made: {error}");
+            return None;
+        }
+    };
+    if let Content::Field(look) = content {
+        drawn.look = Some(look.clone());
+    }
+    c.kept::<Fields>().0.insert(id.index, drawn);
+    root.cast().ok()
+}
+
+// Takes the field's new look, size and handed drawing, then paints it.
+pub(crate) fn dress(c: &mut Compose, id: NodeId, content: &Content, rect: Rect) {
+    let handed = handed(id);
+    let Some(drawn) = c.kept::<Fields>().0.get_mut(&id.index).filter(|drawn| drawn.id == id) else {
+        return;
+    };
+    if let Content::Field(look) = content {
+        drawn.look = Some(look.clone());
+    }
+    drawn.size = (rect.w as i32, rect.h as i32);
+    if let Some(shown) = handed {
+        drawn.shown = shown;
+    }
+    paint(c, id);
+}
+
+// Paints the field again at a new scale.
+pub(crate) fn restyle(c: &mut Compose, id: NodeId, _scale: f32) {
+    paint(c, id);
+}
+
+// Animates nothing and returns false, since a video node has no animated properties.
+pub(crate) fn animate(_c: &mut Compose, _id: NodeId, _property: Property, _value: f32, _motion: &Motion) -> bool {
+    false
+}
+
+// Drops a field's visuals when its node goes.
+pub(crate) fn discard(c: &mut Compose, id: NodeId) {
+    let fields = &mut c.kept::<Fields>().0;
+    if fields.get(&id.index).is_some_and(|drawn| drawn.id == id) {
+        fields.remove(&id.index);
+    }
+}
+
+// Draws the field's surface and places its caret.
+fn paint(c: &mut Compose, id: NodeId) {
+    let compositor = c.compositor().clone();
+    let Some(mut drawn) = c.kept::<Fields>().0.remove(&id.index) else {
+        return;
+    };
+    if let Some(mut devices) = c.devices() {
+        if let Err(error) = draw(&mut devices, &mut drawn) {
+            let _ = devices.failed(error.code());
+        }
+    }
+    if let Err(error) = place_caret(&compositor, &mut drawn) {
+        log::debug!("A field's caret could not be placed: {error}");
+    }
+    c.kept::<Fields>().0.insert(id.index, drawn);
+}
+
+// Draws a field into its own surface, made again for new devices or a new size.
+fn draw(devices: &mut crate::devices::Devices, drawn: &mut Drawn) -> Tried<()> {
+    let Some(generation) = devices.current() else {
+        drawn.surface = None;
+        return drawn.brush.SetSurface(None::<&ICompositionSurface>);
+    };
+    let (number, size) = (generation.number(), (drawn.size.0.max(1), drawn.size.1.max(1)));
+    let surface = match &drawn.surface {
+        Some((kept, at, surface)) if *kept == number && *at == size => surface.clone(),
+        _ => {
+            let made = generation.surface(SURFACE_KEY, size.0, size.1).map_err(windows::core::Error::from);
+            generation.forget(SURFACE_KEY);
+            let made = made?;
+            drawn.brush.SetSurface(&made)?;
+            drawn.surface = Some((number, size, made.clone()));
+            made
+        }
+    };
+    drawn.sprite.SetSize(Vector2 { X: size.0 as f32, Y: size.1 as f32 })?;
+    let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
+    let mut offset = POINT::default();
+    let context: ID2D1DeviceContext = unsafe { interop.BeginDraw(None, &mut offset) }?;
+    let painted = fill(&context, drawn, offset, size);
+    let ended = unsafe { interop.EndDraw() };
+    painted.and(ended)
+}
+
+// Turns a colour into a Direct2D colour.
+fn color(color: Color) -> D2D1_COLOR_F {
+    let channel = |value: u8| f32::from(value) / 255.0;
+    D2D1_COLOR_F { r: channel(color.r), g: channel(color.g), b: channel(color.b), a: color.a }
+}
+
+// Returns a rectangle as a Direct2D rectangle.
+fn area(found: &Rect) -> D2D_RECT_F {
+    D2D_RECT_F { left: found.x, top: found.y, right: found.x + found.w, bottom: found.y + found.h }
+}
+
+// Draws the selection, the text or placeholder and the clause lines into the field's surface.
+fn fill(context: &ID2D1DeviceContext, drawn: &Drawn, offset: POINT, size: (i32, i32)) -> Tried<()> {
+    let whole = D2D_RECT_F { left: 0.0, top: 0.0, right: size.0 as f32, bottom: size.1 as f32 };
+    unsafe {
+        context.SetDpi(96.0, 96.0);
+        context.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32));
+        context.PushAxisAlignedClip(&whole, D2D1_ANTIALIAS_MODE_ALIASED);
+        context.Clear(Some(&D2D1_COLOR_F::default()));
+        context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    }
+    crate::text::tune(context);
+    let drawing = (|| -> Tried<()> {
+        let (Some(look), Some(layout)) = (&drawn.look, &drawn.shown.layout) else {
+            return Ok(());
+        };
+        let shown = &drawn.shown;
+        if !shown.selection.is_empty() {
+            let brush = unsafe { context.CreateSolidColorBrush(&color(look.selection), None) }?;
+            for band in &shown.selection {
+                unsafe { context.FillRectangle(&area(band), &brush) };
+            }
+        }
+        let ink = if shown.placeholder { look.placeholder_color } else { look.text.color };
+        let brush = unsafe { context.CreateSolidColorBrush(&color(ink), None) }?;
+        let at = Vector2 { X: shown.x, Y: shown.top };
+        unsafe { context.DrawTextLayout(at, layout, &brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) };
+        for line in &shown.lines {
+            unsafe { context.FillRectangle(&area(line), &brush) };
+        }
+        Ok(())
+    })();
+    unsafe { context.PopAxisAlignedClip() };
+    drawing
+}
+
+// Places the caret sprite and starts its blink, hiding it when there is no caret to show.
+fn place_caret(compositor: &Compositor, drawn: &mut Drawn) -> Tried<()> {
+    let shown = !crate::probe::driven() && drawn.look.as_ref().is_some_and(|look| !look.hidden);
+    let Some(caret) = drawn.shown.caret.filter(|_| shown) else {
+        drawn.blinking = None;
+        drawn.caret.StopAnimation(&HSTRING::from("Opacity"))?;
+        return drawn.caret.SetOpacity(0.0);
+    };
+    if let Some(look) = &drawn.look {
+        let tint = windows::UI::Color {
+            A: (look.caret.a.clamp(0.0, 1.0) * 255.0).round() as u8,
+            R: look.caret.r,
+            G: look.caret.g,
+            B: look.caret.b,
+        };
+        drawn.tint.SetColor(tint)?;
+    }
+    drawn.caret.SetOffset(Vector3 { X: caret.x, Y: caret.y, Z: 0.0 })?;
+    drawn.caret.SetSize(Vector2 { X: caret.w, Y: caret.h })?;
+    if drawn.blinking == Some(drawn.shown.blink) {
+        return Ok(());
+    }
+    drawn.blinking = Some(drawn.shown.blink);
+    drawn.caret.StopAnimation(&HSTRING::from("Opacity"))?;
+    drawn.caret.SetOpacity(1.0)?;
+    let period = unsafe { GetCaretBlinkTime() };
+    if period == 0 || period == BLINK_FOREVER {
+        return Ok(());
+    }
+    let blink = compositor.CreateScalarKeyFrameAnimation()?;
+    let step = compositor.CreateStepEasingFunction()?;
+    blink.InsertKeyFrame(0.0, 1.0)?;
+    blink.InsertKeyFrameWithEasingFunction(0.5, 0.0, &step)?;
+    blink.InsertKeyFrameWithEasingFunction(1.0, 1.0, &step)?;
+    blink.SetDuration(TimeSpan { Duration: i64::from(period) * 2 * 10_000 })?;
+    blink.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+    drawn.caret.StartAnimation(&HSTRING::from("Opacity"), &blink)
+}
+
 // ------------ Tests ------------
-// The editor's rules with no window: caret moves over clusters and words, selection, deleting, masking, the length
-// and digit limits, the composition committed once whichever way it ends, and what a field shows.
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use std::borrow::Cow;
+
+    use crate::event::Mods;
+    use crate::flush::tests::scene;
+    use crate::runs::Trim;
+    use crate::text::{Font, LineHeight};
+
+    use super::*;
+
+    // ------------ Field Tests ------------
+    // The editor's rules with no window: caret moves, selection, deleting, masking, limits, one committed composition.
+    // Also a field's value through the scene, and what a field shows, with DirectWrite on the CPU.
+
+    const WHITE: Color = Color { r: 255, g: 255, b: 255, a: 1.0 };
+    const FREE: Rules = Rules { mask: false, digits: false, max_len: None };
+
+    fn units(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    fn typed(text: &str) -> Editor {
+        let text = units(text);
+        let end = text.len();
+        Editor { text, caret: end, anchor: end, ..Editor::default() }
+    }
+
+    fn look() -> FieldLook {
+        let text = TextLook {
+            text: String::new(),
+            font: Font { stack: &["Segoe UI"], size: 13.0, weight: 400 },
+            color: WHITE,
+            wrap: None,
+            centered: false,
+            line_height: LineHeight::Times(1.5),
+            tracking_em: 0.0,
+            trim: Trim::None,
+            runs: Vec::new(),
+            tabular: false,
+            upper: false,
+            language: Cow::Borrowed("en-us"),
+            break_anywhere: false,
+        };
+        let soft = Color { a: 0.35, ..WHITE };
+        FieldLook {
+            text,
+            placeholder: "Search games".to_string(),
+            placeholder_color: soft,
+            caret: WHITE,
+            selection: soft,
+            mask: false,
+            max_len: None,
+            digits: false,
+            hidden: false,
+        }
+    }
+
+    fn key(vk: u16, mods: Mods) -> Key {
+        Key { vk, scan: 0, down: true, repeat: false, system: false, mods }
+    }
+
+    // ------------ The Editor ------------
+
+    #[test]
+    fn the_caret_steps_over_whole_clusters_and_words_and_collapses_a_selection() {
+        let text = "ae\u{301} 😀👍🏽 go";
+        let laid = text::layout(&single(&look(), text.to_string()), 1.0, OPEN).expect("laid");
+        let stops = clusters(&laid);
+        assert_eq!(stops, [0, 1, 3, 4, 6, 10, 11, 12, 13]);
+        assert_eq!(points(&units(text)), [0, 1, 2, 3, 4, 6, 8, 10, 11, 12, 13]);
+        let mut editor = typed(text);
+        editor.left(&stops, false, false, false);
+        assert_eq!(editor.caret, 12);
+        editor.move_to(10, false);
+        editor.left(&stops, false, false, false);
+        assert_eq!((editor.caret, editor.anchor), (6, 6));
+        editor.left(&stops, true, false, false);
+        assert_eq!(editor.selection(), (4, 6));
+        editor.right(&stops, false, false, false);
+        assert_eq!((editor.caret, editor.anchor), (6, 6));
+        editor.move_to(0, false);
+        editor.right(&stops, false, true, false);
+        assert_eq!(editor.caret, 4);
+        editor.right(&stops, true, true, false);
+        assert_eq!(editor.selection(), (4, 11));
+        editor.move_to(13, false);
+        editor.left(&stops, false, true, false);
+        assert_eq!(editor.caret, 11);
+        editor.left(&stops, false, true, true);
+        assert_eq!(editor.caret, 0);
+        editor.right(&stops, true, true, true);
+        assert_eq!(editor.selection(), (0, 13));
+        editor.select_all();
+        assert_eq!(editor.selected(), units(text));
+    }
+
+    #[test]
+    fn deleting_takes_a_cluster_a_word_or_the_selection() {
+        let text = "say e\u{301}cho now";
+        let stops = [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13];
+        let mut editor = typed(text);
+        editor.move_to(6, false);
+        assert!(editor.backspace(&stops, false, false));
+        assert_eq!(String::from_utf16_lossy(&editor.text), "say cho now");
+        assert!(editor.backspace(&stops, true, false));
+        assert_eq!((String::from_utf16_lossy(&editor.text), editor.caret), ("cho now".to_string(), 0));
+        assert!(!editor.backspace(&stops, false, false));
+        assert!(editor.delete(&stops, true, false));
+        assert_eq!(String::from_utf16_lossy(&editor.text), "now");
+        editor.move_to(1, false);
+        editor.move_to(3, true);
+        assert!(editor.delete(&stops, false, false));
+        assert_eq!((String::from_utf16_lossy(&editor.text), editor.caret), ("n".to_string(), 1));
+        assert!(!editor.delete(&stops, false, false));
+        let mut words = typed("one two  three");
+        words.select_word(5, false);
+        assert_eq!(words.selection(), (4, 7));
+        words.select_word(8, false);
+        assert_eq!(words.selection(), (7, 9));
+        words.select_word(14, false);
+        assert_eq!(words.selection(), (9, 14));
+        words.select_word(2, true);
+        assert_eq!(words.selection(), (0, 14));
+    }
+
+    #[test]
+    fn typing_and_pasting_keep_to_the_length_and_digit_limits() {
+        let mut code = typed("12");
+        let digits = Rules { digits: true, max_len: Some(6), ..FREE };
+        assert!(!code.insert(&units("a"), digits));
+        assert!(code.insert(&units("3x４\r\n5"), digits));
+        assert_eq!(String::from_utf16_lossy(&code.text), "12345");
+        assert!(code.insert(&units("6789"), digits));
+        assert_eq!((String::from_utf16_lossy(&code.text), code.caret), ("123456".to_string(), 6));
+        assert!(!code.insert(&units("7"), digits));
+        code.move_to(0, false);
+        code.move_to(2, true);
+        assert!(code.insert(&units("99"), digits));
+        assert_eq!(String::from_utf16_lossy(&code.text), "993456");
+        let mut short = typed("ab");
+        assert!(short.insert(&units("c😀"), Rules { max_len: Some(4), ..FREE }));
+        assert_eq!(String::from_utf16_lossy(&short.text), "abc");
+        assert!(short.insert(&units("x\ny"), FREE));
+        assert_eq!(String::from_utf16_lossy(&short.text), "abcxy");
+    }
+
+    #[test]
+    fn a_masked_field_shows_one_bullet_per_character_and_maps_the_caret_onto_them() {
+        let masked = FieldLook { mask: true, ..look() };
+        let (drawn, map) = display(&units("a😀b"), &masked);
+        assert_eq!(drawn, [BULLET; 3]);
+        assert_eq!(map, [0, 1, 1, 2, 3]);
+        assert_eq!((unmap(&map, 2), unmap(&map, 3), unmap(&map, 9)), (3, 4, 4));
+        let (plain, same) = display(&units("a😀b"), &look());
+        assert_eq!((plain, same), (units("a😀b"), vec![0, 1, 1, 3, 4]));
+        let upper = FieldLook { text: TextLook { upper: true, ..look().text }, ..look() };
+        assert_eq!(display(&units("ff00aa ß"), &upper).0, units("FF00AA ß"));
+    }
+
+    // ------------ Composition ------------
+
+    fn japanese(editor: &mut Editor) {
+        editor.comp_begin();
+        editor.comp_update(units("にほんご"), vec![0; 4], 4);
+    }
+
+    #[test]
+    fn a_composition_replaces_the_selection_and_its_result_goes_in_once() {
+        let mut editor = typed("say hi");
+        editor.move_to(4, false);
+        editor.move_to(6, true);
+        assert!(editor.comp_begin());
+        let start = editor.comp.as_ref().map(|comp| comp.start);
+        assert_eq!((String::from_utf16_lossy(&editor.text), start), ("say ".into(), Some(4)));
+        editor.comp_update(units("にほん"), vec![0; 3], 3);
+        assert_eq!(String::from_utf16_lossy(&editor.shown()), "say にほん");
+        assert_eq!(editor.shown_caret(), 7);
+        assert!(editor.comp_result(&units("日本"), FREE));
+        assert!(!editor.comp_end(FREE));
+        assert_eq!((String::from_utf16_lossy(&editor.text), editor.caret), ("say 日本".into(), 6));
+        let mut cancelled = typed("x");
+        japanese(&mut cancelled);
+        cancelled.comp_update(Vec::new(), Vec::new(), 0);
+        assert!(!cancelled.comp_end(FREE));
+        assert_eq!(cancelled.text, units("x"));
+        let mut dropped = typed("x");
+        japanese(&mut dropped);
+        assert!(!dropped.comp_end(FREE));
+        assert_eq!((dropped.text.clone(), dropped.comp.is_none()), (units("x"), true));
+    }
+
+    #[test]
+    fn a_finish_asked_for_commits_once_whether_the_result_the_end_or_nothing_comes_back() {
+        let mut result_then_end = typed("");
+        japanese(&mut result_then_end);
+        assert!(result_then_end.complete());
+        assert!(result_then_end.comp_result(&units("日本語"), FREE));
+        assert!(!result_then_end.comp_end(FREE));
+        assert!(!result_then_end.settle(FREE));
+        assert_eq!(result_then_end.text, units("日本語"));
+        let mut end_only = typed("");
+        japanese(&mut end_only);
+        end_only.complete();
+        assert!(end_only.comp_end(FREE));
+        assert!(!end_only.comp_result(&units("にほんご"), FREE));
+        assert_eq!(end_only.text, units("にほんご"));
+        assert!(end_only.comp_result(&units("!"), FREE));
+        assert_eq!(end_only.text, units("にほんご!"));
+        let mut silent = typed("");
+        japanese(&mut silent);
+        silent.complete();
+        assert!(silent.settle(FREE));
+        assert!(!silent.comp_result(&units("にほんご"), FREE));
+        assert!(!silent.comp_end(FREE));
+        assert_eq!(silent.text, units("にほんご"));
+        let mut idle = typed("ok");
+        assert!(!idle.complete() && !idle.settle(FREE));
+        let mut limited = typed("1");
+        japanese(&mut limited);
+        limited.complete();
+        assert!(!limited.comp_end(Rules { digits: true, ..FREE }));
+        assert_eq!(limited.text, units("1"));
+    }
+
+    // ------------ Through The Scene ------------
+
+    #[test]
+    fn a_fields_value_is_read_set_typed_into_and_submitted_through_the_scene() {
+        let (mut scene, _) = scene();
+        let root = scene.root();
+        let field = scene.add(root, Content::Field(look()));
+        scene.set_rect(field, Rect { x: 0.0, y: 0.0, w: 200.0, h: 30.0 });
+        let label = scene.add(root, Content::Group);
+        assert_eq!(value(&scene, field), "");
+        set_value(&mut scene, label, "ignored");
+        assert_eq!(value(&scene, label), "");
+        set_value(&mut scene, field, "Wuthering");
+        assert_eq!(value(&scene, field), "Wuthering");
+        assert!(scene.raised().is_empty());
+        assert!(char(&mut scene, field, '!'));
+        assert!(char(&mut scene, field, '\u{8}'));
+        assert!(!char(&mut scene, label, 'x'));
+        assert_eq!(value(&scene, field), "Wuthering!");
+        assert_eq!(scene.raised(), [Event::Edited { node: field }]);
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        assert!(keyed(&mut scene, field, &key(u16::from(b'A'), ctrl), None));
+        assert!(keyed(&mut scene, field, &key(VK_BACK.0, Mods::default()), None));
+        assert_eq!(value(&scene, field), "");
+        assert!(keyed(&mut scene, field, &key(VK_RETURN.0, Mods::default()), None));
+        assert_eq!(scene.raised(), [Event::Edited { node: field }, Event::Submit { node: field }]);
+        assert!(!keyed(&mut scene, field, &key(VK_TAB.0, Mods::default()), None));
+        assert!(!keyed(&mut scene, field, &key(VK_ESCAPE.0, Mods::default()), None));
+        assert!(keyed(&mut scene, field, &key(u16::from(b'C'), ctrl), None));
+        assert!(keyed(&mut scene, field, &Key { down: false, ..key(u16::from(b'Q'), Mods::default()) }, None));
+        set_value(&mut scene, field, "abc");
+        select_all(&mut scene, field);
+        assert_eq!(editing(&scene, field, |editor| editor.selection()), Some((0, 3)));
+        editing(&scene, field, japanese);
+        assert!(composing(&scene, field) && composer(&scene) == Some(field));
+        assert!(keyed(&mut scene, field, &key(VK_LEFT.0, Mods::default()), None));
+        assert!(char(&mut scene, field, 'z'));
+        assert_eq!(value(&scene, field), "");
+    }
+
+    #[test]
+    fn the_flush_step_draws_changed_fields_drops_gone_ones_and_commits_a_composition_that_lost_focus() {
+        let (mut scene, _) = scene();
+        let root = scene.root();
+        let field = scene.add(root, Content::Field(look()));
+        scene.set_rect(field, Rect { x: 0.0, y: 0.0, w: 200.0, h: 30.0 });
+        assert!(char_boxes(&mut scene).is_empty());
+        let drawn = editing(&scene, field, |editor| (editor.dirty, editor.seen));
+        assert_eq!(drawn, Some((false, (200, 1.0f32.to_bits()))));
+        editing(&scene, field, |editor| {
+            japanese(editor);
+            editor.focused = true;
+        });
+        char_boxes(&mut scene);
+        assert_eq!(value(&scene, field), "にほんご");
+        assert_eq!(scene.raised(), [Event::Edited { node: field }]);
+        scene.remove(field);
+        char_boxes(&mut scene);
+        let left = editors(|kept| kept.open.keys().any(|(_, id)| *id == field));
+        assert_eq!(left, Some(false));
+    }
+
+    // ------------ What Is Shown ------------
+
+    #[test]
+    fn a_field_shows_its_placeholder_caret_selection_and_scroll() {
+        let size = (200.0, 30.0);
+        let mut empty = Editor { focused: true, ..Editor::default() };
+        let shown = show(&mut empty, &look(), size, 1.0);
+        assert!(shown.placeholder && shown.layout.is_some() && shown.selection.is_empty());
+        let caret = shown.caret.expect("a caret");
+        assert_eq!((caret.x, caret.w), (0.0, 1.0));
+        assert!(caret.h > 15.0 && caret.y >= 0.0 && caret.y + caret.h <= 30.0, "{caret:?}");
+        let centred = FieldLook { text: TextLook { centered: true, ..look().text }, ..look() };
+        assert_eq!(show(&mut empty, &centred, size, 1.5).caret.map(|caret| caret.x), Some(100.0));
+        let mut words = typed("Search games");
+        words.focused = true;
+        words.move_to(0, false);
+        words.move_to(6, true);
+        let shown = show(&mut words, &look(), size, 1.0);
+        assert!(!shown.placeholder && shown.caret.is_none() && shown.selection.len() == 1);
+        assert!(shown.selection[0].x == 0.0 && shown.selection[0].w > 20.0);
+        words.focused = false;
+        assert!(show(&mut words, &look(), size, 1.0).selection.is_empty());
+        let mut long = typed(&"wide ".repeat(30));
+        long.focused = true;
+        let shown = show(&mut long, &look(), size, 1.0);
+        let caret = shown.caret.expect("a caret");
+        assert!(long.scroll > 100.0 && caret.x <= 199.0 && caret.x > 150.0, "{} {caret:?}", long.scroll);
+        long.move_to(0, false);
+        show(&mut long, &look(), size, 1.0);
+        assert_eq!(long.scroll, 0.0);
+        let hidden = FieldLook { hidden: true, ..look() };
+        let nothing = show(&mut long, &hidden, size, 1.0);
+        assert!(nothing.layout.is_none() && nothing.caret.is_none());
+        let mut composing = typed("a");
+        composing.focused = true;
+        composing.comp_begin();
+        composing.comp_update(units("今日は"), vec![2, 1, 2], 1);
+        let shown = show(&mut composing, &look(), size, 2.0);
+        let heights: Vec<f32> = shown.lines.iter().map(|line| line.h).collect();
+        assert_eq!(heights, [2.0, 4.0, 2.0]);
+        assert!(shown.caret.is_some());
+    }
+}

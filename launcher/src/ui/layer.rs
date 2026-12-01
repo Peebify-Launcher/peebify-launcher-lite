@@ -279,14 +279,17 @@ fn beside(low: f32, high: f32, gap: f32, length: f32, limit: f32, edge: f32, for
 }
 
 // ------------ Tests ------------
-// Over a scene on the flush's recording canvas: layers kept in z order under the root, Escape to the top layer that
-// takes it, presses outside, viewport moves, and placement beside an anchor with its flips and edge clamps.
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::flush::tests::{scene, words};
     use crate::look::Style;
+
+    use super::*;
+
+    // ------------ Layers Tests ------------
+    // Over a scene on the flush's recording canvas: layers kept in z order under the root, Escape to the top layer that
+    // takes it, presses outside, viewport moves, and placement beside an anchor with its flips and edge clamps.
 
     const ALL: Dismiss = Dismiss { escape: true, outside: true, viewport: true };
     const NONE: Dismiss = Dismiss { escape: false, outside: false, viewport: false };

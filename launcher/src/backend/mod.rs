@@ -15,16 +15,16 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
-use downloads::file_channels::EnginePools;
-use library::game_manager::{GameManager, GameUpdater};
-use overlay::OverlayManager;
-use shaders::ShaderService;
-use shaders::policy::Policy;
-use system::api_config::ApiConfig;
-use system::config::LauncherConfig;
-use system::host::App;
-use system::wallpaper_cache::WallpaperCache;
-use system::window_manager::WindowManager;
+use crate::backend::downloads::commands::EnginePools;
+use crate::backend::library::launch::GameManager;
+use crate::backend::library::updates::GameUpdater;
+use crate::backend::overlay::OverlayManager;
+use crate::backend::shaders::ShaderService;
+use crate::backend::system::config::LauncherConfig;
+use crate::backend::system::host::App;
+use crate::backend::system::remote_config::{ApiConfig, Policy};
+use crate::backend::system::wallpaper_cache::WallpaperCache;
+use crate::backend::system::window::WindowManager;
 
 pub const BUILD_TYPE: &str = match option_env!("PEEBIFY_BUILD_TYPE") {
     Some(v) if matches!(v.as_bytes(), b"beta") => v,
@@ -59,14 +59,16 @@ pub async fn dispatch(
         "open-logs-folder" => system::config::open_logs_folder(app).await,
         "wipe-launcher-data" => system::config::wipe_launcher_data(app).await,
 
-        "minimize-window" => system::window_manager::minimize_window(app).await,
-        "close-window" => system::window_manager::close_window(app).await,
-        "toggle-maximize-window" => system::window_manager::toggle_maximize_window(app).await,
-        "get-window-state" => system::window_manager::get_window_state(app).await,
+        "minimize-window" => system::window::minimize_window(app).await,
+        "close-window" => system::window::close_window(app).await,
+        "toggle-maximize-window" => system::window::toggle_maximize_window(app).await,
+        "get-window-state" => system::window::get_window_state(app).await,
 
         "open-external-url" => system::config::open_external_url(args).await,
-        "get-game-links" => library::game_manager::get_game_links().await,
-        "open-game-folder" => library::game_manager::open_game_folder(app, args).await,
+        "get-game-links" => library::launch::get_game_links().await,
+        "open-game-folder" => library::launch::open_game_folder(app, args).await,
+        "add-to-steam" => library::steam::add_to_steam(app, args).await,
+        "get-game-regions" => library::game_profiles::get_game_regions(app, args).await,
         "open-screenshot-folder" => overlay::capture::open_screenshot_folder(app, args).await,
         "get-applied-voice-packs" => games::sophon::get_applied_voice_packs(app, args).await,
 
@@ -77,27 +79,27 @@ pub async fn dispatch(
         "get-network-status" => Ok(ok_with(json!({ "isOnline": system::http::is_online_cached() }))),
         "network-recheck" => system::http::network_recheck(app).await,
 
-        "launch-game" => library::game_manager::launch_game(app, args).await,
-        "get-running-game" => library::game_manager::get_running_game(app, args).await,
-        "check-for-updates" => library::game_manager::check_for_updates(app, args).await,
-        "get-install-preview" => downloads::engine::get_install_preview(app, args).await,
+        "launch-game" => library::launch::launch_game(app, args).await,
+        "get-running-game" => library::launch::get_running_game(app, args).await,
+        "check-for-updates" => library::launch::check_for_updates(app, args).await,
+        "get-install-preview" => downloads::install::get_install_preview(app, args).await,
         "get-resource-quality" => games::kuro::get_resource_quality(app, args).await,
         "check-resource-quality" => games::kuro::check_resource_quality(app, args).await,
         "get-content-packs" => games::nte::get_content_packs(app, args).await,
         "discord-audio-clients" => overlay::list_audio_clients().await,
-        "get-steam-install" => library::game_manager::get_steam_install(app, args).await,
+        "get-steam-install" => library::launch::get_steam_install(app, args).await,
 
         "shaders-overview" => shaders::status::overview(app, args).await,
         "shaders-set-cache-limit" => shaders::gpu::set_cache_limit(app, args).await,
         "shaders-set-cleanup" => shaders::gpu::set_cleanup(app, args).await,
         "shaders-compile" => shaders::compile(app, args).await,
-        "shaders-queue-add" => shaders::queue::add(app, args).await,
-        "shaders-queue-add-ready" => shaders::queue::add_ready(app).await,
-        "shaders-queue-remove" => shaders::queue::remove(app, args).await,
-        "shaders-queue-order" => shaders::queue::order(app, args).await,
-        "shaders-queue-start" => shaders::queue::start(app).await,
-        "shaders-queue-pause" => shaders::queue::pause(app, args).await,
-        "shaders-queue-clear" => shaders::queue::clear(app, args).await,
+        "shaders-queue-add" => shaders::jobs::add(app, args).await,
+        "shaders-queue-add-ready" => shaders::jobs::add_ready(app).await,
+        "shaders-queue-remove" => shaders::jobs::remove(app, args).await,
+        "shaders-queue-order" => shaders::jobs::order(app, args).await,
+        "shaders-queue-start" => shaders::jobs::start(app).await,
+        "shaders-queue-pause" => shaders::jobs::pause(app, args).await,
+        "shaders-queue-clear" => shaders::jobs::clear(app, args).await,
         "shaders-skip" => shaders::skip(app, args).await,
         "shaders-clear" => shaders::clear(app, args).await,
         "shaders-delete-recording" => shaders::delete_recording(app, args).await,
@@ -110,28 +112,29 @@ pub async fn dispatch(
         "playtime-delete-session" => library::playtime::delete_session(app, args).await,
 
         "get-download-queue-state" => downloads::queue::get_state().await,
-        "start-download" => downloads::file_channels::start_download(app, args).await,
-        "pause-download" => downloads::file_channels::pause_download(app, args).await,
-        "resume-download" => downloads::file_channels::resume_download(app, args).await,
-        "keep-going-while-playing" => downloads::file_channels::keep_going_while_playing(app, args).await,
-        "cancel-download" => downloads::file_channels::cancel_download(app, args).await,
-        "prioritize-download" => downloads::file_channels::prioritize_download(app, args).await,
-        "start-repair" => downloads::file_channels::start_repair(app, args).await,
-        "start-quick-repair" => downloads::file_channels::start_quick_repair(app, args).await,
-        "cancel-repair" => downloads::file_channels::cancel_repair(app, args).await,
-        "pause-repair" => downloads::file_channels::pause_repair(app, args).await,
-        "resume-repair" => downloads::file_channels::resume_repair(app, args).await,
-        "cancel-cleanup" => downloads::file_channels::cancel_cleanup(app, args).await,
-        "cancel-move" => downloads::file_channels::cancel_move(app, args).await,
-        "clean-game-files" => downloads::file_channels::clean_game_files(app, args).await,
-        "select-install-directory" => downloads::file_channels::select_install_directory(app).await,
-        "get-disk-space" => downloads::file_channels::get_disk_space(app, args).await,
-        "get-game-storage" => downloads::file_channels::get_game_storage(app, args).await,
-        "get-default-install-path" => downloads::file_channels::get_default_install_path(app, args).await,
-        "get-install-path-health" => downloads::file_channels::get_install_path_health(app, args).await,
-        "move-game-location" => downloads::file_channels::move_game_location(app, args).await,
-        "uninstall-game" => downloads::file_channels::uninstall_game(app, args).await,
-        "open-leftover-folder" => downloads::file_channels::open_leftover_folder(args).await,
+        "start-download" => downloads::commands::start_download(app, args).await,
+        "pause-download" => downloads::commands::pause_download(app, args).await,
+        "resume-download" => downloads::commands::resume_download(app, args).await,
+        "keep-going-while-playing" => downloads::commands::keep_going_while_playing(app, args).await,
+        "cancel-download" => downloads::commands::cancel_download(app, args).await,
+        "prioritize-download" => downloads::commands::prioritize_download(app, args).await,
+        "start-repair" => downloads::commands::start_repair(app, args).await,
+        "start-quick-repair" => downloads::commands::start_quick_repair(app, args).await,
+        "cancel-repair" => downloads::commands::cancel_repair(app, args).await,
+        "pause-repair" => downloads::commands::pause_repair(app, args).await,
+        "resume-repair" => downloads::commands::resume_repair(app, args).await,
+        "cancel-cleanup" => downloads::commands::cancel_cleanup(app, args).await,
+        "cancel-move" => downloads::commands::cancel_move(app, args).await,
+        "clean-game-files" => downloads::commands::clean_game_files(app, args).await,
+        "preview-cleanup" => downloads::commands::preview_cleanup(app, args).await,
+        "select-install-directory" => downloads::commands::select_install_directory(app).await,
+        "get-disk-space" => downloads::commands::get_disk_space(app, args).await,
+        "get-game-storage" => downloads::commands::get_game_storage(app, args).await,
+        "get-default-install-path" => downloads::commands::get_default_install_path(app, args).await,
+        "get-install-path-health" => downloads::commands::get_install_path_health(app, args).await,
+        "move-game-location" => downloads::commands::move_game_location(app, args).await,
+        "uninstall-game" => downloads::commands::uninstall_game(app, args).await,
+        "open-leftover-folder" => downloads::commands::open_leftover_folder(args).await,
 
         "mods-status" => mods::mods_status(app, args).await,
         "mod-ini-settings" => mods::xxmi::mod_ini_settings(app, args).await,
@@ -139,11 +142,11 @@ pub async fn dispatch(
         "set-game-mods-enabled" => mods::set_game_mods_enabled(app, args).await,
         "list-mods" => mods::list_mods(app, args).await,
         "import-mod-archive" => mods::import_mod_archive(app, args).await,
-        "set-mod-enabled" => mods::set_mod_enabled(app, args).await,
-        "delete-mod" => mods::delete_mod(app, args).await,
-        "open-mods-folder" => mods::open_mods_folder(app, args).await,
-        "set-mods-path" => mods::set_mods_path(app, args).await,
-        "set-mods-enabled-bulk" => mods::set_mods_enabled_bulk(app, args).await,
+        "set-mod-enabled" => mods::files::set_mod_enabled(app, args).await,
+        "delete-mod" => mods::files::delete_mod(app, args).await,
+        "open-mods-folder" => mods::files::open_mods_folder(app, args).await,
+        "set-mods-path" => mods::files::set_mods_path(app, args).await,
+        "set-mods-enabled-bulk" => mods::files::set_mods_enabled_bulk(app, args).await,
 
         "list-mod-profiles" => mods::profiles::list_mod_profiles(app, args).await,
         "create-mod-profile" => mods::profiles::create_mod_profile(app, args).await,
@@ -163,8 +166,8 @@ pub async fn dispatch(
         "overlay-list-captures" => overlay::capture::list_captures(app).await,
         "overlay-delete-capture" => overlay::capture::delete_capture(app, args).await,
         "overlay-reveal-capture" => overlay::capture::reveal_capture(app, args).await,
-        "overlay-copy-captures" => overlay::capture::clipboard::copy_captures(app, args).await,
-        "overlay-set-favourite" => overlay::capture::notes::set_favourite(app, args).await,
+        "overlay-copy-captures" => overlay::capture::copy_captures(app, args).await,
+        "overlay-set-favourite" => overlay::capture::set_favourite(app, args).await,
         "overlay-record" => overlay::overlay_record(app).await,
         "suspend-overlay-hotkeys" => overlay::suspend_overlay_hotkeys(app, args).await,
         "overlay-toggle" => overlay::overlay_toggle(app, args).await,
@@ -178,6 +181,8 @@ pub async fn dispatch(
         "gamebanana-backfill-thumbnails" => mods::gamebanana::backfill_thumbnails(app, args).await,
         "check-mod-updates" => mods::gamebanana::check_updates(app, args).await,
         "update-gamebanana-mod" => mods::gamebanana::update_mod(app, args).await,
+
+        "discord-clients" => library::discord::list_clients(args).await,
 
         _ => return None,
     })
@@ -201,7 +206,7 @@ pub(crate) fn ok_response() -> Value {
 // Returns the current time in milliseconds, or the snapshot clock in debug snapshot runs.
 pub(crate) fn now_ms() -> i64 {
     #[cfg(debug_assertions)]
-    if let Some(ms) = crate::views::lib::snapshot::now_ms() {
+    if let Some(ms) = crate::views::snapshot::now_ms() {
         return ms as i64;
     }
     chrono::Utc::now().timestamp_millis()
@@ -352,7 +357,7 @@ impl BackendState {
         let config = LauncherConfig::load(&user_data);
         system::config::apply_game_packs(&config);
         games::sophon::set_manifest_cache_dir(user_data.join("manifest-cache").join("sophon"));
-        system::ui_state::set_dir(user_data.clone());
+        system::tray::set_dir(user_data.clone());
         system::host::spawn_blocking(|| {
             games::sophon::sweep_manifest_cache(std::time::Duration::from_secs(60 * 60 * 24 * 14));
         });
@@ -386,6 +391,11 @@ impl BackendState {
         });
         let state = Self::assemble(app, user_data, config);
         shaders::recorder::seed_verdict(&state.policy, &state.user_data);
+        system::remote_config::allow(state.config.get("behavior.peebifyContent") != serde_json::Value::Bool(false));
+        system::remote_config::seed(&state.user_data);
+        if !debug_quiet_run() {
+            downloads::queue::load_saved(&state.user_data);
+        }
         state.shaders.start();
         let transfer_settings = system::config::transfer_settings(&state.config.get("behavior"));
         system::host::spawn_blocking(move || {
@@ -430,9 +440,13 @@ pub(crate) fn debug_quiet_run() -> bool {
     cfg!(debug_assertions) && std::env::var_os("PEEBIFY_QUIET_RUN").is_some() && debug_user_data_override().is_some()
 }
 
+// ------------ Tests ------------
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------ Backend Root Tests ------------
 
     #[test]
     fn part_sweep_waits_for_interval() {
@@ -464,7 +478,7 @@ mod tests {
     #[test]
     fn destructive_operations_resolve_the_named_game_not_the_default() {
         let profile = named_known_profile(Some("zzz")).unwrap();
-        assert_eq!(library::game_profiles::profile_id(profile), "zzz");
+        assert_eq!(super::library::game_profiles::profile_id(profile), "zzz");
     }
 
     #[test]
@@ -479,10 +493,13 @@ mod tests {
     fn no_requested_game_resolves_the_active_game() {
         let none = requested_profile(None, || "zzz".to_string()).unwrap();
         let empty = requested_profile(Some(""), || "hsr".to_string()).unwrap();
-        assert_eq!(library::game_profiles::profile_id(none), "zzz");
-        assert_eq!(library::game_profiles::profile_id(empty), "hsr");
+        assert_eq!(super::library::game_profiles::profile_id(none), "zzz");
+        assert_eq!(super::library::game_profiles::profile_id(empty), "hsr");
         let saved_but_gone = requested_profile(None, || "not-a-game".to_string()).unwrap();
-        assert_eq!(library::game_profiles::profile_id(saved_but_gone), library::game_profiles::DEFAULT_GAME_ID);
+        assert_eq!(
+            super::library::game_profiles::profile_id(saved_but_gone),
+            super::library::game_profiles::DEFAULT_GAME_ID
+        );
     }
 
     #[test]
@@ -497,22 +514,25 @@ mod tests {
     #[test]
     fn a_requested_known_game_resolves_that_game() {
         let profile = requested_profile(Some("hsr"), || "zzz".to_string()).unwrap();
-        assert_eq!(library::game_profiles::profile_id(profile), "hsr");
+        assert_eq!(super::library::game_profiles::profile_id(profile), "hsr");
     }
 
     #[test]
     fn settings_commands_run_with_no_window() {
-        let dir = system::fs_util::TempDir::new("no-window-settings");
+        let dir = super::system::fs_util::TempDir::new("no-window-settings");
         let app = App::new();
         let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
         app.subscribe(move |event| log.lock().push((event.name.to_string(), event.payload.clone())));
         let config = LauncherConfig::load(dir.path());
         app.set_backend(BackendState::assemble(&app, dir.path().to_path_buf(), config));
-        system::host::block_on(async {
-            assert_eq!(system::config::get_settings(&app).await.unwrap()["success"], true);
-            system::config::set_setting(&app, &[json!("osNotifications"), json!("false")]).await.unwrap();
-            assert_eq!(system::config::get_settings(&app).await.unwrap()["settings"]["osNotifications"], "false");
+        super::system::host::block_on(async {
+            assert_eq!(super::system::config::get_settings(&app).await.unwrap()["success"], true);
+            super::system::config::set_setting(&app, &[json!("osNotifications"), json!("false")]).await.unwrap();
+            assert_eq!(
+                super::system::config::get_settings(&app).await.unwrap()["settings"]["osNotifications"],
+                "false"
+            );
             let routed = dispatch(&app, "get-settings", &[]).await.unwrap().unwrap();
             assert_eq!(routed["settings"]["osNotifications"], "false");
         });
@@ -521,7 +541,7 @@ mod tests {
             .iter()
             .any(|(name, payload)| name == "settings-changed" && payload["key"] == "osNotifications"));
         app.backend().config.flush();
-        let saved = std::fs::read_to_string(dir.path().join(system::config::CONFIG_FILE)).unwrap();
+        let saved = std::fs::read_to_string(dir.path().join(super::system::config::CONFIG_FILE)).unwrap();
         assert!(saved.contains("\"osNotifications\": false") || saved.contains("\"osNotifications\":false"));
     }
 }

@@ -5,16 +5,16 @@
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
-use windows::core::{Interface, Result, BOOL, HSTRING};
 use windows::Foundation::{IReference, PropertyValue, TimeSpan};
+use windows::UI::Composition::{AnimationDelayBehavior, CompositionPropertySet, Compositor, ExpressionAnimation};
 use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
-use windows::UI::Composition::{AnimationDelayBehavior, CompositionPropertySet, Compositor, ExpressionAnimation};
+use windows::core::{Interface, Result, BOOL, HSTRING};
 
+use crate::Curve;
 use crate::scene::Property;
 use crate::spring::{Leg, Motion};
-use crate::Curve;
 
 // ------------ The Curve Model ------------
 // What the kit knows about a timed change without asking the compositor: the curve, and the time a change takes
@@ -266,17 +266,20 @@ pub(crate) fn drive(
 }
 
 // ------------ Tests ------------
-// The clock's own expressions are worked out on the CPU and set against the curve, with and without a delay, then
-// the model's rules, and one real compositor that must take every expression and leg the kit hands it.
 
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
     use std::collections::HashMap;
 
-    use super::*;
     use crate::thread::seat;
     use crate::{surface, Px};
+
+    use super::*;
+
+    // ------------ Motion Tests ------------
+    // The clock's own expressions are worked out on the CPU and set against the curve, with and without a delay, then
+    // the model's rules, and one real compositor that must take every expression and leg the kit hands it.
 
     const EASE: Curve = Curve { x1: 0.25, y1: 0.1, x2: 0.25, y2: 1.0 };
     const EASE_IN_OUT: Curve = Curve { x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0 };

@@ -5,12 +5,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde_json::json;
-
-use windows::core::Interface;
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HMODULE as WHMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11Texture2D, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
     ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorOutputView, D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0,
@@ -21,27 +19,31 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
 };
 use windows::Win32::Media::MediaFoundation::{
-    IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader,
+    eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncCommonRateControlMode_UnconstrainedVBR,
+    CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
+    CODECAPI_AVEncMPVGOPSize, ICodecAPI, IMF2DBuffer2, IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer,
+    IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader, MF2DBuffer_LockFlags_Read, MFMediaType_Video,
+    MFNominalRange_16_235, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_RGB32,
+    MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE,
+    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
+    MF_MT_YUV_MATRIX, MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_SOURCE_READER_ALL_STREAMS,
+    MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Variant::{VARIANT, VT_UI4};
+use windows::core::{Interface, GUID, HRESULT, PCWSTR};
 
+use crate::backend::overlay::capture::Region;
+use crate::backend::overlay::recorder_session::Session;
 use crate::backend::system::host::App;
-use super::capture::Region;
 
-pub(crate) mod audio;
-mod encode;
-mod mf;
-mod session;
-pub(super) use encode::{bitrate_model, clip_frame};
-use session::Session;
-use encode::target_size;
-
-const RING: usize = 6;
-const REGION_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
-const SLEEP_GAP_100NS: u64 = 50_000_000;
-const AUDIO_CHUNK_FRAMES: usize = audio::SAMPLE_RATE as usize;
+pub(super) const RING: usize = 6;
+pub(super) const REGION_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
+pub(super) const SLEEP_GAP_100NS: u64 = 50_000_000;
+pub(super) const AUDIO_CHUNK_FRAMES: usize = super::recorder_session::SAMPLE_RATE as usize;
 const AUDIO_LEAD_SECONDS: u64 = 5;
-const AUDIO_READY_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+pub(super) const AUDIO_READY_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 const STATE_IDLE: u8 = 0;
 const STATE_STARTING: u8 = 1;
@@ -94,7 +96,7 @@ impl RecorderStatus {
 }
 
 pub struct AudioSource {
-    pub kind: audio::SourceKind,
+    pub kind: super::recorder_session::SourceKind,
     pub name: String,
 }
 
@@ -110,11 +112,11 @@ pub struct RecSettings {
 
 // Tells whether this machine can record, which needs Media Foundation to be present.
 pub(super) fn recording_supported() -> bool {
-    mf::ready()
+    ready()
 }
 
 // Builds the warning shown when a chosen audio source is missing from the clip.
-fn audio_warning(name: &str, error: &str) -> String {
+pub(super) fn audio_warning(name: &str, error: &str) -> String {
     format!("No {name} audio in this clip: {error}")
 }
 
@@ -123,7 +125,7 @@ fn audio_warning(name: &str, error: &str) -> String {
 // The thread ends after a minute with nothing to do and starts again on the next toggle.
 const IDLE_EXIT: std::time::Duration = std::time::Duration::from_secs(60);
 
-enum Command {
+pub(super) enum Command {
     Toggle {
         hwnd: i64,
         game_id: String,
@@ -216,7 +218,7 @@ fn spawn_thread(app: App, slot: Slot, status: Arc<RecorderStatus>) -> Option<Sen
         .name("overlay-recorder".into())
         .spawn(move || {
             let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-            if mf::ready() {
+            if ready() {
                 run(&app, &rx, &status, &slot);
             } else {
                 log::warn!("recorder: Media Foundation is not present, recording is unavailable");
@@ -235,7 +237,7 @@ fn spawn_thread(app: App, slot: Slot, status: Arc<RecorderStatus>) -> Option<Sen
 // Runs the recorder thread's loop, starting clips on toggle and ending after a minute idle.
 fn run(app: &App, rx: &Receiver<Command>, status: &Arc<RecorderStatus>, slot: &Slot) {
     use std::sync::mpsc::RecvTimeoutError;
-    let _ = unsafe { mf::start_up() };
+    let _ = unsafe { start_up() };
     let mut next = None;
     loop {
         let command = match next.take() {
@@ -285,7 +287,7 @@ fn run(app: &App, rx: &Receiver<Command>, status: &Arc<RecorderStatus>, slot: &S
             }
         }
     }
-    unsafe { mf::shut_down() };
+    unsafe { shut_down() };
 }
 
 // Drains commands sent while a clip was starting and tells whether it was cancelled or shut down.
@@ -418,7 +420,7 @@ fn record(
 }
 
 // Deletes a file, quietly ignoring one that is already gone.
-fn discard(path: &Path) {
+pub(super) fn discard(path: &Path) {
     match std::fs::remove_file(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -427,7 +429,7 @@ fn discard(path: &Path) {
 }
 
 // Tells whether an error text says Windows denied access.
-fn denied_by_windows(error: &str) -> bool {
+pub(super) fn denied_by_windows(error: &str) -> bool {
     error.contains(&windows::Win32::Foundation::E_ACCESSDENIED.to_string())
 }
 
@@ -436,7 +438,7 @@ fn denied_by_windows(error: &str) -> bool {
 // helpers name those files and rescue or clean up the ones a crash left behind.
 
 // Returns the temporary file name a clip is written to for one encoder attempt.
-fn partial_path(path: &Path, attempt: usize) -> PathBuf {
+pub(super) fn partial_path(path: &Path, attempt: usize) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{attempt}.partial"));
     path.with_file_name(name)
@@ -549,7 +551,7 @@ fn has_moov(path: &Path) -> bool {
 }
 
 // Renames finished partial clips a crash left behind and deletes unfinished ones.
-fn sweep_partials(directory: &Path, root: &Path) {
+pub(super) fn sweep_partials(directory: &Path, root: &Path) {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
     };
@@ -597,18 +599,18 @@ fn sweep_partials(directory: &Path, root: &Path) {
 }
 
 // Tells whether a Windows error means the disk is full.
-fn is_disk_full(e: &windows::core::Error) -> bool {
+pub(super) fn is_disk_full(e: &windows::core::Error) -> bool {
     matches!(e.code().0 as u32, 0x8007_0070 | 0x8007_0027)
 }
 
 // Converts a clock time into the number of audio frames since the clip's origin.
-fn frames_since(qpc_100ns: u64, origin: u64) -> u64 {
-    qpc_100ns.saturating_sub(origin) * audio::SAMPLE_RATE as u64 / 10_000_000
+pub(super) fn frames_since(qpc_100ns: u64, origin: u64) -> u64 {
+    qpc_100ns.saturating_sub(origin) * super::recorder_session::SAMPLE_RATE as u64 / 10_000_000
 }
 
 // Returns how many audio frames to write by now, kept a little behind live and capped ahead.
-fn audio_target(elapsed: u64, written: u64, flush: bool, cap: Option<u64>) -> u64 {
-    let rate = audio::SAMPLE_RATE as u64;
+pub(super) fn audio_target(elapsed: u64, written: u64, flush: bool, cap: Option<u64>) -> u64 {
+    let rate = super::recorder_session::SAMPLE_RATE as u64;
     let wanted = if flush {
         elapsed
     } else {
@@ -644,7 +646,7 @@ fn letterbox(source: (u32, u32), output: (u32, u32)) -> RECT {
 }
 
 // Reads the performance counter in 100 nanosecond units, the clock the capture frames use.
-fn now_qpc_100ns() -> u64 {
+pub(super) fn now_qpc_100ns() -> u64 {
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
     let mut frequency = 0i64;
     let mut counter = 0i64;
@@ -658,7 +660,7 @@ fn now_qpc_100ns() -> u64 {
     (counter as i128 * 10_000_000 / frequency as i128) as u64
 }
 
-struct Discard(Option<PathBuf>);
+pub(super) struct Discard(pub(super) Option<PathBuf>);
 
 impl Drop for Discard {
     // Deletes the pending file unless it was cleared first.
@@ -676,13 +678,13 @@ type Converter = (
 );
 
 // Returns the part of the captured window that is the game's client area.
-fn crop_region(hwnd: i64, source: (u32, u32)) -> Region {
+pub(super) fn crop_region(hwnd: i64, source: (u32, u32)) -> Region {
     let wanted = super::capture::client_region(HWND(hwnd as *mut core::ffi::c_void));
     super::capture::visible_region(wanted, source.0, source.1)
 }
 
 // Works out the game area to crop and the output size for a wanted height.
-fn plan_frame(
+pub(super) fn plan_frame(
     source: (u32, u32),
     client: Option<Region>,
     wanted_height: u32,
@@ -692,7 +694,7 @@ fn plan_frame(
 }
 
 // Builds the GPU converter that crops and scales BGRA frames into the NV12 ring textures.
-unsafe fn build_converter(
+pub(super) unsafe fn build_converter(
     device: &ID3D11Device,
     video: &ID3D11VideoContext1,
     source: (u32, u32),
@@ -757,12 +759,557 @@ unsafe fn build_converter(
     Ok((enumerator, processor, views))
 }
 
+// ------------ Clip Encoding ------------
+// The target bitrate for a quality, resolution and frame rate and the encoder set up for it, and the frame the
+// gallery shows for a saved clip.
+
+// ------------ Bitrate And Encoder Setup ------------
+// Turns the quality setting, resolution and fps into a target bitrate, and configures
+// the encoder for it. The overlay reuses the same numbers for its clip size estimate.
+
+// Returns the bits per pixel for a quality setting, balanced when unknown.
+fn bits_per_pixel(quality: &str) -> f64 {
+    match quality {
+        "efficient" => 0.045,
+        "high" => 0.140,
+        _ => 0.085,
+    }
+}
+
+const MODERN_CODEC_FACTOR: f64 = 0.62;
+const MIN_BITRATE: u64 = 4_000_000;
+const MAX_BITRATE: u64 = 60_000_000;
+pub(super) const AUDIO_BYTES_PER_SECOND: u32 = 16_000;
+
+// Returns the target bitrate for the size, fps, codec and quality, kept within limits.
+pub(super) fn target_bitrate(width: u32, height: u32, fps: u32, codec: &str, quality: &str) -> u32 {
+    let modern = matches!(codec, "hevc" | "av1");
+    let per_pixel = bits_per_pixel(quality) * if modern { MODERN_CODEC_FACTOR } else { 1.0 };
+    let raw = width as f64 * height as f64 * fps.max(1) as f64 * per_pixel;
+    (raw as u64).clamp(MIN_BITRATE, MAX_BITRATE) as u32
+}
+
+// Returns the peak bitrate allowed for a target bitrate.
+fn peak_bitrate(bitrate: u32) -> u32 {
+    bitrate.saturating_mul(2).min(80_000_000)
+}
+
+// Returns the keyframe interval, two seconds of frames.
+fn gop_size(fps: u32) -> u32 {
+    fps.max(1) * 2
+}
+
+// Returns the bitrate numbers the overlay uses for its clip size estimate.
+pub(in crate::backend::overlay) fn bitrate_model() -> serde_json::Value {
+    serde_json::json!({
+        "bitsPerPixel": {
+            "efficient": bits_per_pixel("efficient"),
+            "balanced": bits_per_pixel("balanced"),
+            "high": bits_per_pixel("high"),
+        },
+        "modernCodecFactor": MODERN_CODEC_FACTOR,
+        "minBps": MIN_BITRATE,
+        "maxBps": MAX_BITRATE,
+        "audioBps": AUDIO_BYTES_PER_SECOND * 8,
+    })
+}
+
+// Wraps a number in a VARIANT for the encoder's settings.
+fn variant_u32(value: u32) -> VARIANT {
+    let mut variant = VARIANT::default();
+    unsafe {
+        let inner = &mut variant.Anonymous.Anonymous;
+        inner.vt = VT_UI4;
+        inner.Anonymous.ulVal = value;
+    }
+    variant
+}
+
+// Builds the peak constrained rate control settings for the writer, or nothing on failure.
+pub(super) fn encoding_params(bitrate: u32, fps: u32) -> Option<IMFAttributes> {
+    let attrs = create_attributes(4).ok()?;
+    unsafe {
+        attrs
+            .SetUINT32(
+                &CODECAPI_AVEncCommonRateControlMode,
+                eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
+            )
+            .ok()?;
+        attrs
+            .SetUINT32(&CODECAPI_AVEncCommonMeanBitRate, bitrate)
+            .ok()?;
+        attrs
+            .SetUINT32(&CODECAPI_AVEncCommonMaxBitRate, peak_bitrate(bitrate))
+            .ok()?;
+        attrs
+            .SetUINT32(&CODECAPI_AVEncMPVGOPSize, gop_size(fps))
+            .ok()?;
+    }
+    Some(attrs)
+}
+
+// Applies rate control, bitrate and keyframe settings to the encoder and names the mode it took.
+pub(super) fn configure_encoder(
+    writer: &IMFSinkWriter,
+    stream: u32,
+    bitrate: u32,
+    fps: u32,
+    tuned: bool,
+) -> &'static str {
+    let preset_mode = if tuned {
+        "peak constrained VBR"
+    } else {
+        "the encoder's default rate control"
+    };
+    unsafe {
+        let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
+        if writer
+            .GetServiceForStream(
+                stream,
+                &windows::core::GUID::zeroed(),
+                &ICodecAPI::IID,
+                &mut raw,
+            )
+            .is_err()
+            || raw.is_null()
+        {
+            return preset_mode;
+        }
+        let api = ICodecAPI::from_raw(raw);
+
+        let set = |name: &str, guid: &windows::core::GUID, value: u32| {
+            let variant = variant_u32(value);
+            match api.SetValue(guid, &variant) {
+                Ok(()) => true,
+                Err(e) => {
+                    log::debug!("recorder: the encoder refused {name} ({e})");
+                    false
+                }
+            }
+        };
+
+        let mode = if set(
+            "peak constrained VBR",
+            &CODECAPI_AVEncCommonRateControlMode,
+            eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
+        ) {
+            "peak constrained VBR"
+        } else if !tuned
+            && set(
+                "unconstrained VBR",
+                &CODECAPI_AVEncCommonRateControlMode,
+                eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32,
+            )
+        {
+            "unconstrained VBR"
+        } else {
+            preset_mode
+        };
+
+        set("mean bitrate", &CODECAPI_AVEncCommonMeanBitRate, bitrate);
+        set(
+            "peak bitrate",
+            &CODECAPI_AVEncCommonMaxBitRate,
+            peak_bitrate(bitrate),
+        );
+        set("GOP size", &CODECAPI_AVEncMPVGOPSize, gop_size(fps));
+        mode
+    }
+}
+
+// Tags a media type as BT.709 studio range video.
+pub(super) unsafe fn tag_bt709(media: &IMFMediaType) {
+    media
+        .SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)
+        .ok();
+    media
+        .SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)
+        .ok();
+    media
+        .SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)
+        .ok();
+    media
+        .SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)
+        .ok();
+}
+
+// Returns the Media Foundation format for a codec name, H.264 when unknown.
+pub(super) fn subtype_for(codec: &str) -> windows::core::GUID {
+    match codec {
+        "hevc" => MFVideoFormat_HEVC,
+        "av1" => MFVideoFormat_AV1,
+        _ => MFVideoFormat_H264,
+    }
+}
+
+// Packs two numbers into one 64-bit value as Media Foundation expects.
+pub(super) fn pack(high: u32, low: u32) -> u64 {
+    ((high as u64) << 32) | low as u64
+}
+
+// Returns the even output size for a wanted height, never larger than the source.
+pub(super) fn target_size(source: (u32, u32), wanted_height: u32) -> (u32, u32) {
+    let height = if wanted_height == 0 || wanted_height >= source.1 {
+        source.1
+    } else {
+        wanted_height
+    };
+    let width = (height as u64 * source.0 as u64 / source.1.max(1) as u64) as u32;
+    (width & !1, height & !1)
+}
+
+// ------------ Clip Frames ------------
+// Decodes the frame half a second into a saved clip, the frame the gallery shows for it, through Media Foundation's
+// source reader, so a clip that has no thumbnail can get one.
+const CLIP_FRAME_AT_100NS: i64 = 5_000_000;
+const CLIP_FRAME_READS: usize = 240;
+
+// Returns a frame from a saved clip for its thumbnail, starting and stopping Media Foundation around it.
+pub(in crate::backend::overlay) fn clip_frame(clip: &Path) -> Result<super::capture::Frame, String> {
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let frame = start_up().and_then(|()| {
+            let frame = read_clip_frame(clip);
+            shut_down();
+            frame
+        });
+        if com {
+            CoUninitialize();
+        }
+        frame
+    }
+}
+
+// Decodes the clip's video and keeps the frame at the thumbnail time, or the last one before the end.
+unsafe fn read_clip_frame(clip: &Path) -> Result<super::capture::Frame, String> {
+    let attrs = create_attributes(1)?;
+    attrs
+        .SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)
+        .map_err(|e| e.to_string())?;
+    let reader = create_source_reader(&crate::backend::system::process::wide_path(clip), &attrs)
+        .map_err(|e| format!("could not open the clip: {e}"))?;
+    let video = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+    let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
+    reader
+        .SetStreamSelection(video, true)
+        .map_err(|e| format!("the clip has no video: {e}"))?;
+    let shown = reader
+        .GetNativeMediaType(video, 0)
+        .and_then(|native| native.GetUINT64(&MF_MT_FRAME_SIZE))
+        .ok();
+    let wanted = create_media_type()?;
+    wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).ok();
+    wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).ok();
+    reader
+        .SetCurrentMediaType(video, None, &wanted)
+        .map_err(|e| format!("could not decode the clip: {e}"))?;
+
+    let unpack = |packed: u64| ((packed >> 32) as u32, packed as u32);
+    let mut kept = None;
+    for _ in 0..CLIP_FRAME_READS {
+        let (mut flags, mut stamp, mut sample) = (0u32, 0i64, None);
+        reader
+            .ReadSample(video, 0, None, Some(&mut flags), Some(&mut stamp), Some(&mut sample))
+            .map_err(|e| format!("could not decode the clip: {e}"))?;
+        if let Some(sample) = sample {
+            let current = reader
+                .GetCurrentMediaType(video)
+                .map_err(|e| format!("could not decode the clip: {e}"))?;
+            let size = current
+                .GetUINT64(&MF_MT_FRAME_SIZE)
+                .map_err(|e| format!("could not decode the clip: {e}"))?;
+            let stride = current.GetUINT32(&MF_MT_DEFAULT_STRIDE).ok().map(|s| s as i32);
+            kept = Some((sample, unpack(size), stride));
+            if stamp >= CLIP_FRAME_AT_100NS {
+                break;
+            }
+        }
+        if flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 | MF_SOURCE_READERF_ERROR.0) as u32 != 0 {
+            break;
+        }
+    }
+    let (sample, size, stride) = kept.ok_or("the clip has no frames")?;
+    let shown = shown.map_or(size, unpack);
+    copy_frame(&sample, size, (shown.0.min(size.0), shown.1.min(size.1)), stride)
+}
+
+// Copies a decoded sample into a frame of the shown size, whichever way its buffer is laid out.
+unsafe fn copy_frame(
+    sample: &IMFSample,
+    size: (u32, u32),
+    (width, height): (u32, u32),
+    stride: Option<i32>,
+) -> Result<super::capture::Frame, String> {
+    let buffer = sample
+        .ConvertToContiguousBuffer()
+        .map_err(|e| format!("could not read the frame: {e}"))?;
+    let bgra = if let Ok(two_d) = buffer.cast::<IMF2DBuffer2>() {
+        let (mut top, mut pitch) = (std::ptr::null_mut(), 0i32);
+        let (mut start, mut len) = (std::ptr::null_mut::<u8>(), 0u32);
+        two_d
+            .Lock2DSize(MF2DBuffer_LockFlags_Read, &mut top, &mut pitch, &mut start, &mut len)
+            .map_err(|e| format!("could not read the frame: {e}"))?;
+        let rows = (top as usize)
+            .checked_sub(start as usize)
+            .filter(|_| !start.is_null())
+            .and_then(|first| {
+                frame_rows(std::slice::from_raw_parts(start, len as usize), first, pitch as isize, width, height)
+            });
+        let _ = two_d.Unlock2D();
+        rows
+    } else {
+        let (mut data, mut len) = (std::ptr::null_mut::<u8>(), 0u32);
+        buffer
+            .Lock(&mut data, None, Some(&mut len))
+            .map_err(|e| format!("could not read the frame: {e}"))?;
+        let pitch = stride.map_or_else(|| isize::try_from(u64::from(size.0) * 4).ok(), |s| Some(s as isize));
+        let first = pitch.and_then(|pitch| match pitch < 0 {
+            true => (size.1 as usize).saturating_sub(1).checked_mul(pitch.unsigned_abs()),
+            false => Some(0),
+        });
+        let rows = pitch.zip(first).filter(|_| !data.is_null()).and_then(|(pitch, first)| {
+            frame_rows(std::slice::from_raw_parts(data, len as usize), first, pitch, width, height)
+        });
+        let _ = buffer.Unlock();
+        rows
+    };
+    let bgra = bgra.ok_or("the decoded frame did not fit its buffer")?;
+    Ok(super::capture::Frame { width, height, bgra })
+}
+
+pub(super) const CLIP_FRAME_MAX_PIXELS: u64 = 7680 * 4320;
+
+// Copies a frame's rows out of a buffer, or nothing when they do not fit inside it.
+pub(super) fn frame_rows(bytes: &[u8], first_row: usize, pitch: isize, width: u32, height: u32) -> Option<Vec<u8>> {
+    let pixels = width as u64 * height as u64;
+    let row = (width as usize).checked_mul(4)?;
+    if pixels == 0 || pixels > CLIP_FRAME_MAX_PIXELS || pitch.unsigned_abs() < row {
+        return None;
+    }
+    let first = first_row as i128;
+    let last = first + (height as i128 - 1) * pitch as i128;
+    if first.min(last) < 0 || first.max(last) + row as i128 > bytes.len() as i128 {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(row * height as usize);
+    for y in 0..height as i128 {
+        let start = (first + y * pitch as i128) as usize;
+        rows.extend_from_slice(bytes.get(start..start + row)?);
+    }
+    Some(rows)
+}
+
+// ------------ Media Foundation Loader ------------
+// Loads Media Foundation by hand so the launcher still starts on Windows setups that
+// do not have it. Recording just reports itself as unavailable there.
+
+type StartupFn = unsafe extern "system" fn(u32, u32) -> HRESULT;
+type ShutdownFn = unsafe extern "system" fn() -> HRESULT;
+type CreateAttributesFn =
+    unsafe extern "system" fn(*mut *mut core::ffi::c_void, u32) -> HRESULT;
+type CreateMediaTypeFn = unsafe extern "system" fn(*mut *mut core::ffi::c_void) -> HRESULT;
+type CreateSampleFn = unsafe extern "system" fn(*mut *mut core::ffi::c_void) -> HRESULT;
+type CreateMemoryBufferFn =
+    unsafe extern "system" fn(u32, *mut *mut core::ffi::c_void) -> HRESULT;
+type CreateDxgiManagerFn =
+    unsafe extern "system" fn(*mut u32, *mut *mut core::ffi::c_void) -> HRESULT;
+type CreateDxgiSurfaceBufferFn = unsafe extern "system" fn(
+    *const GUID,
+    *mut core::ffi::c_void,
+    u32,
+    i32,
+    *mut *mut core::ffi::c_void,
+) -> HRESULT;
+type CreateSinkWriterFn = unsafe extern "system" fn(
+    PCWSTR,
+    *mut core::ffi::c_void,
+    *mut core::ffi::c_void,
+    *mut *mut core::ffi::c_void,
+) -> HRESULT;
+type CreateSourceReaderFn = unsafe extern "system" fn(
+    PCWSTR,
+    *mut core::ffi::c_void,
+    *mut *mut core::ffi::c_void,
+) -> HRESULT;
+
+struct Api {
+    startup: StartupFn,
+    shutdown: ShutdownFn,
+    create_attributes: CreateAttributesFn,
+    create_media_type: CreateMediaTypeFn,
+    create_sample: CreateSampleFn,
+    create_memory_buffer: CreateMemoryBufferFn,
+    create_dxgi_manager: CreateDxgiManagerFn,
+    create_dxgi_surface_buffer: CreateDxgiSurfaceBufferFn,
+    create_sink_writer: CreateSinkWriterFn,
+    create_source_reader: CreateSourceReaderFn,
+}
+
+unsafe impl Send for Api {}
+unsafe impl Sync for Api {}
+
+macro_rules! sym {
+    ($module:expr, $name:literal, $ty:ty) => {
+        std::mem::transmute::<*const core::ffi::c_void, $ty>(proc($module, $name)?)
+    };
+}
+
+// Loads the Media Foundation libraries once, giving nothing when they are missing.
+fn api() -> Option<&'static Api> {
+    static API: OnceLock<Option<Api>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        let plat = load("mfplat.dll")?;
+        let rw = load("mfreadwrite.dll")?;
+        Some(Api {
+            startup: sym!(plat, b"MFStartup\0", StartupFn),
+            shutdown: sym!(plat, b"MFShutdown\0", ShutdownFn),
+            create_attributes: sym!(plat, b"MFCreateAttributes\0", CreateAttributesFn),
+            create_media_type: sym!(plat, b"MFCreateMediaType\0", CreateMediaTypeFn),
+            create_sample: sym!(plat, b"MFCreateSample\0", CreateSampleFn),
+            create_memory_buffer: sym!(plat, b"MFCreateMemoryBuffer\0", CreateMemoryBufferFn),
+            create_dxgi_manager: sym!(
+                plat,
+                b"MFCreateDXGIDeviceManager\0",
+                CreateDxgiManagerFn
+            ),
+            create_dxgi_surface_buffer: sym!(
+                plat,
+                b"MFCreateDXGISurfaceBuffer\0",
+                CreateDxgiSurfaceBufferFn
+            ),
+            create_sink_writer: sym!(rw, b"MFCreateSinkWriterFromURL\0", CreateSinkWriterFn),
+            create_source_reader: sym!(
+                rw,
+                b"MFCreateSourceReaderFromURL\0",
+                CreateSourceReaderFn
+            ),
+        })
+    })
+    .as_ref()
+}
+
+// Loads a system library by name, or nothing when it is absent.
+unsafe fn load(name: &str) -> Option<WHMODULE> {
+    let wide = peebify_helpers::common::wide(name);
+    LoadLibraryW(PCWSTR(wide.as_ptr()))
+        .ok()
+        .filter(|m| !m.is_invalid())
+}
+
+// Looks up a function in a loaded library, or nothing when it is absent.
+unsafe fn proc(module: WHMODULE, name: &[u8]) -> Option<*const core::ffi::c_void> {
+    GetProcAddress(module, windows::core::PCSTR(name.as_ptr())).map(|p| p as *const _)
+}
+
+// Tells whether Media Foundation could be loaded.
+pub fn ready() -> bool {
+    api().is_some()
+}
+
+// Returns the message shown when Media Foundation is missing.
+fn missing() -> String {
+    "Recording is not available on this machine because Windows Media Foundation is missing."
+        .to_string()
+}
+
+// Starts Media Foundation, failing with a clear message when it is missing.
+pub unsafe fn start_up() -> Result<(), String> {
+    const MF_VERSION: u32 = 0x0002_0070;
+    const MFSTARTUP_NOSOCKET: u32 = 1;
+    let api = api().ok_or_else(missing)?;
+    (api.startup)(MF_VERSION, MFSTARTUP_NOSOCKET)
+        .ok()
+        .map_err(|e| format!("{e}"))
+}
+
+// Shuts Media Foundation down, doing nothing when it was never loaded.
+pub unsafe fn shut_down() {
+    if let Some(api) = api() {
+        let _ = (api.shutdown)();
+    }
+}
+
+// Calls a Media Foundation creator and wraps the object it returns.
+unsafe fn out<T: windows::core::Interface>(
+    call: impl FnOnce(&Api, *mut *mut core::ffi::c_void) -> HRESULT,
+) -> Result<T, String> {
+    let api = api().ok_or_else(missing)?;
+    let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
+    call(api, &mut raw).ok().map_err(|e| e.to_string())?;
+    if raw.is_null() {
+        return Err("Media Foundation returned nothing".to_string());
+    }
+    Ok(T::from_raw(raw))
+}
+
+// Creates an attribute store with room for the given count.
+pub fn create_attributes(
+    count: u32,
+) -> Result<windows::Win32::Media::MediaFoundation::IMFAttributes, String> {
+    unsafe { out(|api, p| (api.create_attributes)(p, count)) }
+}
+
+// Creates an empty media type.
+pub fn create_media_type() -> Result<IMFMediaType, String> {
+    unsafe { out(|api, p| (api.create_media_type)(p)) }
+}
+
+// Creates an empty media sample.
+pub fn create_sample() -> Result<IMFSample, String> {
+    unsafe { out(|api, p| (api.create_sample)(p)) }
+}
+
+// Creates a memory buffer of the given length.
+pub fn create_memory_buffer(len: u32) -> Result<IMFMediaBuffer, String> {
+    unsafe { out(|api, p| (api.create_memory_buffer)(len, p)) }
+}
+
+// Creates the device manager that shares the GPU with the encoder.
+pub fn create_dxgi_device_manager(
+    token: &mut u32,
+    manager: &mut Option<IMFDXGIDeviceManager>,
+) -> Result<(), String> {
+    *manager = Some(unsafe { out(|api, p| (api.create_dxgi_manager)(token, p))? });
+    Ok(())
+}
+
+// Wraps a GPU texture in a media buffer for the encoder.
+pub fn create_dxgi_surface_buffer(
+    iid: &GUID,
+    surface: &ID3D11Texture2D,
+    subresource: u32,
+) -> Result<IMFMediaBuffer, String> {
+    let raw = surface.as_raw();
+    unsafe { out(|api, p| (api.create_dxgi_surface_buffer)(iid, raw, subresource, 0, p)) }
+}
+
+// Creates a sink writer that writes to the given file.
+pub fn create_sink_writer(
+    path: &[u16],
+    attrs: &windows::Win32::Media::MediaFoundation::IMFAttributes,
+) -> Result<IMFSinkWriter, String> {
+    let attrs_raw = attrs.as_raw();
+    unsafe {
+        out(|api, p| {
+            (api.create_sink_writer)(PCWSTR(path.as_ptr()), std::ptr::null_mut(), attrs_raw, p)
+        })
+    }
+}
+
+// Creates a source reader that reads the given file.
+pub fn create_source_reader(path: &[u16], attrs: &IMFAttributes) -> Result<IMFSourceReader, String> {
+    let attrs_raw = attrs.as_raw();
+    unsafe { out(|api, p| (api.create_source_reader)(PCWSTR(path.as_ptr()), attrs_raw, p)) }
+}
+
 // ------------ Tests ------------
-// Covers the bitrate maths, letterboxing, toggle handling and the partial clip recovery.
+
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use super::encode::{frame_rows, target_bitrate, CLIP_FRAME_MAX_PIXELS};
+    use super::{frame_rows, target_bitrate, CLIP_FRAME_MAX_PIXELS, *};
+
+    // ------------ Clip Recorder Tests ------------
+    // Covers the bitrate maths, letterboxing, toggle handling and the partial clip recovery.
 
     fn numbered(len: usize) -> Vec<u8> {
         (0..len).map(|i| i as u8).collect()
@@ -889,7 +1436,7 @@ mod tests {
 
     #[test]
     fn audio_target_is_bounded_after_a_clock_jump() {
-        let rate = audio::SAMPLE_RATE as u64;
+        let rate = super::super::recorder_session::SAMPLE_RATE as u64;
         assert_eq!(audio_target(rate * 10, rate * 9, false, None), rate * 10 - rate / 4);
         assert_eq!(audio_target(rate * 10, rate * 9, true, None), rate * 10);
         let hour = rate * 3600;

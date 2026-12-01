@@ -1,14 +1,15 @@
 // ------------ Yostar Launcher API ------------
 // Yostar's PC launcher service for Arknights: signed requests, the latest build, its CDNs and CRC-64 file list.
 // News comes from the arknights.global site when it answers, else from the launcher's own feed.
+
 use std::path::Path;
 
 use futures::future::BoxFuture;
 use serde_json::{json, Value};
 
-use crate::backend::downloads::engine::{combine_url, resource_list_preview, Preview};
+use crate::backend::downloads::install::{combine_url, file_url, resource_list_preview, url_component, Preview};
 use crate::backend::downloads::manifest::{json_u64, Cx, Entry, Hash, Manifest, Policy, Publisher};
-use crate::backend::library::game_profiles::{self, profile_str, required_str};
+use crate::backend::library::game_profiles::{self, profile_str, required_endpoint, required_str};
 use crate::backend::library::news::{article, envelope, slide, MAX_ITEMS, MAX_SLIDES};
 use crate::backend::system::fs_util::md5_hex;
 use crate::backend::system::http;
@@ -43,7 +44,7 @@ pub fn sign_header(game_tag: &str, launcher_version: &str, sign_key: &str, time:
 
 // Sends one signed GET to the launcher API and returns the data inside its answer.
 async fn signed_get_once(profile: &Value, path_and_query: &str) -> Result<Value, String> {
-    let api = required_str(profile, "ysApiUrl")?;
+    let api = required_endpoint(profile, "ysApiUrl")?;
     let header = sign_header(
         required_str(profile, "ysGameTag")?,
         required_str(profile, "ysLauncherVersion")?,
@@ -51,7 +52,7 @@ async fn signed_get_once(profile: &Value, path_and_query: &str) -> Result<Value,
         unix_now(),
         "",
     );
-    let url = combine_url(api, path_and_query);
+    let url = combine_url(&api, path_and_query);
     let response = http::client()
         .get(&url)
         .header(reqwest::header::AUTHORIZATION, header)
@@ -142,30 +143,12 @@ pub(super) async fn fetch_cdns(profile: &Value) -> Result<Vec<String>, String> {
     Ok(cdns)
 }
 
-// Percent-encodes text for a URL, leaving only unreserved characters as they are.
-fn query_value(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
-}
-
-// Percent-encodes each part of a file path while keeping its slashes.
-pub fn encode_path(path: &str) -> String {
-    path.split('/').map(query_value).collect::<Vec<_>>().join("/")
-}
-
 // Fetches the file list of a build from the address the launcher API hands out.
 async fn fetch_manifest(profile: &Value, release: &Release) -> Result<Value, String> {
     let path = format!(
         "/api/launcher/game/config/json?version={}&file_path={}",
-        query_value(&release.version),
-        query_value(&release.basis)
+        url_component(&release.version),
+        url_component(&release.basis)
     );
     let data = signed_get(profile, &path).await?;
     let url = data.get("url").and_then(Value::as_str).unwrap_or("").trim();
@@ -190,7 +173,7 @@ pub fn manifest_entries(manifest: &Value, base: &str) -> Vec<Entry> {
             }
             let size = json_u64(entry.get("size"))?;
             let hash = json_u64(entry.get("hash"))?;
-            Some(Entry::new(dest, size, Hash::Crc64(hash), combine_url(base, &encode_path(dest))))
+            Some(Entry::new(dest, size, Hash::Crc64(hash), file_url(base, dest)))
         })
         .collect()
 }
@@ -512,10 +495,17 @@ pub async fn get_news(profile: &Value) -> Result<Value, String> {
     }
 }
 
+// ------------ Tests ------------
+
 #[cfg(test)]
 mod tests {
-    use super::*;
     use serde_json::json;
+
+    use crate::backend::downloads::install::encode_path;
+
+    use super::*;
+
+    // ------------ Yostar Launcher API Tests ------------
 
     #[test]
     fn the_signature_covers_the_head_exactly_as_sent() {

@@ -272,11 +272,13 @@ impl Default for Style {
 }
 
 // ------------ Tests ------------
-// The defaults a page leans on: a plain style is outside layout, and the corner and side helpers fill every corner.
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------ Looks Tests ------------
+    // The defaults a page leans on: a plain style is outside layout, and the corner and side helpers fill every corner.
 
     #[test]
     fn a_plain_style_places_a_node_by_its_own_rectangle() {

@@ -1,164 +1,162 @@
 <div align="center">
 
-<img width="960" height="540" alt="image" src="https://github.com/user-attachments/assets/8336fb41-a4f3-4ab5-8397-ea97f511bbe4" />
+<img width="960" height="540" alt="image" src="https://github.com/user-attachments/assets/52ef182d-686b-4f6f-ac8e-634a92bdd8ea" />
 
 # Peebify Launcher Lite
 
-**One launcher for all your favorite gacha games.**
+**One launcher for all your favorite gacha games.**<br>
 Install, update, repair, mod and pre-compile shaders, without ever opening an official launcher.
 
-![Platform](https://img.shields.io/badge/platform-Windows-0078D4?style=for-the-badge&logo=windows&logoColor=white)
-![Games](https://img.shields.io/badge/games-16-ff69b4?style=for-the-badge)
-![Version](https://img.shields.io/badge/version-5.3.2-8a5cf6?style=for-the-badge)
-![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=for-the-badge)
+[![Release](https://img.shields.io/github/v/release/Peebify-Launcher/peebify-launcher-lite?style=flat-square&color=8a5cf6&label=release)](https://github.com/Peebify-Launcher/peebify-launcher-lite/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/Peebify-Launcher/peebify-launcher-lite/total?style=flat-square&color=22c55e)](https://github.com/Peebify-Launcher/peebify-launcher-lite/releases)
+[![Stars](https://img.shields.io/github/stars/Peebify-Launcher/peebify-launcher-lite?style=flat-square&color=f5b301)](https://github.com/Peebify-Launcher/peebify-launcher-lite/stargazers)
+[![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
+[![Games](https://img.shields.io/badge/games-16-ff69b4?style=flat-square)](#supported-games)
 
-[Website](https://peebify.net/) · [Discord](https://discord.gg/RFmCB499xy) · [Lite vs. full](#lite-vs-full-peebify) · [Features](#features) · [Supported Games](#supported-games) · [Installation](#installation) · [Building](#building-from-source) · [Credits](#credits)
+[Website](https://peebify.net/) · [Discord](https://discord.gg/RFmCB499xy) · [Download](https://github.com/Peebify-Launcher/peebify-launcher-lite/releases/latest)
+
+<img alt="Visitor counter" src="https://count.getloli.com/@peebify-launcher-lite?name=peebify-launcher-lite&theme=gelbooru&padding=7&offset=0&align=top&scale=1&pixelated=1&darkmode=auto" />
 
 </div>
 
----
+## What it is
 
-## Lite vs. full Peebify
+Peebify Launcher Lite is a native Windows launcher, written entirely in Rust, that manages and looks after your gacha games in one place. There is no browser engine inside it like most launchers now a days, so it starts fast and stays light while you play.
 
-Peebify Launcher Lite is the open-source, standalone edition of [Peebify](https://peebify.net/). It is the same launcher core, with no Peebify account and nothing that needs one.
+Lite is the open-source edition of [Peebify](https://peebify.net/): the same launcher core, with no account and nothing that needs one.
 
-| | Lite | Full Peebify |
-|---|:---:|:---:|
-| Install, update, repair and mod games | ✅ | ✅ |
-| Shader pre-compilation, with shared shaders | ✅ | ✅ |
-| In-game overlay, screenshots and clips | ✅ | ✅ |
-| Wallpapers | ✅ | ✅ |
-| Launcher updates itself | ✅ (from this repository's releases) | ✅ |
-| Optional account with syncing (playtime, settings, mods) | ❌ | ✅ |
-| Cloud mods | ❌ | ✅ |
-| Discord Rich Presence | ❌ | ✅ |
+## Supported games
 
-**What it talks to:**
-- **Peebify's servers**, only for the launcher's endpoint config (`launcher/api.json`), the wallpapers, the shader switches of the launcher policy (`launcher/policy.json`) and shared shaders. Turn all of it off with "Peebify online content" in Settings → Launcher.
-- **GitHub**, only to check this repository's releases for a newer Lite. Turn it off with "Check for updates" in the same tab.
+| Game | Regions |
+|---|---|
+| Wuthering Waves | Global, Mainland China |
+| Punishing: Gray Raven | Global, Mainland China |
+| Genshin Impact | Global, Mainland China |
+| Honkai: Star Rail | Global, Mainland China |
+| Honkai Impact 3rd | Global, Mainland China, Southeast Asia, Japan, Korea, Taiwan/Hong Kong/Macau |
+| Zenless Zone Zero | Global, Mainland China |
+| Arknights: Endfield | Global, Mainland China |
+| Neverness to Everness | Global, Mainland China |
+| Girls' Frontline 2: Exilium | Global, Mainland China, Haoplay (Asia, Japan, Korea) |
+| Arknights | Global, Mainland China, Japan, Korea |
+| Reverse: 1999 | Global, Japan, Korea |
+| Brown Dust II | Global |
+| Duet Night Abyss | Global |
+| Girls' Frontline | Global (Steam only) |
+| Blue Archive | Global (Steam only) |
+| Action Taimanin | Global (Steam only) |
 
-## Supported Games
-
-<table>
-  <tr>
-    <td>Wuthering Waves</td>
-    <td>Punishing: Gray Raven</td>
-    <td>Genshin Impact</td>
-  </tr>
-  <tr>
-    <td>Honkai: Star Rail</td>
-    <td>Honkai Impact 3rd</td>
-    <td>Zenless Zone Zero</td>
-  </tr>
-  <tr>
-    <td>Arknights: Endfield</td>
-    <td>Neverness to Everness</td>
-    <td>Girls' Frontline 2: Exilium</td>
-  </tr>
-  <tr>
-    <td>Girls' Frontline <i>(Steam only)</i></td>
-    <td>Reverse: 1999</td>
-    <td>Brown Dust II</td>
-  </tr>
-  <tr>
-    <td>Arknights</td>
-    <td>Blue Archive <i>(Steam only)</i></td>
-    <td>Duet Night Abyss</td>
-  </tr>
-  <tr>
-    <td>Action Taimanin <i>(Steam only)</i></td>
-  </tr>
-</table>
+To install a specific region, pick it from the dropdown in the install dialog, or switch regions in **Settings → Games**; Peebify can keep several regions of the same game installed side by side.
 
 ## Features
 
-### A native Windows app
-- **Built in Rust with its own native interface**: no browser engine or WebView2 runtime, so it starts fast and stays light while your game runs.
-- **Peebify Glass** look with an adjustable interface size, and **touch screen support** for handhelds: tap, hold for the context menu, and drag or flick to scroll.
+**Games**
+- Install, update and repair with no official launcher, even while you're away from the PC.
+- Pre-download the next version before release day.
+- Downloads pause when the network drops and pick up again by themselves.
+- Steam copies are updated and repaired too; Steam only launches them.
+- Per-game launch options, a storage overview, and one-click Add to Steam.
 
-### Game management
-- **Install, update and repair** with no official launcher required, including updates while you're away from the PC.
-- **Steam copies too**: games you own on Steam are updated and repaired by Peebify; Steam only launches, moves and uninstalls them.
-- **Downloads page** with a queue and in-depth progress, a speed limit, a connection count and a choice of what happens while you play.
-- **Storage overview** per game: the game, its mods, its shaders and its captures, plus files Peebify didn't install.
+**Shaders**
+- Compiles a game's shaders before you launch, so the first session doesn't stutter.
+- Works on NVIDIA, AMD and Intel, for DirectX 11 and 12.
+- Shared shaders from other players fill the gaps. No account needed, and yours are shared without your name.
 
-### Shader pre-compilation
-- **No more stutter on first play**: compiles a game's shaders for your graphics card before you launch, with progress on the start bar and a "Launch now" button.
-- **NVIDIA, AMD and Intel**, DirectX 11 and 12, compiled from the game's own files where it can.
-- **Shared shaders** from other players fill the gaps, and you can share yours back, sent without your name. No account needed.
-- **Opt-in recorder** per game for the shaders a game only builds while it runs, with a warning for games where recording may be risky and a remote switch that turns it off if a game starts objecting.
-- **After game or driver updates** it compiles again in the background when you're idle, or asks first. Everything lives in Settings → Shaders.
+**Mods**
+- Mods for visuals and skins, built on [XXMI Launcher's](https://github.com/SpectrumQT/XXMI-Launcher) framework, with the tools installed for you.
+- Browse GameBanana inside the launcher and keep mod profiles.
+- FPS unlocker for Genshin Impact, and the 120 FPS option for Honkai: Star Rail and Wuthering Waves.
 
-### Mods
-- **Mods** for visuals and skins, powered by [XXMI Launcher's](https://github.com/SpectrumQT/XXMI-Launcher) framework, with the tools installed for you.
-- **Browse GameBanana** from inside the launcher, keep **mod profiles**, and use the **FPS unlocker** for supported games.
+**Overlay and captures**
+- An in-game overlay on a hotkey, in the same glass look as the launcher.
+- Screenshots and video clips, with a gallery to browse and favourite them.
 
-### In-game overlay
-- **Overlay** you open with a hotkey in game, in the same glass look as the launcher.
-- **Screenshots and video clips** with your choice of format, resolution, frame rate and codec, plus an on-screen readout.
-- **Gallery** page to browse, filter and favourite your captures.
+**Everything else**
+- News from every game in one feed, plus links to wikis, maps and pity calculators.
+- Playtime tracking, stored on your PC.
+- Static and animated wallpapers, per-game colors, and Discord Rich Presence.
+- Touch support for handhelds.
 
-### Stay informed
-- **News & Notices** from every game you play, in one feed.
-- **Community Tools** linking to official sites, news, wikis, pity calculators, and character builds.
-- **Playtime tracking** with a dedicated page to visualize it, stored locally.
+## Lite vs. full Peebify
 
-### Make it yours
-- **Static & animated wallpapers**, customizable in settings, with per-game artwork and colors.
-- **Quick Settings** for common actions like Check for Updates, Game Folder, and Screenshots.
-- **Plenty of preferences**: start with Windows, what happens when a game launches or the window closes, hide parts of the sidebar and home screen, and more.
-
-### Keeps itself up to date
-- **Updates from this repository's releases**: Lite checks GitHub shortly after it starts and every few hours and downloads a new version in the background. With **Auto-install** (the default) it installs at the next start when nothing is running; with **Notify** it waits for you to press **Update and restart**.
-- **Rollback**: if a release is pulled, Lite offers to go back to the latest one still published. You can turn this off.
-- **Signed releases**: every update must carry a valid signature from the Lite release key, or Lite refuses it.
+| | Lite | Full |
+|---|:---:|:---:|
+| Everything listed above | ✅ | ✅ |
+| Account syncing for playtime, settings and mods | | ✅ |
+| Cloud mods | | ✅ |
+| Open source | ✅ | |
 
 ## Installation
 
-1. Download `Peebify-Launcher-Lite-Setup-x.x.x.exe` from the [latest release](https://github.com/Peebify-Launcher/peebify-launcher-lite/releases/latest) of this repository.
-2. Run the installer and follow the on-screen instructions. From there, have fun gambling.
+1. Download `Peebify-Launcher-Lite-Setup-x.x.x.exe` from the [latest release](https://github.com/Peebify-Launcher/peebify-launcher-lite/releases/latest).
+2. Run it and follow the steps. From there, have fun gambling.
 
-It installs for your user only, so it doesn't need admin rights. The installer isn't code-signed, so Windows may show a "Windows protected your PC" warning: if you downloaded it from this repository, choose **More info → Run anyway**. After that, Lite updates itself.
+It installs for your user only, so it needs no admin rights, and it keeps itself up to date from this repository's signed releases.
+
+> [!NOTE]
+> The installer isn't code-signed, so Windows may show "Windows protected your PC". If you downloaded it from this repository, choose **More info → Run anyway**.
+
+## Privacy
+
+Lite has no account and sends no usage data or crash reports. It talks to:
+
+- **Game publishers**, to download and update your games and their news.
+- **Peebify's servers**, for wallpapers, shared shaders and the launcher's settings feed. Turn this off with **Peebify online content** in Settings → Launcher.
+- **GitHub**, to look for a newer Lite. Turn this off with **Check for updates** in the same tab.
 
 ## Building from source
 
-You will need Windows 10/11 and [Rust](https://rustup.rs/) (stable) with the MSVC build tools. Everything is Rust and cargo; there is no Node or npm. Run these from the repo root:
+You need Windows 10/11 and [Rust](https://rustup.rs/) (stable) with the MSVC build tools. There is no Node or npm.
 
-| Command | What it does |
-|---|---|
-| `cargo dev` | Runs the launcher in dev mode (`cargo run -p peebify-launcher`). |
-| `cargo update-all` | Takes every semver-compatible update of the whole `Cargo.lock` (`cargo update --verbose`), then lists the dependencies that still have a newer major version. Major bumps are made by hand in the `Cargo.toml` files. |
-| `cargo build-exe` | Builds the release installer: the helpers, the shader tools, the launcher, the installer stub and its payload, with every ship check. |
+```
+cargo dev          run the launcher in dev mode
+cargo build-exe    build the release installer into dist/installer/
+cargo update-all   take every compatible dependency update
+```
 
-`cargo build-exe` writes the setup installer to `dist/installer/Peebify-Launcher-Lite-Setup-<version>.exe` and prints its size and SHA-512. The bare launcher executable is at `target/release/peebify-launcher.exe`.
+Your own builds need no key. They work as usual and still accept the official signed updates.
 
-- **Version:** `version` in `launcher/Cargo.toml` is the release version (the only copy). Every GitHub release is a stable release; keep `build-type` under `[package.metadata.peebify]` at `"stable"`.
-- **Your own builds** work without any key: the installer is built as usual, with a warning that it can't be offered as an update. Builds of this source still accept the official signed updates.
-- **Official releases** are signed with the Lite release key, found in `PEEBIFY_LITE_SIGNING_KEY` (a path) or else `~/.peebify-signing/peebify-lite-release.key`. The build then also writes `Peebify-Launcher-Lite-Setup-<version>.exe.sig`. Publish a GitHub release tagged `v<version>` with both the `.exe` and the `.exe.sig` attached; the version comes from the tag. `cargo xtask signing-key` makes a new key; never put a key inside the repo.
-- **More:** `cargo xtask build` also takes `--skip-app-build`, `--strict` (size budget overruns fail) and `--helpers-only`. `cargo xtask dna-wallpaper [<sheet>]` rebuilds DNA's wallpapers with ffmpeg. The tooling lives in `xtask/`.
+<details>
+<summary><b>Releases, signing and tools</b></summary>
 
-### Project layout
+<br>
 
-| Path | What it is |
-|---|---|
-| `launcher/` | The launcher: Rust backend (`src/backend`), native Windows interface (`src/views`, `src/ui`) and download core (`src/transfer`) |
-| `helpers/` | Helper processes: FPS unlocker, mod loader, overlay hotkeys, launch shim, the shader compiler (`peebify-shader-warm`, `-warm-nt`), the shader recorder host and the GPU tool |
-| `helpers/recorder/` | The shader recorder DLL |
-| `installer/` | The Windows setup program and its update mode |
-| `xtask/` | The build tooling behind `cargo build-exe` and `cargo update-all` |
+- **Version:** `version` in `launcher/Cargo.toml` is the only copy. Keep `build-type` under `[package.metadata.peebify]` at `"stable"`; every GitHub release is a stable release.
+- **Official releases** are signed with the Lite release key, found in `PEEBIFY_LITE_SIGNING_KEY` (a path) or else `~/.peebify-signing/peebify-lite-release.key`. The build then also writes `Peebify-Launcher-Lite-Setup-<version>.exe.sig`.
+- **Publishing:** create a GitHub release tagged `v<version>` with both the `.exe` and the `.exe.sig` attached. The version comes from the tag.
+- **Keys:** `cargo xtask signing-key` makes a new key. Never put a key inside the repo.
+- **Build options:** `cargo xtask build` takes `--skip-app-build`, `--strict` (size budget overruns fail) and `--helpers-only`.
+- **Other tools:** `cargo xtask dna-wallpaper [<sheet>]` rebuilds DNA's wallpapers with ffmpeg. `cargo xtask comments [<folder>]` checks every Rust file against the comment rule.
+- `cargo build-exe` prints the installer's size and SHA-512. The bare executable is at `target/release/peebify-launcher.exe`.
 
-## License
+</details>
 
-Peebify Launcher Lite is free software under the [GNU General Public License v3.0](LICENSE). It ships AMD's AGS library (MIT) for the shader compiler on AMD cards, with its licence beside it.
+<details>
+<summary><b>Project layout</b></summary>
 
-## Join our Discord
+<br>
 
-Get help, report a bug, or just say hello in the [Peebify Discord](https://discord.gg/RFmCB499xy).
+```
+launcher/           the launcher: Rust backend (src/backend) and native interface (src/views),
+                    plus two crates of its own: src/ui (the native UI kit, peebify-ui) and
+                    src/transfer (the download core, peebify-transfer)
+helpers/            helper processes: FPS unlocker, mod loader, overlay hotkeys, launch shim,
+                    shader compiler, shader recorder host and GPU tool
+helpers/recorder/   the shader recorder DLL
+installer/          the Windows setup program and its update mode
+xtask/              the build tooling behind cargo build-exe and cargo update-all
+```
+
+</details>
 
 ## Credits
 
-| Role | Who |
-|---|---|
-| **Developer** | [Acheuy](https://github.com/Cheu3172) |
-| **Contributors** | [MrFlashStudio](https://github.com/mrflashstudio) · [Blackwolf](https://github.com/blackwolf660) |
-| **Repo credits** | [XXMI Launcher](https://github.com/SpectrumQT/XXMI-Launcher) · [SCSKiller](https://github.com/BlueHeisenberg/SCSKiller) (the reference for shader pre-compilation) |
+- **Developer:** [Acheuy](https://github.com/Cheu3172)
+- **Contributors:** [MrFlashStudio](https://github.com/mrflashstudio) and [Blackwolf](https://github.com/blackwolf660)
+- **Built with help from:** [XXMI Launcher](https://github.com/SpectrumQT/XXMI-Launcher), and [SCSKiller](https://github.com/BlueHeisenberg/SCSKiller) as the reference for shader pre-compilation
+
+Released under the [GNU General Public License v3.0](LICENSE). It ships AMD's AGS library (MIT) for the shader compiler on AMD cards, with its licence beside it.
+
+<div align="center">
+<sub>Not affiliated with any game publisher. Game names and artwork belong to their owners.</sub>
+</div>

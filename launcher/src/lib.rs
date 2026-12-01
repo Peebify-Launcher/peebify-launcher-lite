@@ -58,7 +58,7 @@ static STARTUP_FAILURE_DIALOG: AtomicBool = AtomicBool::new(false);
 
 // Tells whether the launcher was started only to quit so an update can replace it.
 fn quit_for_update_requested() -> bool {
-    std::env::args().any(|a| a == backend::system::instance::QUIT_FOR_UPDATE_FLAG)
+    std::env::args().any(|a| a == backend::system::platform::QUIT_FOR_UPDATE_FLAG)
 }
 
 // ------------ Startup Failure ------------
@@ -66,11 +66,11 @@ fn quit_for_update_requested() -> bool {
 
 // Builds the startup failure message, adding the first part of the detail when there is one.
 fn startup_failure_text(detail: &str) -> String {
-    let mut text = views::lib::i18n::t("crash.startFailed");
+    let mut text = views::text::t("crash.startFailed");
     let detail: String = detail.trim().chars().take(MAX_DIALOG_DETAIL_CHARS).collect();
     if !detail.is_empty() {
         text.push_str("\n\n");
-        text.push_str(&views::lib::i18n::tv("crash.startDetails", &[("detail", views::lib::i18n::Arg::Text(detail))]));
+        text.push_str(&views::text::tv("crash.startDetails", &[("detail", views::text::Arg::Text(detail))]));
     }
     text
 }
@@ -162,8 +162,8 @@ pub fn run() {
     install_panic_hook();
 
     #[cfg(debug_assertions)]
-    if views::lib::snapshot::wanted() {
-        views::lib::snapshot::run();
+    if views::snapshot::wanted() {
+        views::snapshot::run();
     }
 
     if !backend::debug_quiet_run() {
@@ -172,8 +172,8 @@ pub fn run() {
 
     STARTUP_FAILURE_DIALOG.store(true, Ordering::SeqCst);
     let host = App::new();
-    backend::system::native::start(&host);
-    if !backend::system::native::up() {
+    backend::system::host::start(&host);
+    if !backend::system::host::up() {
         fail_to_start("the native UI thread did not start");
     }
 
@@ -187,37 +187,38 @@ pub fn run() {
     };
     host.set_backend(BackendState::init(&host, user_data));
     let state = host.backend();
-    backend::system::instance::serve_early_start(&host);
+    backend::system::platform::serve_early_start(&host);
 
     state.window.restore_window_state();
     state.window.log_display_environment();
 
     backend::system::updater::begin_startup_update_gate(&host);
     start_background_jobs(&host, state);
+    backend::system::platform::launch_at_start(&host);
 
     STARTUP_FAILURE_DIALOG.store(false, Ordering::SeqCst);
     log::info!("startup: setup done at {} ms", backend::system::logger::since_boot_ms());
 
-    let code = backend::system::native::wait_for_exit();
+    let code = backend::system::host::wait_for_exit();
     exit(&host, code);
 }
 
 // Exits when another copy runs, after passing it the start, or when only asked to quit for an update.
 fn claim_the_single_copy() {
-    match backend::system::instance::claim() {
-        backend::system::instance::Claim::Second => {
-            backend::system::instance::forward();
+    match backend::system::platform::claim() {
+        backend::system::platform::Claim::Second => {
+            backend::system::platform::forward();
             std::process::exit(0);
         }
-        backend::system::instance::Claim::First if quit_for_update_requested() => {
-            backend::system::process_utils::release_bound_helpers();
+        backend::system::platform::Claim::First if quit_for_update_requested() => {
+            backend::system::process::release_bound_helpers();
             std::process::exit(0);
         }
-        backend::system::instance::Claim::First => {}
+        backend::system::platform::Claim::First => {}
     }
 }
 
-// Starts the background jobs, the installed path checks and the API config refresh after boot.
+// Starts the background jobs, the installed path checks, the saved queue's restore and the API config refresh.
 fn start_background_jobs(host: &App, state: &BackendState) {
     {
         let wallpaper = state.wallpaper.clone();
@@ -226,15 +227,16 @@ fn start_background_jobs(host: &App, state: &BackendState) {
             wallpaper.start();
         });
         backend::mods::xxmi::boot(host);
+        backend::system::host::spawn_blocking(backend::system::platform::register_launch_link);
         state.game_updater.start();
         state.game.resume_open_sessions();
         let app = host.clone();
         backend::system::host::spawn_blocking(move || backend::system::platform::heal_startup_registration(&app));
-        backend::shaders::policy::start(host);
+        backend::system::remote_config::start(host);
         backend::system::http::start_monitoring(host);
         backend::system::updater::start(host);
-        backend::system::window_manager::start_cover_watch(host);
-        backend::system::window_manager::start_display_watch(host);
+        backend::system::window::start_cover_watch(host);
+        backend::system::window::start_display_watch(host);
     }
 
     {
@@ -258,7 +260,7 @@ fn start_background_jobs(host: &App, state: &BackendState) {
             .await
             .unwrap_or(false);
             let adopted =
-                backend::downloads::file_channels::adopt_default_location_installs(&app).await;
+                backend::downloads::commands::adopt_default_location_installs(&app).await;
             let resanitized = had_moves && {
                 let sanitizing = config.clone();
                 backend::system::host::spawn_blocking(move || {
@@ -270,9 +272,10 @@ fn start_background_jobs(host: &App, state: &BackendState) {
             let paths_changed =
                 sanitized || resanitized || game_paths(&config) != paths_before;
             if !adopted.is_empty() || paths_changed {
-                backend::system::window_manager::wait_for_renderer(&app).await;
+                backend::system::window::wait_for_renderer(&app).await;
                 let _ = app.emit("games-detected", json!({ "gameIds": adopted }));
             }
+            backend::downloads::commands::restore_saved_queue(&app).await;
         });
     }
 
@@ -281,7 +284,7 @@ fn start_background_jobs(host: &App, state: &BackendState) {
         let app = host.clone();
         backend::system::host::spawn(async move {
             api_config.start_periodic_refresh(app.clone());
-            if !backend::system::api_config::peebify_content_on(&app) {
+            if !backend::system::remote_config::peebify_content_on(&app) {
                 return;
             }
             if let Err(e) = api_config.initialize().await {
@@ -295,17 +298,18 @@ fn start_background_jobs(host: &App, state: &BackendState) {
 
 // Flushes the state, stops helpers and the native UI, relaunches if wanted and ends the process.
 fn exit(host: &App, code: i32) -> ! {
-    backend::system::native::begin_exit();
+    backend::system::host::begin_exit();
     if let Some(state) = host.try_backend() {
         state.window.finish_recording_before_exit();
         state.shaders.on_exit();
         state.config.flush();
     }
-    backend::system::ui_state::flush();
-    backend::system::process_utils::release_bound_helpers();
-    backend::system::native::shutdown(NATIVE_SHUTDOWN_WAIT);
+    backend::system::tray::flush();
+    backend::library::discord::shutdown();
+    backend::system::process::release_bound_helpers();
+    backend::system::host::shutdown(NATIVE_SHUTDOWN_WAIT);
     backend::system::logger::end_session("exit");
-    backend::system::native::relaunch_if_wanted();
+    backend::system::host::relaunch_if_wanted();
     std::process::exit(code);
 }
 

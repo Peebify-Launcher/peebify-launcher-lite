@@ -78,11 +78,13 @@ pub struct Curve {
 }
 
 // ------------ Tests ------------
-// Search the kit's own sources: above its tests, no file may name the launcher's side or unwrap a result.
 
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+
+    // ------------ Native UI Kit Tests ------------
+    // Search the kit's own sources: above its tests, no file may name the launcher's side or unwrap a result.
 
     fn sources() -> Vec<(String, String)> {
         let folder = Path::new(env!("CARGO_MANIFEST_DIR"));

@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 
 use windows::UI::Composition::CompositionDrawingSurface;
 
-use super::animated::{frame_bytes, Fed, Feed, Reel, Spec};
-use super::{with, Entry, Held, Images, Key};
 use crate::decode::Pixels;
+use crate::image::animated::{frame_bytes, Fed, Feed, Reel, Spec};
+use crate::image::{with, Entry, Held, Images, Key};
 use crate::look::{Content, Display};
 use crate::scene::{NodeId, Scene};
 use crate::thread::Ui;

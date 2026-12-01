@@ -244,13 +244,16 @@ impl Driven {
 }
 
 // ------------ Tests ------------
-// The eight springs the web UI uses, the analytic spring against its own equation, retargeting with the velocity
-// carried, settling, legs that start later, the timed legs the clock runs, and CSS transitions turned back.
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::Curve;
+
+    use super::*;
+
+    // ------------ Springs Tests ------------
+    // The eight springs the web UI uses, the analytic spring against its own equation, retargeting with the velocity
+    // carried, settling, legs that start later, the timed legs the clock runs, and CSS transitions turned back.
 
     const EASE: Curve = Curve { x1: 0.25, y1: 0.1, x2: 0.25, y2: 1.0 };
     const PRESETS: [(&str, Spring, f32); 8] = [

@@ -13,7 +13,7 @@ folder is a translation of it.
    - `locale`: the locale used for dates and numbers (`"de"`, `"pt-BR"`).
    - `authors`: your name(s), comma-separated.
 3. Translate the values on the right. Never change the keys on the left.
-4. Add the file to `FILES` in `launcher/src/views/lib/i18n.rs`, then run
+4. Add the file to `FILES` in `launcher/src/views/text.rs`, then run
    `cargo test -p peebify-launcher i18n` from the repo root to check it.
 
 You don't have to finish in one go. Anything you delete or haven't translated yet
@@ -43,7 +43,7 @@ that differs from English and every plural set without `_other`.
 
 - Add new text to `en.json`, never inline. The views read it through `t`, `tv` (with
   placeholders and plurals) and `rich` (text with keycaps, the live timer or words only
-  screen readers hear) from `views/lib/i18n.rs`.
+  screen readers hear) from `views/text.rs`.
 - The in-game HUD's text goes under `hud`.
 - `cargo test -p peebify-launcher i18n` fails when the views ask for a key that does not
   exist, when a string in `en.json` is no longer used, or when a translation breaks the

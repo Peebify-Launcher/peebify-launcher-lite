@@ -1,25 +1,32 @@
 // ------------ HTTP and Network Helpers ------------
-// The shared web clients, size-capped reads, retries with backoff, conditional GETs and a small TTL cache.
-// It also runs the background monitor that tells the interface when the launcher goes online or offline.
+// The shared web clients with their DNS-over-HTTPS fallback, size-capped reads, retries, conditional GETs and a small
+// TTL cache. It also runs the background monitor that tells the interface when the launcher goes online or offline.
 
 use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
+pub use peebify_transfer::net::{
+    describe, host_and_port, http_status, note_protocol, permanent_client_status, retry_delay,
+};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde_json::Value;
 
-use super::host::{self, App};
-
-pub use peebify_transfer::net::{
-    connects, describe, host_and_port, http_status, note_protocol, permanent_client_status,
-    retry_delay,
-};
+use crate::backend::system::host::{self, App};
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(12);
 pub const USER_AGENT: &str = concat!("PeebifyLauncher/", env!("CARGO_PKG_VERSION"));
 
-// Returns a fresh client builder, installing the TLS crypto provider the first time.
+// Returns a fresh client builder that falls back to DNS-over-HTTPS when Windows cannot look a host up.
 pub fn builder() -> reqwest::ClientBuilder {
+    plain_builder().dns_resolver(std::sync::Arc::new(Fallback))
+}
+
+// Returns a fresh client builder with the system's own lookups, installing the TLS crypto provider the first time.
+fn plain_builder() -> reqwest::ClientBuilder {
     static PROVIDER: std::sync::Once = std::sync::Once::new();
     PROVIDER.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -308,10 +315,22 @@ async fn resolves_google() -> bool {
     )
 }
 
+// Tells whether a TCP connection to the host opens within three seconds, looking its name up with the fallback.
+async fn opens(host: &str, port: u16) -> bool {
+    let Ok(Ok(ips)) = tokio::time::timeout(LOOKUP_TIMEOUT, lookup(host)).await else {
+        return false;
+    };
+    let addrs: Vec<std::net::SocketAddr> = ips.into_iter().map(|ip| std::net::SocketAddr::new(ip, port)).collect();
+    matches!(
+        tokio::time::timeout(PROBE_TIMEOUT, tokio::net::TcpStream::connect(&addrs[..])).await,
+        Ok(Ok(_))
+    )
+}
+
 // Tells whether a connection to the Peebify server can be opened.
 pub async fn reaches_home() -> bool {
-    match host_and_port(&super::api_config::api_origin()) {
-        Some((host, port)) => connects(&host, port).await,
+    match host_and_port(&super::remote_config::api_origin()) {
+        Some((host, port)) => opens(&host, port).await,
         None => false,
     }
 }
@@ -325,7 +344,7 @@ pub async fn is_online() -> bool {
 // Tells whether the host behind a link can be reached, or the PC is online when the link has no host.
 pub async fn can_reach(url: &str) -> bool {
     match host_and_port(url) {
-        Some((host, port)) => connects(&host, port).await,
+        Some((host, port)) => opens(&host, port).await,
         None => is_online().await,
     }
 }
@@ -406,8 +425,8 @@ fn apply_status(app: &App, is_online: bool, first: bool) {
 
 // Wakes the shader policy, mod tools, shader sharing, updater and game update checks once back online.
 fn on_reconnect(app: &App) {
-    crate::backend::shaders::policy::spawn_refresh(app);
-    crate::backend::mods::xxmi::wake();
+    crate::backend::system::remote_config::spawn_refresh(app);
+    crate::backend::mods::xxmi_tools::wake();
     crate::backend::shaders::cloud::online_again(app);
     super::updater::recheck_after_reconnect(app);
     if let Some(state) = app.try_backend() {
@@ -557,9 +576,199 @@ pub fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
         .ok()
 }
 
+// ------------ DNS Fallback ------------
+// Looks host names up through Windows first and, when that lookup fails, asks Cloudflare and then Quad9 over HTTPS by
+// their IP addresses, so no lookup is needed to reach them. Each answer is kept for its time to live.
+
+const SERVERS: [&str; 2] = ["https://1.1.1.1/dns-query", "https://9.9.9.9/dns-query"];
+const MESSAGE: &str = "application/dns-message";
+const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+const MIN_TTL_SECS: u32 = 30;
+const MAX_TTL_SECS: u32 = 3600;
+const MISS_TTL_SECS: u32 = 60;
+const MAX_CACHED: usize = 256;
+const TYPE_A: u16 = 1;
+const TYPE_AAAA: u16 = 28;
+
+type LookupError = Box<dyn std::error::Error + Send + Sync>;
+
+static CACHE: Mutex<Vec<(String, Vec<IpAddr>, Instant)>> = Mutex::new(Vec::new());
+
+pub struct Fallback;
+
+impl Resolve for Fallback {
+    // Resolves the name through Windows, falling back to DNS-over-HTTPS when the system lookup fails.
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let ips = lookup(&host).await?;
+            let addrs: Addrs = Box::new(ips.into_iter().map(|ip| SocketAddr::new(ip, 0)));
+            Ok(addrs)
+        })
+    }
+}
+
+// Returns a host's addresses from Windows, or from DNS-over-HTTPS when Windows cannot find it.
+pub async fn lookup(host: &str) -> Result<Vec<IpAddr>, LookupError> {
+    let kept = cached(host);
+    if let Some(ips) = kept.as_ref().filter(|ips| !ips.is_empty()) {
+        return Ok(ips.clone());
+    }
+    let failed = match tokio::net::lookup_host((host, 0)).await {
+        Ok(addrs) => {
+            let ips: Vec<IpAddr> = addrs.map(|addr| addr.ip()).collect();
+            if !ips.is_empty() {
+                return Ok(ips);
+            }
+            std::io::Error::other(format!("no addresses were found for {host}"))
+        }
+        Err(e) => e,
+    };
+    if kept.is_some() {
+        return Err(Box::new(failed));
+    }
+    match over_https(host).await {
+        Some((ips, ttl)) => {
+            log::info!("{host} was found over DNS-over-HTTPS after the system lookup failed ({failed}).");
+            remember(host, &ips, ttl.clamp(MIN_TTL_SECS, MAX_TTL_SECS));
+            Ok(ips)
+        }
+        None => {
+            remember(host, &[], MISS_TTL_SECS);
+            Err(Box::new(failed))
+        }
+    }
+}
+
+// Returns the kept answer for a host while it is fresh, an empty list for a recent miss, or nothing.
+fn cached(host: &str) -> Option<Vec<IpAddr>> {
+    let now = Instant::now();
+    let mut cache = CACHE.lock();
+    cache.retain(|(_, _, until)| *until > now);
+    cache.iter().find(|(name, _, _)| name.eq_ignore_ascii_case(host)).map(|(_, ips, _)| ips.clone())
+}
+
+// Keeps a host's answer for the given seconds, dropping the oldest one when the cache is full.
+fn remember(host: &str, ips: &[IpAddr], ttl_secs: u32) {
+    let until = Instant::now() + Duration::from_secs(u64::from(ttl_secs));
+    let mut cache = CACHE.lock();
+    cache.retain(|(name, _, _)| !name.eq_ignore_ascii_case(host));
+    if cache.len() >= MAX_CACHED {
+        cache.remove(0);
+    }
+    cache.push((host.to_string(), ips.to_vec(), until));
+}
+
+// Returns the client that talks to the DNS-over-HTTPS servers, which needs no lookup of its own.
+fn dns_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        plain_builder()
+            .timeout(QUERY_TIMEOUT)
+            .user_agent(USER_AGENT)
+            .build()
+            .expect("reqwest client construction cannot fail with these options")
+    })
+}
+
+// Asks Cloudflare, then Quad9 when Cloudflare cannot answer, for the host's IPv4 and then IPv6 addresses.
+async fn over_https(host: &str) -> Option<(Vec<IpAddr>, u32)> {
+    for server in SERVERS {
+        let Some(v4) = ask(server, host, TYPE_A).await else {
+            continue;
+        };
+        if !v4.0.is_empty() {
+            return Some(v4);
+        }
+        return ask(server, host, TYPE_AAAA).await.filter(|(ips, _)| !ips.is_empty());
+    }
+    None
+}
+
+// Sends one DNS question to a DNS-over-HTTPS server and reads its answer, or nothing when it cannot answer.
+async fn ask(server: &str, host: &str, kind: u16) -> Option<(Vec<IpAddr>, u32)> {
+    let response = dns_client()
+        .post(server)
+        .header(reqwest::header::CONTENT_TYPE, MESSAGE)
+        .header(reqwest::header::ACCEPT, MESSAGE)
+        .body(question(host, kind)?)
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    answers(&response.bytes().await.ok()?)
+}
+
+// Builds a DNS question in wire format for the host's records of one type, or nothing for a name DNS cannot carry.
+fn question(host: &str, kind: u16) -> Option<Vec<u8>> {
+    let mut out = vec![0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in host.trim_end_matches('.').split('.') {
+        if label.is_empty() || label.len() > 63 || !label.is_ascii() {
+            return None;
+        }
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+    out.extend_from_slice(&kind.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    Some(out)
+}
+
+// Reads the addresses and their shortest time to live from a DNS answer, or nothing when it is malformed or failed.
+fn answers(reply: &[u8]) -> Option<(Vec<IpAddr>, u32)> {
+    let count = |at: usize| reply.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
+    let code = reply.get(3)? & 0x0f;
+    if code != 0 && code != 3 {
+        return None;
+    }
+    let (questions, records) = (count(4)?, count(6)?);
+    let mut at = 12;
+    for _ in 0..questions {
+        at = skip_name(reply, at)? + 4;
+    }
+    let (mut ips, mut ttl) = (Vec::new(), u32::MAX);
+    for _ in 0..records {
+        at = skip_name(reply, at)?;
+        let head = reply.get(at..at + 10)?;
+        let kind = u16::from_be_bytes([head[0], head[1]]);
+        let life = u32::from_be_bytes([head[4], head[5], head[6], head[7]]);
+        let len = usize::from(u16::from_be_bytes([head[8], head[9]]));
+        let data = reply.get(at + 10..at + 10 + len)?;
+        at += 10 + len;
+        let ip = match kind {
+            TYPE_A => <[u8; 4]>::try_from(data).ok().map(IpAddr::from),
+            TYPE_AAAA => <[u8; 16]>::try_from(data).ok().map(IpAddr::from),
+            _ => None,
+        };
+        if let Some(ip) = ip {
+            ips.push(ip);
+            ttl = ttl.min(life);
+        }
+    }
+    Some((ips, ttl))
+}
+
+// Returns where a record goes on after its name, compressed or not, or nothing when the name runs off the end.
+fn skip_name(reply: &[u8], mut at: usize) -> Option<usize> {
+    loop {
+        match *reply.get(at)? {
+            0 => return Some(at + 1),
+            len if len & 0xc0 == 0xc0 => return reply.get(at + 1).map(|_| at + 2),
+            len => at += 1 + usize::from(len),
+        }
+    }
+}
+
+// ------------ Tests ------------
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------ HTTP and Network Helpers Tests ------------
 
     #[test]
     fn a_cache_lets_go_of_entries_twice_their_age() {
@@ -676,5 +885,61 @@ mod tests {
         assert_eq!(calls_until_given_up("HTTP Error: 403 for URL x", 3).await, 1);
         assert_eq!(calls_until_given_up("HTTP 503 for x", 3).await, 3);
         assert_eq!(calls_until_given_up("Request error: timed out", 3).await, 3);
+    }
+
+    // ------------ DNS Fallback Tests ------------
+
+    fn reply(answers: &[(u16, u32, &[u8])], code: u8) -> Vec<u8> {
+        let mut out = vec![0, 0, 0x81, 0x80 | code, 0, 1, 0, answers.len() as u8, 0, 0, 0, 0];
+        out.extend_from_slice(&question("cdn.example.com", TYPE_A).unwrap()[12..]);
+        for (kind, ttl, data) in answers {
+            out.extend_from_slice(&[0xc0, 12]);
+            out.extend_from_slice(&kind.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&ttl.to_be_bytes());
+            out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            out.extend_from_slice(data);
+        }
+        out
+    }
+
+    #[test]
+    fn a_question_spells_the_name_as_labels() {
+        let asked = question("cdn.example.com.", TYPE_AAAA).unwrap();
+        assert_eq!(&asked[..12], &[0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&asked[12..], b"\x03cdn\x07example\x03com\x00\x00\x1c\x00\x01");
+        assert!(question("a..b", TYPE_A).is_none());
+        assert!(question(&"x".repeat(64), TYPE_A).is_none());
+    }
+
+    #[test]
+    fn an_answer_gives_its_addresses_and_shortest_life_past_other_records() {
+        let cname: &[u8] = &[0xc0, 12];
+        let got = reply(&[(5, 10, cname), (TYPE_A, 300, &[104, 16, 1, 2]), (TYPE_A, 120, &[104, 16, 1, 3])], 0);
+        let (ips, ttl) = answers(&got).unwrap();
+        assert_eq!(ips, vec![IpAddr::from([104, 16, 1, 2]), IpAddr::from([104, 16, 1, 3])]);
+        assert_eq!(ttl, 120);
+        let six = reply(&[(TYPE_AAAA, 60, &[0x26, 0x06, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11])], 0);
+        assert_eq!(answers(&six).unwrap().0, vec!["2606:4700::1111".parse::<IpAddr>().unwrap()]);
+    }
+
+    #[test]
+    fn a_missing_name_is_empty_and_a_failed_or_cut_answer_is_nothing() {
+        assert_eq!(answers(&reply(&[], 3)).unwrap().0, Vec::<IpAddr>::new());
+        assert!(answers(&reply(&[], 2)).is_none());
+        let whole = reply(&[(TYPE_A, 300, &[1, 2, 3, 4])], 0);
+        assert!(answers(&whole[..whole.len() - 2]).is_none());
+        assert!(answers(&[0, 0]).is_none());
+    }
+
+    #[test]
+    fn a_kept_answer_lasts_its_life_and_a_miss_reads_as_empty() {
+        remember("kept.example.test", &[IpAddr::from([10, 0, 0, 1])], 60);
+        remember("gone.example.test", &[], 60);
+        remember("old.example.test", &[IpAddr::from([10, 0, 0, 2])], 0);
+        assert_eq!(cached("KEPT.example.test"), Some(vec![IpAddr::from([10, 0, 0, 1])]));
+        assert_eq!(cached("gone.example.test"), Some(Vec::new()));
+        assert_eq!(cached("old.example.test"), None);
+        assert_eq!(cached("never.example.test"), None);
     }
 }

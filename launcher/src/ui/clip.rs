@@ -6,12 +6,12 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use windows::core::{Interface, Result, HSTRING};
 use windows::UI::Composition::{
     CompositionBrush, CompositionClip, CompositionMappingMode, CompositionMaskBrush, CompositionObject,
     CompositionPropertySet, CompositionStretch, CompositionVisualSurface, Compositor, ContainerVisual, SpriteVisual,
     Visual,
 };
+use windows::core::{Interface, Result, HSTRING};
 use windows_numerics::Vector2;
 
 use crate::compose::Compose;
@@ -638,17 +638,20 @@ pub(crate) fn mirror_discard(c: &mut Compose, id: NodeId) {
 }
 
 // ------------ Tests ------------
-// The shapes' maths with no compositor: CSS corner fitting, one-sided rounding, the morph at its progress, the circle's
-// mask at its radius, the gradient line of each angle, and how the moving values reset and retarget.
 
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
-    use super::*;
+    use crate::Curve;
     use crate::motion::Timed;
     use crate::spring::Spring;
-    use crate::Curve;
+
+    use super::*;
+
+    // ------------ Clips Tests ------------
+    // The shapes' maths with no compositor: CSS corner fitting, one-sided rounding, the morph at its progress, the
+    // circle's mask at its radius, the gradient line of each angle, and how the moving values reset and retarget.
 
     const WAVE: Timed = Timed { curve: Curve { x1: 0.3, y1: 0.6, x2: 0.25, y2: 1.0 }, ms: 750 };
     const BLACK: Color = Color { r: 0, g: 0, b: 0, a: 1.0 };

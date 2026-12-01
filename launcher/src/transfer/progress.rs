@@ -1,8 +1,9 @@
 // ------------ Progress Tracking ------------
 // Counts bytes and files for a running job and works out the percentage, smoothed speed and time left.
+
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
@@ -474,9 +475,13 @@ impl Drop for Publisher {
     }
 }
 
+// ------------ Tests ------------
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------ Progress Tracking Tests ------------
 
     fn downloaded(tracker: &ProgressTracker, bytes: i64) {
         tracker.downloaded.fetch_add(bytes, Ordering::Relaxed);

@@ -2,23 +2,29 @@
 // Neverness to Everness: an encrypted resource list whose files come from md5-and-size URLs, whole or in blocks.
 // Turns it and the launcher runtime feed into the manifest, and answers the install preview and voice pack list.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
-use aes::cipher::{block_padding::Pkcs7, BlockModeDecrypt, KeyIvInit};
+use aes::cipher::block_padding::Pkcs7;
+use aes::cipher::{BlockModeDecrypt, KeyIvInit};
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 
-use crate::backend::downloads::engine::{merge_parts, offline_or, JobKind, Preview};
-use crate::backend::downloads::manifest::{Cx, Delta, Entry, Hash, Manifest, Policy, Publisher, Segment, Source};
-use crate::backend::downloads::validator::{self, Record, Triage};
-use crate::backend::system::fs_util::md5_hex;
+use crate::backend::downloads::engine::JobKind;
+use crate::backend::downloads::install::{merge_parts, offline_or, Preview};
+use crate::backend::downloads::manifest::{
+    Base, Cx, Delta, Entry, Hash, Manifest, Patch, Policy, Publisher, Segment, Source,
+};
+use crate::backend::downloads::validator::{self, Record, RecordEntry, Triage};
+use crate::backend::downloads::{extract, members};
+use crate::backend::library::game_profiles;
+use crate::backend::system::fs_util::{manifest_key, md5_hex};
 use crate::backend::system::host::{self, App};
-use crate::backend::{downloads::members, err_response, library::game_profiles, ok_with, system::http};
-
-mod patch;
+use crate::backend::system::http;
+use crate::backend::{err_response, ok_with};
 
 type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
 
@@ -49,19 +55,14 @@ pub fn tag_language(tag: &str) -> Option<&'static str> {
     }
 }
 
-// Returns the profile's resource root URLs without trailing slashes.
+// Returns the profile's resource root URLs, or the server's override for them, without trailing slashes.
 fn res_roots(profile: &Value) -> Vec<String> {
-    profile
-        .get("nteResUrls")
-        .and_then(Value::as_array)
-        .map(|urls| {
-            urls.iter()
-                .filter_map(|u| u.as_str())
-                .filter(|u| !u.is_empty())
-                .map(|u| u.trim_end_matches('/').to_string())
-                .collect()
-        })
-        .unwrap_or_default()
+    trimmed_urls(game_profiles::endpoint_list(profile, "nteResUrls"))
+}
+
+// Drops the trailing slashes of a list of feed URLs.
+fn trimmed_urls(urls: Vec<String>) -> Vec<String> {
+    urls.into_iter().map(|u| u.trim_end_matches('/').to_string()).collect()
 }
 
 // Returns each resource root joined with the branch folder.
@@ -69,22 +70,14 @@ fn bases_of(roots: &[String], branch: &str) -> Vec<String> {
     roots.iter().map(|root| format!("{root}/{branch}")).collect()
 }
 
-// Returns the profile's feed branch, defaulting to publish_PC.
-fn branch(profile: &Value) -> &str {
-    profile
-        .get("nteBranch")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("publish_PC")
+// Returns the profile's feed branch, or the server's override for it, defaulting to publish_PC.
+fn branch(profile: &Value) -> String {
+    game_profiles::endpoint(profile, "nteBranch").unwrap_or_else(|| "publish_PC".to_string())
 }
 
-// Returns the profile's app id, defaulting to the global one.
-fn app_id(profile: &Value) -> &str {
-    profile
-        .get("nteAppId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("3000001")
+// Returns the profile's app id, or the server's override for it, defaulting to the global one.
+fn app_id(profile: &Value) -> String {
+    game_profiles::endpoint(profile, "nteAppId").unwrap_or_else(|| "3000001".to_string())
 }
 
 // Derives the resource list's AES key from the app id.
@@ -173,7 +166,7 @@ pub async fn fetch_config(profile: &Value) -> Result<Config, String> {
     if roots.is_empty() {
         return Err("no nteResUrls for profile".to_string());
     }
-    let mut branch = branch(profile).to_string();
+    let mut branch = branch(profile);
     let mut visited = vec![branch.clone()];
     for _ in 0..=MAX_BRANCH_HOPS {
         let bases = bases_of(&roots, &branch);
@@ -285,7 +278,7 @@ pub fn decode_container(raw: &[u8], key: &[u8; 16]) -> Result<Vec<u8>, String> {
 pub struct ResList {
     pub items: Vec<(String, Entry)>,
     sections: Vec<(String, String)>,
-    diffs: Vec<patch::Diff>,
+    diffs: Vec<Diff>,
 }
 
 impl ResList {
@@ -377,7 +370,7 @@ async fn download_reslist(profile: &Value, config: &Config, bases: &[String]) ->
 }
 
 // Fetches the list zip, decodes its list, checks it against the feed's hash and reads its patch list.
-async fn fetch_reslist_xml(url: &str, key: &[u8; 16], config: &Config) -> Result<(Vec<u8>, Vec<patch::Diff>), String> {
+async fn fetch_reslist_xml(url: &str, key: &[u8; 16], config: &Config) -> Result<(Vec<u8>, Vec<Diff>), String> {
     let archive = http::get_bytes(url).await?;
     let container = members::read_member(archive.to_vec(), "ResList.bin", MAX_LIST_BYTES)?;
     let xml = decode_container(&container, key)?;
@@ -388,7 +381,7 @@ async fn fetch_reslist_xml(url: &str, key: &[u8; 16], config: &Config) -> Result
             config.list_hash
         ));
     }
-    Ok((xml, patch::read_lastdiff(archive.to_vec(), key, config.diff_hash.as_deref())))
+    Ok((xml, read_lastdiff(archive.to_vec(), key, config.diff_hash.as_deref())))
 }
 
 struct Open {
@@ -552,22 +545,12 @@ fn tags(xml: &str) -> Vec<(&str, &str, bool, bool)> {
 }
 
 // ------------ Launcher Runtime Files ------------
-// The game also needs a few launcher runtime files published on a separate feed (Version.ini plus a manifest). Each is
-// a zip of one file, and they are installed with the game.
+// The global game also needs a few launcher runtime files published on a separate feed (Version.ini plus a manifest).
+// Each is a zip of one file, installed with the game; an entry that names no such feed installs the game alone.
 
-// Returns the profile's launcher feed URLs without trailing slashes.
+// Returns the profile's launcher feed URLs, or the server's override for them, without trailing slashes.
 fn launcher_bases(profile: &Value) -> Vec<String> {
-    profile
-        .get("nteLauncherUrls")
-        .and_then(Value::as_array)
-        .map(|urls| {
-            urls.iter()
-                .filter_map(|u| u.as_str())
-                .filter(|u| !u.is_empty())
-                .map(|u| u.trim_end_matches('/').to_string())
-                .collect()
-        })
-        .unwrap_or_default()
+    trimmed_urls(game_profiles::endpoint_list(profile, "nteLauncherUrls"))
 }
 
 // Parses the launcher manifest into entries, each fetched from a zip of one file.
@@ -623,11 +606,12 @@ pub fn parse_launcher_manifest(xml: &str) -> Result<Vec<Entry>, String> {
         .collect())
 }
 
-// Reads Version.ini and the launcher manifest it names from the first feed that answers.
+// Reads Version.ini and the launcher manifest it names from the first feed that answers, or nothing without a feed.
 pub async fn fetch_launcher(profile: &Value) -> Result<Vec<Entry>, String> {
     let bases = launcher_bases(profile);
     if bases.is_empty() {
-        return Err("no nteLauncherUrls for profile".to_string());
+        log::info!("nte: {} has no launcher feed, so only the game is installed.", game_profiles::profile_id(profile));
+        return Ok(Vec::new());
     }
 
     let mut last = String::new();
@@ -686,7 +670,7 @@ fn manifest_of(version: String, mirrors: Vec<String>, list: &ResList, launcher: 
 // Picks patches that turn recorded files of the kept groups into their new versions.
 fn update_patches(list: &ResList, manifest: &Manifest, record: &Record, base: &str) -> Vec<Delta> {
     let files = list.items.iter().filter(|(tag, _)| manifest.groups.contains(tag)).map(|(tag, entry)| (tag.as_str(), entry));
-    let chosen = patch::select(&list.diffs, &list.sections, files, record.files(), &record.groups, base);
+    let chosen = select(&list.diffs, &list.sections, files, record.files(), &record.groups, base);
     if !chosen.deltas.is_empty() || chosen.too_big > 0 {
         log::info!(
             "nte: {} file(s) can be patched with {:.2} GB of patches; {} patch(es) are too large next to their file and are skipped",
@@ -783,7 +767,9 @@ pub(super) async fn preview(profile: &Value) -> Result<Preview, String> {
         })
         .collect();
     let packed: u64 = launcher.iter().map(Entry::fetch_size).sum();
-    entries.push(("launcher".to_string(), "launcher runtime".to_string(), packed, launcher.len() as u64));
+    if !launcher.is_empty() {
+        entries.push(("launcher".to_string(), "launcher runtime".to_string(), packed, launcher.len() as u64));
+    }
 
     let chosen = list.items.iter().filter(|(tag, _)| keeps(wanted.as_deref(), tag));
     let game_bytes: u64 = chosen.clone().map(|(_, e)| e.size).sum();
@@ -852,5 +838,505 @@ pub(in crate::backend) async fn get_content_packs(app: &App, args: &[Value]) -> 
     ))
 }
 
+// ------------ Patch Updates ------------
+// The binary patches published beside the resource list (`lastdiff.bin`), and the deltas an update takes from them: a
+// patch is used when the installed file is the recorded old object and the patch is small next to the new file.
+
+const LASTDIFF_MEMBER: &str = "lastdiff.bin";
+const MAX_PATCH_SHARE: (u64, u64) = (3, 5);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Object {
+    md5: [u8; 16],
+    size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Diff {
+    old: Object,
+    new: Object,
+    patch: Object,
+    section: Option<String>,
+}
+
+// Reads an md5-dot-size object name, or None when either half is malformed.
+fn object(text: &str) -> Option<Object> {
+    let (md5, size) = text.trim().rsplit_once('.')?;
+    let mut bytes = [0u8; 16];
+    hex::decode_to_slice(md5, &mut bytes).ok()?;
+    Some(Object { md5: bytes, size: size.parse().ok()? })
+}
+
+// Parses the patch list into diffs with their voice section, skipping unreadable patches.
+fn parse_lastdiff(xml: &str) -> Vec<Diff> {
+    let mut section: Option<String> = None;
+    let mut diffs = Vec::new();
+    let mut bad = 0usize;
+    for (name, body, _, closing) in tags(xml) {
+        match (name, closing) {
+            ("Section", false) => section = Some(attribute(body, "resversion").unwrap_or_default().to_string()),
+            ("Section", true) => section = None,
+            ("Patch", false) => {
+                let read = |name| attribute(body, name).and_then(object);
+                match (read("oldfile"), read("newfile"), read("patch")) {
+                    (Some(old), Some(new), Some(patch)) if patch.size > 0 => {
+                        diffs.push(Diff { old, new, patch, section: section.clone() })
+                    }
+                    _ => bad += 1,
+                }
+            }
+            _ => {}
+        }
+    }
+    if bad > 0 {
+        log::warn!("nte: {bad} patch(es) in lastdiff.bin could not be read and are not used");
+    }
+    diffs
+}
+
+// Decodes and checks the patch list from the list zip, giving no patches on any failure.
+fn read_lastdiff(archive: Vec<u8>, key: &[u8; 16], expected: Option<&str>) -> Vec<Diff> {
+    let decoded = members::read_member(archive, LASTDIFF_MEMBER, MAX_LIST_BYTES).and_then(|raw| decode_container(&raw, key));
+    let xml = match decoded {
+        Ok(xml) => xml,
+        Err(e) => {
+            log::warn!("nte: no patch list, updates download whole files: {e}");
+            return Vec::new();
+        }
+    };
+    if let Some(expected) = expected {
+        let got = md5_hex(&xml);
+        if got != expected {
+            log::warn!("nte: the patch list digest {got} does not match the {expected} config.xml gives; patches are not used");
+            return Vec::new();
+        }
+    }
+    match String::from_utf8(xml) {
+        Ok(text) => parse_lastdiff(&text),
+        Err(e) => {
+            log::warn!("nte: the patch list is not valid UTF-8 ({e}); patches are not used");
+            Vec::new()
+        }
+    }
+}
+
+// Tells whether a patch is at most three fifths of the new file's size.
+fn worth_it(patch: u64, size: u64) -> bool {
+    patch.saturating_mul(MAX_PATCH_SHARE.1) <= size.saturating_mul(MAX_PATCH_SHARE.0)
+}
+
+struct Selection {
+    deltas: Vec<Delta>,
+    too_big: usize,
+}
+
+// Picks a patch for each file whose recorded copy is its old object and whose pack is installed.
+fn select<'a>(
+    diffs: &[Diff],
+    sections: &[(String, String)],
+    files: impl IntoIterator<Item = (&'a str, &'a Entry)>,
+    recorded: &[RecordEntry],
+    installed: &[String],
+    base: &str,
+) -> Selection {
+    let mut selection = Selection { deltas: Vec::new(), too_big: 0 };
+    if diffs.is_empty() || recorded.is_empty() {
+        return selection;
+    }
+    let old: HashMap<String, &RecordEntry> = recorded.iter().map(|file| (manifest_key(&file.path), file)).collect();
+    let voices: HashMap<&str, &str> = sections.iter().map(|(version, tag)| (version.as_str(), tag.as_str())).collect();
+    let mut by_new: HashMap<Object, Vec<&Diff>> = HashMap::new();
+    for diff in diffs {
+        by_new.entry(diff.new).or_default().push(diff);
+    }
+    let applies = |diff: &Diff, tag: &str| match diff.section.as_deref() {
+        None => true,
+        Some(version) => voices.get(version) == Some(&tag) && (installed.is_empty() || installed.iter().any(|t| t == tag)),
+    };
+    for (tag, entry) in files {
+        let Hash::Md5(md5) = entry.hash else {
+            continue;
+        };
+        let Some(was) = old.get(&manifest_key(&entry.path)) else {
+            continue;
+        };
+        let Hash::Md5(was_md5) = Hash::parse(&was.hash) else {
+            continue;
+        };
+        let (new, from) = (Object { md5, size: entry.size }, Object { md5: was_md5, size: was.size });
+        if new == from {
+            continue;
+        }
+        let Some(diff) = by_new.get(&new).and_then(|found| found.iter().find(|d| d.old == from && applies(d, tag))) else {
+            continue;
+        };
+        if !worth_it(diff.patch.size, entry.size) {
+            selection.too_big += 1;
+            continue;
+        }
+        let patch = &diff.patch;
+        selection.deltas.push(Delta::single(
+            Patch::whole(object_url(base, &hex::encode(patch.md5), patch.size), patch.size, Hash::Md5(patch.md5)),
+            Base::new(entry.path.clone(), from.size, Hash::Md5(from.md5)),
+            entry.path.clone(),
+            extract::hpatchz_patcher(),
+        ));
+    }
+    selection
+}
+
+// ------------ Tests ------------
+
 #[cfg(test)]
-mod tests;
+mod tests {
+    use crate::backend::downloads::manifest::Source;
+
+    use super::*;
+
+    // ------------ Patch Updates Tests ------------
+
+    const BASE: &str = "https://cdn.example/PC_150";
+    const OLD: &str = "d51e240ea0935ae807a6e2bda01705c5";
+    const NEW: &str = "2fe7737c5ee0cb465dd214a07d59f372";
+    const PATCH: &str = "4b722df4bf5fd4f63b7407734dcabaa1";
+    const VOICE_OLD: &str = "e0320e641218a9ecc0fe33a9a0eecae2";
+    const VOICE_NEW: &str = "510045ff1a80daf344298da7c3ad2803";
+    const VOICE_PATCH: &str = "5566025e41106fc1c36557acf7145fde";
+
+    fn md5(text: &str) -> [u8; 16] {
+        let mut bytes = [0u8; 16];
+        hex::decode_to_slice(text, &mut bytes).unwrap();
+        bytes
+    }
+
+    fn entry(path: &str, md5_text: &str, size: u64) -> Entry {
+        Entry { path: path.into(), size, hash: Hash::Md5(md5(md5_text)), source: Source::Url("".into()), live: true }
+    }
+
+    fn recorded(path: &str, md5_text: &str, size: u64) -> RecordEntry {
+        RecordEntry { path: path.to_string(), size, hash: md5_text.to_string(), mtime: Some(1) }
+    }
+
+    fn sample() -> String {
+        format!(
+            r#"<?xml version="1.0" ?>
+<PatchList>
+	<Patch oldfile="{OLD}.1000" newfile="{NEW}.1100" patch="{PATCH}.100" v="caede9"/>
+	<Patch oldfile="{NEW}.1100" newfile="{OLD}.1000" patch="{PATCH}.900" v="caede9">
+		<Block index="0" start="0" size="900" md5="{PATCH}"/>
+	</Patch>
+	<Patch oldfile="broken" newfile="{NEW}.1100" patch="{PATCH}.1" v="x"/>
+	<Section resversion="0.104.4">
+		<Patch oldfile="{VOICE_OLD}.500" newfile="{VOICE_NEW}.600" patch="{VOICE_PATCH}.50" v="a19166"/>
+	</Section>
+	<Section resversion="0.103.4"/>
+</PatchList>"#
+        )
+    }
+
+    fn sections() -> Vec<(String, String)> {
+        vec![("0.104.4".into(), "pakchunk104".into()), ("0.103.4".into(), "pakchunk103".into())]
+    }
+
+    #[test]
+    fn the_patch_list_reads_patches_blocks_and_voice_sections() {
+        let diffs = parse_lastdiff(&sample());
+        assert_eq!(diffs.len(), 3, "the unreadable patch is dropped");
+        assert_eq!(diffs[0].old, Object { md5: md5(OLD), size: 1000 });
+        assert_eq!(diffs[0].new, Object { md5: md5(NEW), size: 1100 });
+        assert_eq!(diffs[0].patch, Object { md5: md5(PATCH), size: 100 });
+        assert_eq!(diffs[0].section, None);
+        assert_eq!(diffs[1].patch.size, 900);
+        assert_eq!(diffs[1].section, None, "blocks inside a patch do not open a section");
+        assert_eq!(diffs[2].section.as_deref(), Some("0.104.4"));
+        assert!(parse_lastdiff("not xml").is_empty());
+    }
+
+    #[test]
+    fn a_patch_is_used_when_the_recorded_file_is_its_old_object() {
+        let diffs = parse_lastdiff(&sample());
+        let files = [entry("Paks/a.pak", NEW, 1100), entry("Paks/b.pak", NEW, 1100), entry("Paks/c.pak", NEW, 1100)];
+        let record = [recorded("paks/A.pak", OLD, 1000), recorded("Paks/b.pak", OLD, 999), recorded("Paks/c.pak", NEW, 1100)];
+        let listed = files.iter().map(|e| ("baseTag", e));
+        let chosen = select(&diffs, &sections(), listed, &record, &[], BASE);
+        assert_eq!(chosen.deltas.len(), 1, "only the file whose recorded md5 and size match the old object");
+        let delta = &chosen.deltas[0];
+        assert_eq!(delta.outputs, vec![Box::<str>::from("Paks/a.pak")]);
+        assert_eq!(delta.bases, vec![Base::new("Paks/a.pak", 1000, Hash::Md5(md5(OLD)))]);
+        assert_eq!(delta.patch, Patch::whole(format!("{BASE}/Res/4/{PATCH}.100"), 100, Hash::Md5(md5(PATCH))));
+    }
+
+    #[test]
+    fn a_patch_over_sixty_percent_of_the_new_file_is_not_used() {
+        assert!(worth_it(60, 100));
+        assert!(!worth_it(61, 100));
+        assert!(worth_it(0, 0));
+        let diffs = parse_lastdiff(&sample());
+        let files = [entry("a.pak", OLD, 1000)];
+        let chosen = select(&diffs, &[], files.iter().map(|e| ("baseTag", e)), &[recorded("a.pak", NEW, 1100)], &[], BASE);
+        assert!(chosen.deltas.is_empty());
+        assert_eq!(chosen.too_big, 1);
+    }
+
+    #[test]
+    fn no_record_or_no_patch_list_gives_no_delta() {
+        let diffs = parse_lastdiff(&sample());
+        let files = [entry("a.pak", NEW, 1100)];
+        assert!(select(&diffs, &[], files.iter().map(|e| ("baseTag", e)), &[], &[], BASE).deltas.is_empty());
+        assert!(select(&[], &[], files.iter().map(|e| ("baseTag", e)), &[recorded("a.pak", OLD, 1000)], &[], BASE).deltas.is_empty());
+        let unhashed = [Entry { hash: Hash::None, ..entry("a.pak", NEW, 1100) }];
+        assert!(select(&diffs, &[], unhashed.iter().map(|e| ("baseTag", e)), &[recorded("a.pak", OLD, 1000)], &[], BASE).deltas.is_empty());
+    }
+
+    #[test]
+    fn voice_section_patches_apply_only_to_their_installed_voice_pack() {
+        let diffs = parse_lastdiff(&sample());
+        let voice = entry("TagPatchPaks/pakchunk104-Windows_0_P.pak", VOICE_NEW, 600);
+        let record = [recorded("TagPatchPaks/pakchunk104-Windows_0_P.pak", VOICE_OLD, 500)];
+        let run = |tag: &'static str, installed: &[String]| select(&diffs, &sections(), [(tag, &voice)], &record, installed, BASE).deltas.len();
+        assert_eq!(run("pakchunk104", &["baseTag".into(), "pakchunk104".into()]), 1);
+        assert_eq!(run("pakchunk104", &[]), 1, "a record without groups still matches by tag");
+        assert_eq!(run("pakchunk104", &["baseTag".into(), "pakchunk103".into()]), 0, "the pack is not installed");
+        assert_eq!(run("pakchunk103", &[]), 0, "the section belongs to another pack");
+        assert_eq!(run("baseTag", &[]), 0);
+        assert_eq!(select(&diffs, &[], [("pakchunk104", &voice)], &record, &[], BASE).deltas.len(), 0, "an unknown section is never used");
+    }
+
+    #[test]
+    fn a_patch_object_sits_beside_the_game_files() {
+        assert_eq!(object_url(BASE, PATCH, 67985333), format!("{BASE}/Res/4/{PATCH}.67985333"));
+        assert_eq!(object(&format!("{PATCH}.67985333")), Some(Object { md5: md5(PATCH), size: 67985333 }));
+        assert_eq!(object("nodot"), None);
+        assert_eq!(object(&format!("{PATCH}.x")), None);
+    }
+}
+
+#[cfg(test)]
+mod nte_tests {
+    use super::*;
+
+    // ------------ Neverness to Everness Tests ------------
+    // The resource list read into whole files, blocks written in place and pak ranges, update patches, the launcher
+    // feed, and branch redirects.
+
+    const BASE: &str = "https://cdn.example/publish_PC";
+    const MD5_A: &str = "0cc175b9c0f1b6a831c399e269772661";
+    const MD5_B: &str = "92eb5ffee6ae2fec3ad71c777531578f";
+
+    fn parsed(xml: &str) -> Vec<(String, Entry)> {
+        parse_reslist(xml, BASE).unwrap().items
+    }
+
+    #[test]
+    fn files_belong_to_the_group_they_are_listed_in_not_the_one_they_are_nested_in() {
+        let xml = format!(
+            r#"<ResList version="7">
+            <Res filename="Base/a.pak" filesize="1" md5="{MD5_A}"/>
+            <BaseVersion>
+                <Res filename="Base/b.pak" filesize="2" md5="{MD5_A}"/>
+            </BaseVersion>
+            <BaseVersion tag="baseTag">
+                <Res filename="Base/c.pak" filesize="3" md5="{MD5_A}"/>
+            </BaseVersion>
+            <BaseVersion tag="pakchunk102">
+                <Res filename="Voice/en.pak" filesize="4" md5="{MD5_A}"/>
+                <BaseVersion>
+                    <Res filename="Voice/en2.pak" filesize="5" md5="{MD5_A}"/>
+                </BaseVersion>
+            </BaseVersion>
+        </ResList>"#
+        );
+        let list = parse_reslist(&xml, BASE).unwrap();
+        let tagged: Vec<(&str, &str)> = list.items.iter().map(|(tag, e)| (&*e.path, tag.as_str())).collect();
+        assert_eq!(
+            tagged,
+            vec![
+                ("Base/a.pak", BASE_TAG),
+                ("Base/b.pak", BASE_TAG),
+                ("Base/c.pak", BASE_TAG),
+                ("Voice/en.pak", "pakchunk102"),
+                ("Voice/en2.pak", "pakchunk102"),
+            ]
+        );
+        assert_eq!(list.tag_totals(), vec![(BASE_TAG.to_string(), 6, 3), ("pakchunk102".to_string(), 9, 2)]);
+
+        let picks = |picked: Option<&[String]>| manifest_of("7".into(), vec![], &list, vec![], picked);
+        let all = picks(None);
+        assert_eq!(
+            (all.entries.len(), all.groups.as_slice()),
+            (5, &[BASE_TAG.to_string(), "pakchunk102".to_string()][..])
+        );
+        let base_only = picks(Some(&[]));
+        assert_eq!((base_only.entries.len(), base_only.groups.as_slice()), (3, &[BASE_TAG.to_string()][..]));
+    }
+
+    #[test]
+    fn an_update_patches_recorded_files_of_the_packs_it_keeps() {
+        let xml = format!(
+            r#"<ResList version="2">
+            <Res filename="a.pak" filesize="10" md5="{MD5_B}"/>
+            <BaseVersion version="0.102.4" tag="pakchunk102">
+                <Res filename="v.pak" filesize="10" md5="{MD5_B}"/>
+            </BaseVersion>
+        </ResList>"#
+        );
+        let mut list = parse_reslist(&xml, BASE).unwrap();
+        assert_eq!(list.sections, vec![("0.102.4".to_string(), "pakchunk102".to_string())]);
+        list.diffs = super::parse_lastdiff(&format!(
+            r#"<PatchList><Patch oldfile="{MD5_A}.8" newfile="{MD5_B}.10" patch="{MD5_A}.2"/>
+            <Section resversion="0.102.4"><Patch oldfile="{MD5_A}.9" newfile="{MD5_B}.10" patch="{MD5_B}.3"/></Section></PatchList>"#
+        ));
+        let record: Record = serde_json::from_value(json!({
+            "format": "test", "version": "1", "groups": [BASE_TAG, "pakchunk102"],
+            "files": [{ "path": "a.pak", "size": 8, "hash": MD5_A }, { "path": "v.pak", "size": 9, "hash": MD5_A }]
+        }))
+        .unwrap();
+        let outputs = |picked: Option<&[String]>| {
+            let manifest = manifest_of("2".into(), vec![], &list, vec![], picked);
+            update_patches(&list, &manifest, &record, BASE).into_iter().flat_map(|d| d.outputs).collect::<Vec<_>>()
+        };
+        assert_eq!(outputs(None), vec![Box::<str>::from("a.pak"), "v.pak".into()]);
+        assert_eq!(outputs(Some(&[])), vec![Box::<str>::from("a.pak")], "a pack the update drops gets no patch");
+        assert!(update_patches(&list, &manifest_of("2".into(), vec![], &list, vec![], None), &Record::default(), BASE)
+            .is_empty());
+    }
+
+    #[test]
+    fn a_list_becomes_whole_files_blocks_written_in_place_and_ranges_of_a_pak() {
+        let xml = format!(
+            r#"<ResList version="1">
+            <Res filename="whole.bin" filesize="10" md5="{MD5_A}"/>
+            <Res filename="empty.bin" filesize="0" md5="{MD5_A}"/>
+            <Res filename="blocks.pak" filesize="10" md5="{MD5_A}">
+                <Block start="5" size="5" md5="{MD5_B}"/>
+                <Block start="0" size="5" md5="{MD5_A}"/>
+            </Res>
+            <Res filename="gap.pak" filesize="10" md5="{MD5_A}">
+                <Block start="0" size="5" md5="{MD5_A}"/>
+            </Res>
+            <Pak md5="{MD5_B}" filesize="1000">
+                <Entry name="\Content\x.uasset" offset="40" size="7" md5="{MD5_A}"/>
+            </Pak>
+        </ResList>"#
+        );
+        let sources: Vec<Source> = parsed(&xml).into_iter().map(|(_, e)| e.source).collect();
+        let whole = format!("{BASE}/Res/0/{MD5_A}.10");
+        assert_eq!(sources[0], Source::Url(whole.clone().into()));
+        assert!(matches!(&sources[1], Source::Segments { parts, .. } if parts.is_empty()));
+        match &sources[2] {
+            Source::Segments { object, parts } => {
+                assert_eq!(**object, *whole);
+                assert_eq!(
+                    parts.iter().map(|p| (p.src, p.dst, p.size)).collect::<Vec<_>>(),
+                    vec![(0, 0, 5), (5, 5, 5)]
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(sources[3], Source::Url(whole.into()), "blocks that leave a gap fall back to the whole file");
+        let Source::Segments { object, parts } = &sources[4] else { panic!() };
+        assert_eq!(**object, *format!("{BASE}/Res/9/{MD5_B}.1000"));
+        assert_eq!((parts[0].src, parts[0].dst, parts[0].size), (40, 0, 7));
+        assert_eq!(&*parsed(&xml)[4].1.path, "Content/x.uasset");
+    }
+
+    #[test]
+    fn the_launcher_feed_lists_one_zip_per_runtime_file() {
+        let xml = format!(
+            r#"<Manifest><Url BaseUrl="https://dl.example/launcher/"/><ProductVersion Version="2.1"/>
+            <File Path="bin\cef.dll" Size="9" Checksum="{MD5_A}" ZipSize="4" ZipChecksum="{MD5_B}"/>
+            <File Path="qml/Flat/plugins.qmltypes" Size="0" Checksum="{MD5_A}" ZipSize="158" ZipChecksum="{MD5_B}"/></Manifest>"#
+        );
+        let files = parse_launcher_manifest(&xml).unwrap();
+        assert_eq!(&*files[0].path, "NTEGlobal/bin/cef.dll");
+        assert_eq!(files[0].url(), "https://dl.example/launcher/2.1/bin/cef.dll.zip");
+        assert_eq!((files[0].size, files[0].fetch_size()), (9, 4));
+        assert_eq!(files[0].hash, Hash::Md5(md5_bytes(MD5_A, "test").unwrap()));
+        assert_eq!(files[1].hash, Hash::None, "an empty runtime file is checked by size, its listed checksum is wrong");
+        assert!(parse_launcher_manifest("<Manifest/>").is_err());
+    }
+
+    #[test]
+    fn a_pinned_container_still_decodes() {
+        let raw = hex::decode(
+            "50617463686572584d4c300017000000f396f7631f828281094c269cf67fd3ee745c86fb8d0e846fcf1e681eca909320",
+        )
+        .unwrap();
+        assert_eq!(decode_container(&raw, &[0x11; 16]).unwrap(), b"<ResourceList kat='1'/>".to_vec());
+        assert!(decode_container(&raw, &[0x12; 16]).is_err());
+    }
+
+    fn encoded(json: &str) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(json)
+    }
+
+    #[test]
+    fn an_old_branch_points_at_the_one_now_published() {
+        let config = encoded(
+            r#"{"appVersion":"0.0","gameResUrl":["https://ntecdn1.perfectworld.com/clientRes","https://ntecdn2.perfectworld.com/clientRes/"],"branchName":"PC_140","appId":"3000001"}"#,
+        );
+        let xml = format!(
+            "<config><ResVersion>1.3.10</ResVersion><ResConfig>{config}</ResConfig><Extra><listHash>{MD5_A}</listHash></Extra></config>"
+        );
+        let feed = parse_config(&xml);
+        assert_eq!(feed.res_version.as_deref(), Some("1.3.10"));
+        assert_eq!(feed.list_hash.as_deref(), Some(MD5_A));
+        assert_eq!(
+            feed.redirect,
+            Some(Redirect {
+                branch: "PC_140".into(),
+                roots: vec![
+                    "https://ntecdn1.perfectworld.com/clientRes".into(),
+                    "https://ntecdn2.perfectworld.com/clientRes".into()
+                ],
+            })
+        );
+        assert_eq!(
+            bases_of(&feed.redirect.unwrap().roots, "PC_140"),
+            vec![
+                "https://ntecdn1.perfectworld.com/clientRes/PC_140".to_string(),
+                "https://ntecdn2.perfectworld.com/clientRes/PC_140".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn the_published_branch_has_no_redirect_and_bad_ones_are_ignored() {
+        let feed = parse_config(&format!(
+            "<config><ResVersion>1.4.5</ResVersion><listHash>{MD5_B}</listHash><diffHash>{MD5_A}</diffHash></config>"
+        ));
+        assert_eq!(
+            feed,
+            Feed {
+                res_version: Some("1.4.5".into()),
+                list_hash: Some(MD5_B.into()),
+                diff_hash: Some(MD5_A.into()),
+                redirect: None
+            }
+        );
+        for json in [
+            r#"{"branchName":"../../etc"}"#,
+            r#"{"branchName":""}"#,
+            r#"{"gameResUrl":["https://x.example"]}"#,
+        ] {
+            assert_eq!(parse_redirect(&encoded(json)), None, "{json}");
+        }
+        assert_eq!(parse_redirect("not base64!"), None);
+        let insecure =
+            parse_redirect(&encoded(r#"{"branchName":"PC_150","gameResUrl":["http://x.example/clientRes"]}"#)).unwrap();
+        assert!(insecure.roots.is_empty(), "only https roots are taken");
+        assert_eq!(
+            parse_config("<config/>"),
+            Feed { res_version: None, list_hash: None, diff_hash: None, redirect: None }
+        );
+    }
+
+    #[tokio::test]
+    async fn an_entry_without_a_launcher_feed_installs_the_game_alone() {
+        let china = crate::backend::library::game_profiles::profile("nte-cn");
+        assert_eq!(fetch_launcher(china).await, Ok(Vec::new()));
+        assert_eq!(app_id(china), "1289");
+        assert_eq!(&crypto_key(china)[..13], b"1289@Patcher0");
+    }
+}

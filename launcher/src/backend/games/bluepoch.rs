@@ -1,6 +1,7 @@
 // ------------ Reverse: 1999 (Bluepoch) ------------
 // Talks to the Bluepoch servers for Reverse: 1999: latest version, packages, news and activity requests.
 // Holds its install, diff clean-up and repair. Replies may come scrambled or gzipped, and backup hosts take over.
+
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -12,16 +13,16 @@ use parking_lot::Mutex;
 use peebify_transfer::Sealed;
 use serde_json::{json, Value};
 
-use crate::backend::downloads::engine::{self, archive_space, package_preview, JobCore, Preview};
+use crate::backend::downloads::engine::{self, archive_space, JobCore};
+use crate::backend::downloads::install::{package_preview, Preview};
 use crate::backend::downloads::manifest::{
     origin_of, Before, Container, Cx, Entry, Hash, Leftover, Leftovers, Manifest, Policy, Publisher,
 };
 use crate::backend::downloads::queue::Phase;
-use crate::backend::library::game_manager::local_game_version_at;
 use crate::backend::library::game_profiles;
+use crate::backend::library::launch::local_game_version_at;
 use crate::backend::system::fs_util::{manifest_key, md5_hex, safe_join, same_version};
-use crate::backend::system::host;
-use crate::backend::system::http;
+use crate::backend::system::{host, http};
 
 pub const VERSION_FILE: &str = "reverse1999_version.ini";
 
@@ -95,24 +96,9 @@ pub struct ApiConfig {
     lang: String,
 }
 
-// Returns the non-empty strings of a profile list, or an empty list when the key is missing.
-fn string_list(profile: &Value, key: &str) -> Vec<String> {
-    profile
-        .get(key)
-        .and_then(Value::as_array)
-        .map(|list| {
-            list.iter()
-                .filter_map(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 // Reads the API hosts and request settings from the profile, erroring when hosts or id are missing.
 pub fn api_config(profile: &Value) -> Result<ApiConfig, String> {
-    let hot_update = string_list(profile, "bpHotUpdateUrls");
+    let hot_update = game_profiles::endpoint_list(profile, "bpHotUpdateUrls");
     if hot_update.is_empty() {
         return Err("profile is missing 'bpHotUpdateUrls' for the Bluepoch API".to_string());
     }
@@ -125,7 +111,7 @@ pub fn api_config(profile: &Value) -> Result<ApiConfig, String> {
 
     Ok(ApiConfig {
         hot_update,
-        activity: string_list(profile, "bpActivityUrls"),
+        activity: game_profiles::endpoint_list(profile, "bpActivityUrls"),
         game_id,
         channel_id: setting(profile, "bpChannelId", Value::as_i64)?,
         sub_channel_id: setting(profile, "bpSubChannelId", Value::as_str)?.to_string(),
@@ -294,11 +280,11 @@ pub struct Package {
 // Reads the size, checksum and unpacked size from a package URL's file name, or None if missing.
 fn parse_package(url: &str) -> Option<(Entry, u64)> {
     let name = url.rsplit('/').next()?;
-    if name.is_empty() || name.contains('\\') {
+    if name.trim().is_empty() || name.contains('\\') {
         return None;
     }
     let stem = name.strip_suffix(".7z").unwrap_or(name);
-    let parts: Vec<&str> = stem.split('_').collect();
+    let parts: Vec<&str> = stem.split('_').map(str::trim).collect();
     let field = |key: &str| -> Option<&str> {
         parts
             .iter()
@@ -313,7 +299,7 @@ fn parse_package(url: &str) -> Option<(Entry, u64)> {
         return None;
     }
     let origin = field("origin").and_then(|v| v.parse().ok()).unwrap_or(0);
-    Some((Entry::new(name, size, Hash::parse(md5), url), origin))
+    Some((Entry::new(name, size, Hash::parse(md5), url.replace(' ', "%20")), origin))
 }
 
 // Builds the package from a reply's package URLs, or None when none can be read.
@@ -663,7 +649,7 @@ fn staging_leftovers(dir: &Path, exe: &str) -> Vec<Box<str>> {
 fn game_running(process: &str) -> bool {
     let name = process.to_lowercase();
     name.is_empty()
-        || crate::backend::system::process_utils::snapshot_processes()
+        || crate::backend::system::process::snapshot_processes()
             .is_none_or(|list| list.iter().any(|(running, _)| *running == name))
 }
 
@@ -731,9 +717,13 @@ fn clear_staging(install_path: &Path, executable_name: &str) -> u64 {
     cleared
 }
 
+// ------------ Tests ------------
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------ Reverse: 1999 (Bluepoch) Tests ------------
 
     #[test]
     fn host_rotation_starts_at_the_remembered_host_and_wraps() {
@@ -791,6 +781,19 @@ mod tests {
             assert_eq!(decode_payload(&body).unwrap()["data"]["v"], "2.1");
         }
         assert!(decode_payload(b"not json").is_err());
+    }
+
+    #[test]
+    fn a_package_name_with_a_space_in_it_still_reads() {
+        let url = "https://re-1999-kr.17996cdn.net/pc/pc4/ob-3.6.6/update-3.6.5/\
+                   11514_3.6.5_patch_11514_3.6.5_90001_38615_total_276964338_origin_276964338 \
+                   _size_95009604_md5_7103581dadf50c0c485e032d4fe3fc64_0.zip";
+        let (part, origin) = parse_package(url).unwrap();
+        assert_eq!((part.size, origin), (95_009_604, 276_964_338));
+        assert_eq!(part.hash.expected(), "7103581dadf50c0c485e032d4fe3fc64");
+        assert!(part.path.ends_with("origin_276964338 _size_95009604_md5_7103581dadf50c0c485e032d4fe3fc64_0.zip"));
+        assert!(part.url().contains("origin_276964338%20_size_"), "the space is sent escaped");
+        assert!(parse_package("https://cdn.example/game/ ").is_none());
     }
 
     #[test]

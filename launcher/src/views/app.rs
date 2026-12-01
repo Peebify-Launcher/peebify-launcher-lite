@@ -5,43 +5,32 @@
 use std::time::{Duration, Instant};
 
 use peebify_ui::event::{Event, Hit, Input};
+use peebify_ui::image::ImageLook;
+use peebify_ui::layer::{self, Dismiss};
 use peebify_ui::look::{Align, Clip, Content, Corners, Dim, Direction, Edges, Position, Style};
 use peebify_ui::scene::{NodeId, Property, Scene};
 use peebify_ui::stage::Stage;
 use peebify_ui::thread::Ui;
 use peebify_ui::window::WindowId;
-use peebify_ui::image::ImageLook;
-use peebify_ui::layer::{self, Dismiss};
 use peebify_ui::{image, motion};
 use serde_json::Value;
 
-use super::components::downloads_page::DownloadsPage;
-use super::components::gallery::captures_tab::CapturesTab;
-use super::components::home::home::Home;
-use super::components::layout::banners::{self, Banners};
-use super::components::layout::error_boundary::{report, PageError, PageErrorOut};
-use super::components::layout::first_run_setup::{self, FirstRunSetup};
-use super::components::layout::notification_panel::{self, NotificationPanel};
-use super::components::layout::sidebar::{self, Sidebar};
-use super::components::layout::toast_layer::{self, ToastLayer};
-use super::components::layout::wallpaper_layer::{self, Reveal, WallpaperLayer};
-use super::components::layout::window_controls::{self, WindowControls};
-use super::components::mods::mods_page::ModsPage;
-use super::components::playtime_page::PlaytimePage;
-use super::components::settings::settings_page::SettingsPage;
-use super::components::ui::modal::{self, ModalRoot};
-use super::data::games::GameId;
-use super::lib::motion::{fade, PAGE_DISSOLVE};
-use super::lib::scale_transition::{frame_style, Phase, ScaleTransition};
-use super::lib::{app_events, hooks, page_preload};
-use super::overlay::overlay_app::{self, OverlayApp};
-use super::store::notifications_store::Notifications;
-use super::store::ui_store::{self, seen, View};
-use super::store::{
-    customization_store, downloads_store, launcher_update_store, library_store, mods_store, playtime_store,
-    remote_content_store, settings_store, Changed, Stores,
+use crate::views::assets::{fade, frame_style, Phase, ScaleTransition, PAGE_DISSOLVE};
+use crate::views::data::GameId;
+use crate::views::downloads::DownloadsPage;
+use crate::views::gallery::CapturesTab;
+use crate::views::home::Home;
+use crate::views::layout::{
+    self, report, Banners, FirstRunSetup, NotificationPanel, PageError, PageErrorOut, Reveal, Sidebar, ToastLayer,
+    WallpaperLayer, WindowControls,
 };
-use super::theme::{self, Recipe, RADIUS_UI, Z_PANEL, Z_TOAST};
+use crate::views::mods::ModsPage;
+use crate::views::overlay::{self, OverlayApp};
+use crate::views::playtime::PlaytimePage;
+use crate::views::settings::SettingsPage;
+use crate::views::store::{self, seen, Changed, Notifications, Stores, View};
+use crate::views::widgets::{self, ModalRoot};
+use crate::views::{actions, events, text, Recipe, RADIUS_UI, Z_PANEL, Z_TOAST};
 
 const SHEET_IN: u32 = 140;
 const SHEET_OUT: u32 = 100;
@@ -246,7 +235,7 @@ pub struct Shell {
 
 // Returns the glass look of the sheet behind every page but Home.
 fn sheet_look() -> Content {
-    Content::Glass(theme::glass(Recipe::Sheet))
+    Content::Glass(super::glass(Recipe::Sheet))
 }
 
 // Puts a live copy of the wallpaper and the old sheet behind a page that is dissolving.
@@ -307,7 +296,7 @@ impl Shell {
                 grow: 1.0,
                 min: (Dim::Px(0.0), Dim::Auto),
                 align_self: Some(Align::Stretch),
-                ..crate::views::components::ui::flow()
+                ..crate::views::widgets::flow()
             },
         );
         let sheets = scene.add(main, Content::Group);
@@ -382,11 +371,11 @@ impl Shell {
 
     // Lets each part of the shell redraw what the turn changed, and follows the view, setup and window size.
     fn update(&mut self, cx: &mut Cx, changed: Changed) {
-        if changed.meets(wallpaper_layer::reads()) {
+        if changed.meets(layout::wallpaper_reads()) {
             let focused = self.focused;
             self.wallpaper.update(cx, focused);
         }
-        if changed.meets(sidebar::reads()) {
+        if changed.meets(layout::sidebar_reads()) {
             if let Some(sidebar) = self.sidebar.as_mut() {
                 sidebar.update(cx);
             }
@@ -405,7 +394,7 @@ impl Shell {
         if cx.stores.library.hydrated {
             self.reveal.settled();
         }
-        if let Some(setup) = self.first_run.as_mut().filter(|_| changed.meets(first_run_setup::reads())) {
+        if let Some(setup) = self.first_run.as_mut().filter(|_| changed.meets(layout::first_run_reads())) {
             setup.update(cx, changed);
         }
         let maximized = cx.stores.ui.maximized;
@@ -418,27 +407,27 @@ impl Shell {
         if cx.stores.ui.active_game != self.game {
             self.game = cx.stores.ui.active_game;
             let game = self.game;
-            page_preload::game_changed(cx, game);
+            actions::game_changed(cx, game);
         }
-        page_preload::appearance_changed(cx, changed);
-        page_preload::resume(cx, changed);
-        if changed.meets(window_controls::reads()) {
+        actions::appearance_changed(cx, changed);
+        actions::resume(cx, changed);
+        if changed.meets(layout::chrome_reads()) {
             if let Some(controls) = self.controls.as_mut() {
                 controls.update(cx);
             }
         }
-        if changed.meets(banners::reads()) {
+        if changed.meets(layout::banners_reads()) {
             self.banners.update(cx);
         }
-        if changed.meets(toast_layer::reads()) {
+        if changed.meets(layout::notifications_reads()) {
             let bell = self.bell(cx);
             self.toasts.update(cx, bell);
         }
-        if changed.meets(notification_panel::reads()) {
+        if changed.meets(layout::panel_reads()) {
             let controls = self.controls_node();
             self.panel.update(cx, controls);
         }
-        if changed.meets(modal::reads()) {
+        if changed.meets(widgets::reads()) {
             self.modal_root.update(cx);
         }
     }
@@ -523,7 +512,7 @@ impl Shell {
             (false, Some(setup)) => self.leave_setup(cx, setup),
             (_, kept) => self.first_run = kept,
         }
-        window_controls::set_caption(cx, open);
+        layout::set_caption(cx, open);
     }
 
     // Fades first-run setup out and removes it when its timer fires, removing any earlier one at once.
@@ -551,7 +540,7 @@ impl Shell {
         }
         if power_save != self.power_save {
             self.power_save = power_save;
-            hooks::set_now_suspended(cx.ui, power_save);
+            text::set_now_suspended(cx.ui, power_save);
         }
         image::rest(cx.ui, power_save || !seen(&cx.stores.ui, self.focused));
     }
@@ -632,7 +621,7 @@ impl Shell {
         };
         let view = frame.view;
         match out {
-            PageErrorOut::Home => ui_store::set_view(cx, View::Home),
+            PageErrorOut::Home => store::set_view(cx, View::Home),
             PageErrorOut::Retry => self.replant(cx, view),
             PageErrorOut::Reload => {
                 read_stores(cx);
@@ -660,13 +649,13 @@ impl Shell {
         if let Some(scene) = cx.scene() {
             layer::viewport_moved(scene, None);
         }
-        window_controls::set_caption(cx, self.setup_open);
+        layout::set_caption(cx, self.setup_open);
     }
 
     // Records whether the main window is focused and lets the wallpaper follow it.
     fn activated(&mut self, cx: &mut Cx, on: bool) {
         self.focused = on;
-        ui_store::set_focused(cx.stores, on);
+        store::set_focused(cx.stores, on);
         self.wallpaper.update(cx, on);
     }
 }
@@ -702,11 +691,19 @@ pub fn modal_root(screens: &mut Screens) -> Option<&mut ModalRoot> {
     screens.shell.as_mut().map(|shell| &mut shell.modal_root)
 }
 
+// Returns the settings page while it is the shown page, or nothing.
+pub fn settings_page(screens: &mut Screens) -> Option<&mut SettingsPage> {
+    match screens.shell.as_mut()?.page.as_mut()?.page.as_mut()? {
+        Page::Settings(page) => Some(page),
+        _ => None,
+    }
+}
+
 impl Screens {
     // Hands an event to the shell and the overlay app and tells whether either took it.
     pub fn event(&mut self, cx: &mut Cx<'_>, event: &Event) -> bool {
         let took = self.shell.as_mut().is_some_and(|shell| shell.event(cx, event));
-        overlay_app::event(&mut self.overlay, cx, event) || took
+        overlay::event(&mut self.overlay, cx, event) || took
     }
 
     // Lets the shell and the overlay app redraw what the turn changed.
@@ -780,18 +777,18 @@ pub struct Windows {
 
 // Reads the settings, customisation, content, playtime, mods, library, window and update stores.
 fn read_stores(cx: &mut Cx) {
-    settings_store::hydrate(cx);
-    customization_store::hydrate(cx, |_, _| {});
-    remote_content_store::hydrate_media(cx, |_, _| {});
-    remote_content_store::hydrate_links(cx);
-    playtime_store::hydrate(cx);
-    mods_store::hydrate_master_enabled(cx);
-    library_store::hydrate(cx);
-    ui_store::hydrate_app_info(cx);
-    ui_store::hydrate_active_game(cx);
-    ui_store::hydrate_online(cx);
-    ui_store::hydrate_maximized(cx);
-    launcher_update_store::hydrate(cx, |cx, _| launcher_update_store::try_auto_update(cx));
+    store::hydrate_settings(cx);
+    store::hydrate_customization(cx, |_, _| {});
+    store::hydrate_media(cx, |_, _| {});
+    store::hydrate_links(cx);
+    store::hydrate_playtime(cx);
+    store::hydrate_master_enabled(cx);
+    store::hydrate(cx);
+    store::hydrate_app_info(cx);
+    store::hydrate_active_game(cx);
+    store::hydrate_online(cx);
+    store::hydrate_maximized(cx);
+    store::hydrate_update(cx, |cx, _| store::try_auto_update(cx));
 }
 
 // Runs the main window's first turn, reading the stores, planting the shell and sending the boot event.
@@ -801,7 +798,7 @@ pub fn boot(cx: &mut Cx, screens: &mut Screens) {
     cx.stores.downloads.restore();
     read_stores(cx);
     screens.shell = Shell::plant(cx);
-    app_events::route(cx, screens, "views-started", &Value::Null);
+    events::route(cx, screens, "views-started", &Value::Null);
 }
 
 // ------------ The Turn ------------
@@ -817,10 +814,10 @@ struct Turn {
 fn react(cx: &mut Cx, screens: &mut Screens) {
     let changed = cx.stores.changed;
     if changed.meets(Changed::QUEUE) {
-        downloads_store::sync_sampler(cx);
+        store::sync_sampler(cx);
     }
     if changed.meets(Changed::GAMES | Changed::UI) {
-        playtime_store::sync_live(cx);
+        store::sync_live(cx);
     }
     if changed.meets(Changed::UI | Changed::GAMES) {
         if let Some(shell) = screens.shell.as_mut() {
@@ -910,12 +907,14 @@ fn turn(ui: &mut Ui, window: WindowId, own: bool, f: impl FnOnce(&mut Cx<'_>, &m
 }
 
 // ------------ Tests ------------
-// Timer ids count up from 1 and skip 0; a window's clip and first run follow the stores; only the drawer's screens
-// hold notifications of their own.
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------ App Tests ------------
+    // Timer ids count up from 1 and skip 0; a window's clip and first run follow the stores; only the drawer's screens
+    // hold notifications of their own.
 
     #[test]
     fn timer_ids_start_at_one_and_never_give_zero() {

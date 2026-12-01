@@ -20,11 +20,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     PM_REMOVE, QS_ALLINPUT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
+use crate::backend::now_ms;
+use crate::backend::overlay::{hud, FEEDBACK_HOLD_MS};
 use crate::backend::system::host::{self, App};
-use crate::backend::system::{native, platform};
-use super::FEEDBACK_HOLD_MS;
-use super::super::now_ms;
-use super::{hud, hud_rules};
+use crate::backend::system::platform;
 
 pub(crate) const DRAWER_LABEL: &str = "overlay";
 
@@ -281,7 +280,7 @@ fn install_feedback_listeners(app: &App) {
         let host = app.clone();
         app.subscribe(move |event| {
             let wanted = FEEDBACK_EVENTS.iter().find(|name| **name == event.name);
-            if let Some(name) = wanted.filter(|name| hud_rules::decode(name, event.payload).is_some()) {
+            if let Some(name) = wanted.filter(|name| hud::decode(name, event.payload).is_some()) {
                 note_capture_feedback(name, &event.payload.to_string());
                 ensure_hud(&host);
                 hud::feedback(&host, name, event.payload);
@@ -340,7 +339,7 @@ fn is_covered_by(ours: HWND, game: HWND) -> bool {
 pub(super) fn focus_game() {
     let Some(hwnd) = game_hwnd() else { return };
     let raw = hwnd as isize;
-    native::post(move |_| {
+    host::post(move |_| {
         if unsafe { SetForegroundWindow(raw as HWND) } == 0 {
             log::debug!("overlay: the game did not take the foreground back");
         }
@@ -353,7 +352,7 @@ pub(super) fn activate_drawer() {
         log::warn!("overlay: no drawer handle yet, cannot give it the foreground");
         return;
     }
-    native::post(crate::views::overlay::activate);
+    host::post(crate::views::overlay::activate);
     hud_above_drawer();
 }
 
@@ -460,12 +459,12 @@ fn wake_tracker() {
 pub(super) fn create_windows(app: &App, rect: Rect) -> Result<(), String> {
     install_feedback_listeners(app);
     HOST.get_or_init(|| app.clone());
-    if !native::up() {
+    if !host::up() {
         return Err("the overlay window could not be created because the native UI thread is not running".into());
     }
     DRAWER_WANTED.store(true, Ordering::SeqCst);
     let at = px(rect);
-    native::post(move |ui| crate::views::overlay::open(ui, at));
+    host::post(move |ui| crate::views::overlay::open(ui, at));
     if composed() && !HUD_OPEN.swap(true, Ordering::SeqCst) {
         hud::open(app, rect);
     }
@@ -492,7 +491,7 @@ pub(super) fn destroy_windows() {
     DRAWER_WANTED.store(false, Ordering::SeqCst);
     DRAWER_HWND.store(0, Ordering::Relaxed);
     HUD_HWND.store(0, Ordering::Relaxed);
-    native::post(crate::views::overlay::close);
+    host::post(crate::views::overlay::close);
     if hud_open {
         hud::close();
     }
@@ -534,12 +533,12 @@ pub(super) fn drawer_window_exists() -> bool {
 
 // Shows the drawer window.
 pub(super) fn show_drawer_window() {
-    native::post(crate::views::overlay::show);
+    host::post(crate::views::overlay::show);
 }
 
 // Hides the drawer window.
 pub(super) fn hide_drawer_window() {
-    native::post(crate::views::overlay::hide);
+    host::post(crate::views::overlay::hide);
 }
 
 // Starts tracking a game window on its own thread, ending any earlier tracking first.
@@ -815,7 +814,7 @@ fn reconcile(
         let rect = Some(*last_rect).filter(|rect| *rect != Rect::default());
         hud::place(rect, Some(hud_wanted), false);
         let at = rect.map(px);
-        native::post(move |ui| {
+        host::post(move |ui| {
             crate::views::overlay::place(ui, at, Some(drawer_wanted), Some(drawer_wanted));
         });
         if drawer_wanted {
@@ -834,7 +833,7 @@ fn reconcile(
             .map(|hwnd| *hwnd as isize)
             .collect();
         if !covered.is_empty() {
-            native::post(move |_| {
+            host::post(move |_| {
                 for raw in covered {
                     set_topmost(raw as HWND, true);
                 }
@@ -877,7 +876,7 @@ fn follow_client_rect(game_hwnd: HWND, last_rect: &mut Rect) {
             *last_rect = rect;
             hud::place(Some(rect), None, false);
             let at = px(rect);
-            native::post(move |ui| crate::views::overlay::place(ui, Some(at), None, None));
+            host::post(move |ui| crate::views::overlay::place(ui, Some(at), None, None));
         }
     }
 }
@@ -922,4 +921,3 @@ pub(in crate::backend) fn hud_ready(hwnd: isize) {
 pub(in crate::backend) fn hud_failed() {
     log::error!("overlay: the native readout window could not be opened, so this session has no readout");
 }
-

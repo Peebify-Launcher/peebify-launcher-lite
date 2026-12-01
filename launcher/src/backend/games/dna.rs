@@ -1,43 +1,39 @@
 // ------------ Duet Night Abyss ------------
 // Duet Night Abyss on Pan Studio's CDN: one HDiffPatch archive per build, full or diff, applied by hpatchz.
 // Holds its publisher, the per-build Hash.json file lists for repair and clean-up, its install preview and news.
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use peebify_transfer::part::with_suffix;
 use peebify_transfer::Sealed;
+use peebify_transfer::part::with_suffix;
 use serde_json::{json, Value};
 
-use crate::backend::downloads::engine::{package_preview, JobCore, JobKind, Preview};
+use crate::backend::downloads::engine::{JobCore, JobKind};
 use crate::backend::downloads::extract::{run_hpatchz, Extracted, VERIFIED_SUFFIX};
+use crate::backend::downloads::install::{package_preview, Preview};
 use crate::backend::downloads::manifest::{
     json_u64, Before, Container, Cx, Entry, Hash, Leftover, Leftovers, Manifest, Policy, Publisher, Unpacked, Unpacker,
 };
 use crate::backend::downloads::validator::{self, Triage};
-use crate::backend::library::game_manager::local_game_version_at;
 use crate::backend::library::game_profiles::{self, profile_str};
+use crate::backend::library::launch::local_game_version_at;
 use crate::backend::library::news::{article, as_i64, as_str, envelope, local_month_day, slide, MAX_ITEMS, MAX_SLIDES};
-use crate::backend::system::fs_util;
-use crate::backend::system::host;
-use crate::backend::system::http;
+use crate::backend::system::{fs_util, host, http};
 
 pub const VERSION_FILE: &str = "GameVersion.json";
 pub const PATCH_DIR: &str = "PeebifyPatch";
 pub const HPATCHZ: &str = "hpatchz.exe";
 
-// Returns the profile's CDN mirrors without trailing slashes, keeping only https ones.
+// Returns the profile's CDN mirrors, or the server's override for them, without trailing slashes, keeping https ones.
 pub fn cdns(profile: &Value) -> Vec<String> {
-    profile
-        .get("dnaCdns")
-        .and_then(Value::as_array)
+    game_profiles::endpoint_list(profile, "dnaCdns")
         .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(|cdn| cdn.trim().trim_end_matches('/').to_string())
+        .map(|cdn| cdn.trim_end_matches('/').to_string())
         .filter(|cdn| cdn.starts_with("https://"))
         .collect()
 }
@@ -738,10 +734,15 @@ pub async fn get_news(profile: &Value) -> Result<Value, String> {
     Ok(envelope(notices, news, slides))
 }
 
+// ------------ Tests ------------
+
 #[cfg(test)]
 mod tests {
-    use super::*;
     use serde_json::json;
+
+    use super::*;
+
+    // ------------ Duet Night Abyss Tests ------------
 
     fn build() -> Build {
         Build { latest: 16001, number: "1.6".into(), min_supported: 15001 }

@@ -5,8 +5,9 @@
 use std::ffi::c_void;
 use std::time::Instant;
 
-use windows::core::{Error, Interface, Result, HRESULT};
 use windows::System::DispatcherQueueController;
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::{CompositionBorderMode, Compositor, ContainerVisual};
 use windows::Win32::Foundation::{COLORREF, ERROR_PROC_NOT_FOUND, E_POINTER, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
@@ -22,14 +23,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MOVE, WM_SETICON, WM_SIZE, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
-use windows::UI::Composition::Desktop::DesktopWindowTarget;
-use windows::UI::Composition::{CompositionBorderMode, Compositor, ContainerVisual};
+use windows::core::{Error, Interface, Result, HRESULT};
 
-use crate::access;
 use crate::event::Event;
 use crate::thread::{find_function, Message, Ui};
 use crate::window::{self, Answers, Spec, WindowId};
-use crate::Px;
+use crate::{access, Px};
 
 // ------------ The Overlay's Recipe ------------
 // The one place that says what kind of window the click-through overlay is: its class, its extended styles and the
@@ -474,8 +473,6 @@ fn apply(ui: &mut Ui, window: WindowId, order: Move) {
 }
 
 // ------------ Tests ------------
-// The placement calls and the retry as plain values, then a real overlay on a real UI thread that is opened, placed
-// and closed without ever being shown.
 
 #[cfg(test)]
 mod tests {
@@ -487,9 +484,14 @@ mod tests {
         HTTRANSPARENT, MA_NOACTIVATE, WM_GETDPISCALEDSIZE, WM_MOUSEACTIVATE, WM_NCHITTEST, WS_VISIBLE,
     };
 
-    use super::*;
     use crate::thread::seat;
     use crate::window::Activations;
+
+    use super::*;
+
+    // ------------ Composition Windows Tests ------------
+    // The placement calls and the retry as plain values, then a real overlay on a real UI thread that is opened, placed
+    // and closed without ever being shown.
 
     #[derive(Default)]
     struct Events(Vec<WindowEvent>);

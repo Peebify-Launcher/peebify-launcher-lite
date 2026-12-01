@@ -3,46 +3,46 @@
 // A compile runs again past a pipeline that crashes or hangs the driver, or runs out of memory, from the first pack.
 
 use std::collections::{BTreeSet, HashSet};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::ffi::c_void;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 use peebify_helpers::shaders::pack::{Key, Record};
+use peebify_helpers::shaders::pe;
+use peebify_helpers::shaders::warm_states::{Reason, State};
+use serde_json::Value;
+use tokio::task::JoinHandle;
+use windows_sys::Win32::Foundation::STATUS_INFO_LENGTH_MISMATCH;
+use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
 
 use crate::backend::library::game_profiles::{self, Engine};
-use crate::backend::system::host;
-use super::api::{is_directx, profile_api};
-use super::cache;
-use super::cloud::{fetch_for_compile, game_version};
-use super::crashes::{
-    after_run, blame, crashed_for, ending, gave_up, hex, leading, order_leg, probe_failed, probe_order, reset_pause,
-    skip_hung, without_probed, AfterRun, Next, Probed, Slow, Tries,
-};
-use super::d3dscache;
-use super::freshness::{kept_stamp, Print};
-use super::gpu;
-use super::learned::LEARN_BEFORE_LAUNCH;
-use super::library::{self, Library, ScanReport, SHARED_FILE};
-use super::outcome::{Code, Failure, Outcome, ScanCounts};
-use super::plan::{
+use crate::backend::shaders::cache::{created_ms, folder, is_directx, profile_api, Folder, SHARE_ALL};
+use crate::backend::shaders::cloud::{fetch_for_compile, game_version};
+use crate::backend::shaders::gpu::{self, Caps, Vendor};
+use crate::backend::shaders::jobs::{Code, Failure, Outcome, ScanCounts, Source};
+use crate::backend::shaders::library::{self, Library, ScanReport, SHARED_FILE};
+use crate::backend::shaders::plan::{
     self, extend_units, keep_plan, pack_stamps, plan_stamp, planned_units, save_plan, sweep_covered, to_compile_covered,
-    trim_to_plan, PlanBudget, PlanStop, PlanTarget,
+    trim_to_plan, PlanBudget, PlanStop, PlanTarget, LEARN_BEFORE_LAUNCH,
 };
-use super::queue::Source;
-use super::speed::{add_leg, measured, memory_budget_mb, rate_for, threads_for, workers, ColdRun};
-use super::stage;
-use super::status::{
-    failed_identity, failure_mark, game_dir, has_file_reader, known_driver, load_failed, load_state, load_warmed,
-    ray_tracing_on, same_target, save_failed, save_warmed, scan_found, shared_on, target_identity, update_state,
-    with_ags, Counts, FailedKeys, GameState, ScanRecord, Support, Unsupported, CRASHED_FILE, FAILED_FILE, WARMED_FILE,
+use crate::backend::shaders::status::{
+    failed_identity, failure_mark, game_dir, has_file_reader, kept_stamp, known_driver, load_failed, load_state,
+    load_warmed, ray_tracing_on, record_leg, same_target, save_failed, save_warmed, scan_found, shared_on,
+    target_identity, update_state, with_ags, Counts, FailedKeys, GameState, Print, ScanRecord, Support, Unsupported,
+    CRASHED_FILE, FAILED_FILE, WARMED_FILE,
 };
-use super::unity;
-use super::warm::{self, Ended, Target, Warm, WarmEnd, ADAPTER_CHANGED, AGS_DLL, ORDER_FILE, PACK_FILE, STATES_FILE};
-use super::{Phase, ShaderService, QUICK_LIMIT_SECS};
-use legs::{count_starved, settle_leg, sort_leg, writes_mark, LegEnd};
-
-mod legs;
+use crate::backend::shaders::warm::{
+    self, add_leg, after_run, blame, crashed_for, ending, gave_up, hex, leading, measured, memory_budget_mb, order_leg,
+    probe_failed, probe_order, rate_for, reset_pause, skip_hung, threads_for, without_probed, workers, AfterRun,
+    ColdRun, Ended, Next, Probed, Slow, Tally, Target, Tries, Warm, WarmEnd, ADAPTER_CHANGED, AGS_DLL, ORDER_FILE,
+    PACK_FILE, STATES_FILE,
+};
+use crate::backend::shaders::{cache, d3dscache, unity, Phase, ShaderService, QUICK_LIMIT_SECS};
+use crate::backend::system::{fs_util, host};
 
 pub(super) const SHOW_AFTER_SECS: f64 = 1.5;
 const YIELD_CHECK_EVERY: Duration = Duration::from_secs(1);
@@ -64,7 +64,7 @@ impl ShaderService {
             .resolve_install_root(game_id, profile)
             .await
             .ok_or(Unsupported::NotInstalled)?;
-        let exe = stage::client_exe(&root, profile).ok_or(Unsupported::NotInstalled)?;
+        let exe = client_exe(&root, profile).ok_or(Unsupported::NotInstalled)?;
         let exe_name = exe
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -79,7 +79,7 @@ impl ShaderService {
         let mut gpu = self.gpu_now().ok_or(Unsupported::Gpu)?;
         gpu.driver_id = known_driver(&gpu, &state);
         let (root, exe, on_disk) = self.locate(game_id).await?;
-        let exe_name = cache::warm_name(gpu.caps(), &state, &root, game_id, &on_disk);
+        let exe_name = super::amd::warm_name(gpu.caps(), &state, &root, game_id, &on_disk);
         if exe_name != on_disk {
             log::info!("shaders: {game_id}: the compiler is staged as {exe_name}, the name the game runs as");
         }
@@ -160,7 +160,7 @@ impl ShaderService {
         let vendor = gpu.as_ref().map_or(gpu::Vendor::Other, |gpu| gpu.vendor);
         let exe_name = gpu.as_ref().map_or_else(
             || on_disk.clone(),
-            |gpu| cache::warm_name(gpu.caps(), &state, &root, game_id, &on_disk),
+            |gpu| super::amd::warm_name(gpu.caps(), &state, &root, game_id, &on_disk),
         );
         let identity = with_ags(target_identity(&driver, &exe_name, &api), &state.warmed_ags);
         let (files, version) = (state.shader_files, game_version(&self.app, game_id));
@@ -282,7 +282,7 @@ impl ShaderService {
         }
         let mut state = load_state(&target.dir);
         if let Some(game) = state.game_key.as_mut() {
-            game.reachable = cache::fills(game, &target.exe_name, target.ags_app());
+            game.reachable = super::amd::fills(game, &target.exe_name, target.ags_app());
         }
         let mut marked = false;
         let save_compiled = |compiled: &GameState, marked: bool| {
@@ -578,7 +578,7 @@ impl ShaderService {
             if let (LegEnd::Done, Some(after)) = (leg, &after) {
                 cache::record(&mut state, after, &learned, warmed.len(), crate::backend::now_ms());
                 let folder = cache::folder(target.gpu.vendor, &target.api);
-                cache::note_profile_key(game_id, folder, [&target.exe_name, target.ags_app()], &learned);
+                super::amd::note_profile_key(game_id, folder, [&target.exe_name, target.ags_app()], &learned);
             }
             let clean = matches!(end.ended, Ended::Complete | Ended::Stopped) && eased == threads;
             add_leg(&mut state.cold, &end.reported, end.seconds, workers(&target.api, threads), clean, end.noflush);
@@ -805,8 +805,8 @@ pub(super) struct Prepared {
 
 // Stages the warm helper with the game's runtime and makes its work folder, or tells how it ended.
 pub(super) async fn prepare_run(target: &Target, cancel: &AtomicBool) -> Result<Prepared, Outcome> {
-    let staged = stage::stage_warm(target).map_err(Outcome::Failed)?;
-    let sdk_version = stage::stage_agility(target, &staged).await;
+    let staged = stage_warm(target).map_err(Outcome::Failed)?;
+    let sdk_version = stage_agility(target, &staged).await;
     if cancel.load(Ordering::Acquire) {
         return Err(Outcome::Stopped);
     }
@@ -914,5 +914,1374 @@ pub(super) fn at_background_priority<T>(background: bool, work: impl FnOnce() ->
     result
 }
 
+// ------------ How A Leg Ends ------------
+// A leg is one warm run, and only items its states file marks created count, once each, as far as the driver saved.
+// A complete leg that created nothing on a fresh target fails, and memory give-ups never fail a compile.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LegEnd {
+    Done,
+    Stopped,
+    Crashed,
+    Failed,
+    Refused,
+    Killed,
+}
+
+impl LegEnd {
+    // Returns how the compile ends after this leg, with the failure for a crashed or refused one.
+    fn outcome(self, end: &WarmEnd, compiled: &Counts) -> Outcome {
+        match self {
+            LegEnd::Done => Outcome::Done,
+            LegEnd::Stopped => Outcome::Stopped,
+            LegEnd::Crashed | LegEnd::Failed => {
+                Outcome::Failed(end.error.clone().unwrap_or_else(|| Failure::new(Code::CompilerCrashed, CRASHED)))
+            }
+            LegEnd::Refused => Outcome::failed(failure_code(compiled), failure_reason(compiled, &end.top)),
+            LegEnd::Killed => Outcome::Stopped,
+        }
+    }
+}
+
+// Tells how a leg ended, as refused when a complete leg on a fresh target created nothing.
+fn leg_end(created_before: usize, leg: &Counts, ended: Ended) -> LegEnd {
+    match ended {
+        Ended::Crashed | Ended::Removed | Ended::Hang | Ended::Memory => LegEnd::Crashed,
+        Ended::Failed => LegEnd::Failed,
+        Ended::Killed => LegEnd::Killed,
+        Ended::Stopped => LegEnd::Stopped,
+        Ended::Complete if leg.created == 0 && leg.failed() > 0 && created_before == 0 => LegEnd::Refused,
+        Ended::Complete => LegEnd::Done,
+    }
+}
+
+// Returns the failure code for a compile whose items all failed, from what most failed of.
+fn failure_code(counts: &Counts) -> Code {
+    match counts.refused.max(counts.unbuilt) {
+        0 => Code::Other,
+        most if most < counts.hung.max(counts.crashed) => Code::Other,
+        most if most == counts.refused => Code::DriverRejectedAll,
+        _ => Code::CantBuildAll,
+    }
+}
+
+// Returns the reason shown for a compile whose items all failed, naming what most of them failed of.
+fn failure_reason(counts: &Counts, top: &[Tally]) -> String {
+    let n = counts.failed();
+    if counts.refused == n && top.first().is_some_and(|t| t.reason == Reason::RootSignature) {
+        format!("the driver refused the root signature of all {n} pipelines")
+    } else if counts.refused == n {
+        format!("the driver refused all {n} pipelines")
+    } else if counts.unbuilt == n {
+        format!("Peebify can't build any of the {n} pipelines yet")
+    } else {
+        let most = [
+            (counts.refused, "were refused by the driver"),
+            (counts.unbuilt, "can't be built by Peebify yet"),
+            (counts.hung, "hung the graphics driver"),
+            (counts.crashed, "crashed the graphics driver"),
+        ]
+        .into_iter()
+        .max_by_key(|(count, _)| *count)
+        .map_or("", |(_, why)| why);
+        format!("all {n} pipelines failed, most {most}")
+    }
+}
+
+#[derive(Default)]
+struct Sorted {
+    created: Vec<Key>,
+    refused: Vec<Key>,
+    unbuilt: Vec<Key>,
+    unsupported: Vec<Key>,
+    counts: Counts,
+}
+
+// Sorts a leg's items by what became of them, treating a complete saved run without states as all created.
+fn sort_leg(written: &[Key], end: &WarmEnd) -> Sorted {
+    let filled;
+    let saved = end.durable >= written.len();
+    let states: &[u8] = match &end.states {
+        Some(states) if states.len() == written.len() => states,
+        _ if end.ended == Ended::Complete && end.reported.created == written.len() && saved => {
+            filled = vec![State::Created as u8; written.len()];
+            &filled
+        }
+        _ => &[],
+    };
+    let mut sorted = Sorted::default();
+    for (key, byte) in written.iter().zip(states) {
+        match State::from_byte(*byte) {
+            Some(State::Created) => sorted.created.push(*key),
+            Some(State::Refused) => sorted.refused.push(*key),
+            Some(State::Unbuildable) => sorted.unbuilt.push(*key),
+            Some(State::Unsupported) => sorted.unsupported.push(*key),
+            Some(State::Hung) => sorted.counts.hung += 1,
+            _ => {}
+        }
+    }
+    sorted.counts.created = sorted.created.len();
+    sorted.counts.refused = sorted.refused.len();
+    sorted.counts.unbuilt = sorted.unbuilt.len() + sorted.unsupported.len();
+    sorted.counts.items = sorted.counts.created + sorted.counts.failed();
+    sorted
+}
+
+// Records what a leg created, refused or couldn't build in the state and tells how the leg ended.
+fn settle_leg(
+    state: &mut GameState,
+    warmed: &mut HashSet<Key>,
+    failed: &mut FailedKeys,
+    written: &[Key],
+    end: &WarmEnd,
+    mark: String,
+    blamed: usize,
+    grown: impl FnOnce() -> u64,
+) -> LegEnd {
+    let sorted = sort_leg(written, end);
+    let counts = Counts { items: sorted.counts.items + blamed, crashed: blamed, ..sorted.counts };
+    let created_before = state.created.unwrap_or(0);
+    let leg = leg_end(created_before, &counts, end.ended);
+    failed.refused.extend(sorted.refused);
+    failed.unbuilt.extend(sorted.unbuilt);
+    failed.unsupported.extend(sorted.unsupported);
+    if leg == LegEnd::Refused {
+        warmed.clear();
+        state.failed_at = Some(mark);
+        state.cache_partial = 0;
+        state.secs_partial = 0.0;
+        let mut compiled = std::mem::take(&mut state.counts_partial);
+        compiled.add(&counts);
+        state.last = Some(compiled);
+        return leg;
+    }
+    add_created(state, warmed, sorted.created);
+    if writes_mark(leg, state) {
+        state.failed_at = None;
+    }
+    let broken = matches!(end.ended, Ended::Crashed | Ended::Failed);
+    let grown = if counts.items > 0 { grown() } else { 0 };
+    record_leg(state, &counts, end.seconds, grown, leg == LegEnd::Done, broken);
+    leg
+}
+
+// Counts the pipelines given up for memory with the skipped ones of the compile.
+fn count_starved(state: &mut GameState, leg: LegEnd, starved: usize) {
+    let counts = match leg {
+        LegEnd::Done | LegEnd::Refused => state.last.get_or_insert_default(),
+        _ => &mut state.counts_partial,
+    };
+    (counts.items, counts.crashed) = (counts.items + starved, counts.crashed + starved);
+}
+
+// Tells whether this leg's result decides the game's refusal mark.
+fn writes_mark(leg: LegEnd, state: &GameState) -> bool {
+    leg == LegEnd::Refused || state.created.is_some_and(|created| created > 0)
+}
+
+// ------------ Shader Compiler Staging ------------
+// Puts the shader compiler under the game's exe name, with the game's own D3D12 runtime beside it.
+// Says why a copy Windows closed as it started never ran.
+
+const WARM_EXE: &str = "peebify-shader-warm.exe";
+const WARM_NT_EXE: &str = "peebify-shader-warm-nt.exe";
+const MAX_STAGE_PATH: usize = 240;
+const STAGE_SLOTS: usize = 10;
+const AGILITY_DIR: &str = "D3D12";
+const AGILITY_FILES: [&str; 3] = ["D3D12Core.dll", "d3d12SDKLayers.dll", "D3D12StateObjectCompiler.dll"];
+const MAX_AGILITY_BYTES: u64 = 64 * 1024 * 1024;
+const EXE_OPTIONS: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
+
+// ------------ Staging The Compiler ------------
+// The warm exe is copied under the game's exe name at a path mirroring the install's (AMD profiles match paths), else
+// under stage/1 to stage/9 when locked; NVIDIA's segment-heap and AMD's NT-heap builds are told apart byte for byte.
+
+// Finds the game's client exe beside its launch target, else under its install root.
+pub(super) fn client_exe(root: &Path, profile: &Value) -> Option<PathBuf> {
+    let name = game_profiles::client_process_name(profile);
+    let (launch, _) = game_profiles::resolve_launch(root, profile);
+    if let Some(dir) = launch.parent() {
+        if let Some(found) = file_named(dir, name) {
+            return Some(found);
+        }
+    }
+    let dir = game_profiles::find_game_install_root(root, name, 6)?;
+    file_named(&dir, name)
+}
+
+// Finds a file in a folder by name, ignoring case.
+fn file_named(dir: &Path, name: &str) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.is_file()
+                && p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name))
+        })
+}
+
+// Returns where a staging slot puts the compiler, mirroring the install's path unless that is too long.
+fn stage_path(target: &Target, slot: usize) -> PathBuf {
+    let stage = match slot {
+        0 => target.dir.join("stage"),
+        n => target.dir.join("stage").join(n.to_string()),
+    };
+    let folder = target.root.file_name().map(PathBuf::from).unwrap_or_default();
+    let inside = target
+        .exe
+        .parent()
+        .and_then(|p| p.strip_prefix(&target.root).ok())
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let mirrored = stage.join(folder).join(inside).join(&target.exe_name);
+    if mirrored.as_os_str().len() <= MAX_STAGE_PATH {
+        mirrored
+    } else {
+        stage.join(&target.exe_name)
+    }
+}
+
+// Returns the compiler exe this card needs, the NT-heap build where its caps ask for it.
+pub(super) fn warm_exe(caps: Caps) -> &'static str {
+    match caps.nt_heap {
+        true => WARM_NT_EXE,
+        false => WARM_EXE,
+    }
+}
+
+// Stages the right compiler build for the game and returns where it was put.
+pub(super) fn stage_warm(target: &Target) -> Result<PathBuf, Failure> {
+    let missing = || Failure::new(Code::CompilerMissing, "the shader compiler is missing from this install");
+    let caps = target.gpu.caps();
+    let source = fs_util::resource(warm_exe(caps)).ok_or_else(missing)?;
+    let twin = [WARM_EXE, WARM_NT_EXE].into_iter().find(|name| *name != warm_exe(caps));
+    let twin = twin.and_then(fs_util::resource);
+    let place = |staged: &Path| place(&source, staged, twin.as_deref(), caps.key_case_sensitive);
+    first_staged(target, place).map_err(|e| Failure::new(Code::Prepare, e))
+}
+
+// Places the compiler in the first staging slot that takes it, moving on when one is locked.
+fn first_staged(target: &Target, mut place: impl FnMut(&Path) -> std::io::Result<()>) -> Result<PathBuf, String> {
+    let mut error = None;
+    for slot in 0..STAGE_SLOTS {
+        let staged = stage_path(target, slot);
+        match place(&staged) {
+            Ok(()) => {
+                if let Some(e) = &error {
+                    let from = staged.display();
+                    log::warn!("shaders: the staged compiler couldn't be replaced ({e}), so it runs from {from}");
+                }
+                return Ok(staged);
+            }
+            Err(e) => {
+                error.get_or_insert(e);
+            }
+        }
+    }
+    Err(format!("could not prepare the compiler: {}", error.map(|e| e.to_string()).unwrap_or_default()))
+}
+
+// Tells whether the staged folder holds the same name in a different letter case.
+fn recased(staged: &Path) -> bool {
+    let (Some(dir), Some(name)) = (staged.parent(), staged.file_name().map(|n| n.to_string_lossy().into_owned())) else {
+        return false;
+    };
+    let other_case = |found: String| found != name && found.eq_ignore_ascii_case(&name);
+    std::fs::read_dir(dir).is_ok_and(|entries| entries.flatten().any(|e| other_case(e.file_name().to_string_lossy().into())))
+}
+
+// Returns a file's size and modified time, or nothing when it cannot be read.
+fn stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+    std::fs::metadata(path).ok().map(|meta| (meta.len(), meta.modified().ok()))
+}
+
+// Copies a file into place with its modified time, skipping the copy when the staged one already matches.
+fn place(source: &Path, staged: &Path, twin: Option<&Path>, case: bool) -> std::io::Result<()> {
+    if case && recased(staged) {
+        std::fs::remove_file(staged)?;
+    }
+    let made = stamp(source);
+    let stamped = made.is_some() && made == stamp(staged);
+    let alike = twin.is_some_and(|twin| stamp(twin) == made);
+    if stamped && (!alike || std::fs::read(source).ok() == std::fs::read(staged).ok()) {
+        return Ok(());
+    }
+    if let Some(parent) = staged.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::copy(source, staged)?;
+    if let (Ok(meta), Ok(file)) = (std::fs::metadata(source), std::fs::File::options().write(true).open(staged)) {
+        if let Ok(modified) = meta.modified() {
+            let _ = file.set_modified(modified);
+        }
+    }
+    Ok(())
+}
+
+// ------------ Staging The Game's Direct3D 12 Runtime ------------
+// A game naming its own Agility runtime in its exe's D3D12SDKVersion and D3D12SDKPath exports has it copied beside the
+// compiler, with its version passed on, if the path stays inside the exe folder; otherwise the system runtime is used.
+
+// Stages the game's own Direct3D 12 runtime beside the compiler and returns its version, or zero.
+pub(super) async fn stage_agility(target: &Target, staged: &Path) -> u32 {
+    if target.api != "dx12" {
+        return 0;
+    }
+    let (exe, exe_name) = (target.exe.clone(), target.exe_name.clone());
+    let dest = staged.parent().map(|p| p.join(AGILITY_DIR));
+    host::spawn_blocking(move || agility_runtime(&exe, &exe_name, dest.as_deref())).await.unwrap_or(0)
+}
+
+// Copies the Agility runtime the game's exe names and returns its version, or zero for the system one.
+fn agility_runtime(exe: &Path, exe_name: &str, dest: Option<&Path>) -> u32 {
+    let Some(exports) = pe::Exports::read(exe) else {
+        return 0;
+    };
+    let Some(version) = exports.u32("D3D12SDKVersion").filter(|v| *v > 0) else {
+        return 0;
+    };
+    let sdk_path = exports.string("D3D12SDKPath");
+    let (Some(exe_dir), Some(dest)) = (exe.parent(), dest) else {
+        return 0;
+    };
+    let Some(folder) = agility_folder(exe_dir, sdk_path.as_deref(), |dir| dir.join("D3D12Core.dll").is_file()) else {
+        log::info!(
+            "shaders: {exe_name} ships a D3D12 runtime but its folder wasn't found, so the system runtime is used"
+        );
+        return 0;
+    };
+    match copy_agility(&folder, dest) {
+        Ok(()) => version,
+        Err(e) => {
+            log::warn!("shaders: couldn't stage {exe_name}'s D3D12 runtime ({e}), so the system runtime is used");
+            0
+        }
+    }
+}
+
+// Joins a relative path to the exe folder, or nothing when it would leave that folder.
+fn safe_relative(exe_dir: &Path, path: &str) -> Option<PathBuf> {
+    let relative = Path::new(path);
+    let bad = relative
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_) | Component::RootDir));
+    (!relative.as_os_str().is_empty() && !bad).then(|| exe_dir.join(relative))
+}
+
+// Finds the folder holding the game's D3D12Core.dll, trying its named path before the usual ones.
+fn agility_folder(exe_dir: &Path, sdk_path: Option<&str>, has_core: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    sdk_path
+        .and_then(|path| safe_relative(exe_dir, path))
+        .into_iter()
+        .chain([exe_dir.join(AGILITY_DIR), exe_dir.join(AGILITY_DIR).join("x64")])
+        .find(|dir| has_core(dir))
+}
+
+// Copies the Agility runtime files beside the compiler, failing without a usable D3D12Core.dll.
+fn copy_agility(folder: &Path, dest: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dest)?;
+    let mut staged_core = false;
+    for name in AGILITY_FILES {
+        let source = folder.join(name);
+        match std::fs::metadata(&source) {
+            Ok(meta) if meta.is_file() && meta.len() <= MAX_AGILITY_BYTES => {
+                place(&source, &dest.join(name), None, false)?;
+                staged_core |= name == "D3D12Core.dll";
+            }
+            _ => {}
+        }
+    }
+    if staged_core {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("D3D12Core.dll is missing or too large"))
+    }
+}
+
+// ------------ A Copy Closed As It Started ------------
+// The copy carries the game's exe name, so Windows settings for that name apply to it and can stop it before it runs.
+// The large-page setting under Image File Execution Options is the known cause, in either registry view.
+
+// Tells whether Windows has the large-page setting on for this exe name.
+fn large_pages(exe_name: &str) -> bool {
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_SUBKEY_WOW6432KEY, RRF_SUBKEY_WOW6464KEY,
+    };
+    let sub = peebify_helpers::common::wide(&format!(r"{EXE_OPTIONS}\{exe_name}"));
+    let value = peebify_helpers::common::wide("UseLargePages");
+    [RRF_SUBKEY_WOW6464KEY, RRF_SUBKEY_WOW6432KEY].into_iter().any(|view| {
+        let (mut on, mut size) = (0u32, std::mem::size_of::<u32>() as u32);
+        let (data, kind): (*mut u32, _) = (&mut on, RRF_RT_REG_DWORD | view);
+        let (key, sub, value) = (HKEY_LOCAL_MACHINE, sub.as_ptr(), value.as_ptr());
+        let read = unsafe { RegGetValueW(key, sub, value, kind, std::ptr::null_mut(), data.cast(), &mut size) };
+        read == 0 && on != 0
+    })
+}
+
+// Builds the failure for a compiler copy Windows closed as it started, naming large pages when on.
+fn closed_at_start(exe_name: &str, large_pages: bool) -> Failure {
+    match large_pages {
+        true => Failure::new(
+            Code::LargePages,
+            format!(
+                "Windows closed the compiler's copy of {exe_name} as it started: the large-page setting (UseLargePages \
+                 under Image File Execution Options) is on for that exe name"
+            ),
+        ),
+        false => Failure::new(
+            Code::StoppedAtStart,
+            format!(
+                "Windows closed the compiler's copy of {exe_name} before its code ran; a Windows setting for that exe \
+                 name or a security program can do that"
+            ),
+        ),
+    }
+}
+
+// Returns the failure for a compiler copy that ended before its code ran.
+pub(super) fn start_failure(exe_name: &str) -> Failure {
+    closed_at_start(exe_name, large_pages(exe_name))
+}
+
+// ------------ Which Files A Warm Holds ------------
+// Windows says which processes hold a file open: while a warm compiles, a sampler checks which of the game's known or
+// new cache files it holds, every half second, then every few seconds once one is found.
+
+const PROCESS_IDS_USING_FILE: u32 = 47;
+const FIRST_HOLDERS: usize = 64;
+const MAX_HOLDERS: usize = 65_536;
+const SAMPLE_UNTIL_FOUND: Duration = Duration::from_millis(500);
+const SAMPLE_AFTER_FOUND: Duration = Duration::from_secs(3);
+const SAMPLE_STEP: Duration = Duration::from_millis(100);
+const FULL_SAMPLE_EVERY: usize = 10;
+
+#[link(name = "ntdll")]
+extern "system" {
+    // Asks Windows about an open file, used here for the ids of the processes holding it.
+    fn NtQueryInformationFile(file: *mut c_void, io: *mut usize, info: *mut c_void, length: u32, class: u32) -> i32;
+}
+
+// Returns the ids of the processes holding a file open, or nothing when it cannot be opened or asked.
+pub(super) fn holders(path: &Path) -> Option<Vec<usize>> {
+    let file = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).share_mode(SHARE_ALL).open(path).ok()?;
+    let mut slots = FIRST_HOLDERS;
+    loop {
+        let mut list = vec![0usize; slots + 1];
+        let mut io = [0usize; 2];
+        let length = u32::try_from(list.len() * std::mem::size_of::<usize>()).ok()?;
+        let status = unsafe {
+            NtQueryInformationFile(file.as_raw_handle(), io.as_mut_ptr(), list.as_mut_ptr().cast(), length, PROCESS_IDS_USING_FILE)
+        };
+        if status == STATUS_INFO_LENGTH_MISMATCH && slots < MAX_HOLDERS {
+            slots = (slots * 4).min(MAX_HOLDERS);
+            continue;
+        }
+        if status < 0 {
+            return None;
+        }
+        let count = (list[0] as u32 as usize).min(slots);
+        return Some(list[1..=count].to_vec());
+    }
+}
+
+// Returns the cache keys the process holds open in the folder, checking only wanted or new files if given.
+fn sample_keys(
+    dir: &Path,
+    folder: Folder,
+    pid: u32,
+    wanted: Option<&BTreeSet<String>>,
+    since_ms: i64,
+    stop: &AtomicBool,
+) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return keys;
+    };
+    for entry in entries.flatten() {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let Some(key) = folder.key(&entry.file_name().to_string_lossy()).filter(|key| !keys.contains(key)) else {
+            continue;
+        };
+        let new = entry.metadata().is_ok_and(|meta| created_ms(&meta) >= since_ms);
+        if wanted.is_some_and(|wanted| !wanted.contains(&key) && !new) {
+            continue;
+        }
+        if holders(&entry.path()).is_some_and(|ids| ids.contains(&(pid as usize))) {
+            keys.insert(key);
+        }
+    }
+    keys
+}
+
+// Samples which cache files the warm holds until told to stop, more slowly once it has found one.
+fn sample_until(
+    dir: &Path,
+    folder: Folder,
+    pid: u32,
+    known: &BTreeSet<String>,
+    since_ms: i64,
+    stop: &AtomicBool,
+) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let mut round = 0;
+    while !stop.load(Ordering::Acquire) {
+        let wanted: BTreeSet<String> = known.union(&found).cloned().collect();
+        let full = wanted.is_empty() || (found.is_empty() && round % FULL_SAMPLE_EVERY == FULL_SAMPLE_EVERY - 1);
+        found.extend(sample_keys(dir, folder, pid, (!full).then_some(&wanted), since_ms, stop));
+        round += 1;
+        let wait = if found.is_empty() { SAMPLE_UNTIL_FOUND } else { SAMPLE_AFTER_FOUND };
+        let started = Instant::now();
+        while started.elapsed() < wait && !stop.load(Ordering::Acquire) {
+            std::thread::sleep(SAMPLE_STEP);
+        }
+    }
+    found
+}
+
+pub(super) struct Sampler {
+    stop: Arc<AtomicBool>,
+    task: JoinHandle<BTreeSet<String>>,
+}
+
+impl Sampler {
+    // Starts sampling which cache files a warm holds, or gives nothing when the vendor's files are not named.
+    pub(super) fn start(
+        vendor: Vendor,
+        api: &str,
+        pid: u32,
+        known: &BTreeSet<String>,
+        since_ms: i64,
+    ) -> Option<Sampler> {
+        let folder = folder(vendor, api).filter(|_| gpu::caps(vendor).cache_files_named)?;
+        let dir = folder.path()?;
+        let (stop, known) = (Arc::new(AtomicBool::new(false)), known.clone());
+        let flag = Arc::clone(&stop);
+        let task = host::spawn_blocking(move || sample_until(&dir, folder, pid, &known, since_ms, &flag));
+        Some(Sampler { stop, task })
+    }
+}
+
+// Stops the sampler and returns the cache keys it found, empty when there was none.
+pub(super) async fn sampled(sampler: Option<Sampler>) -> BTreeSet<String> {
+    let Some(sampler) = sampler else {
+        return BTreeSet::new();
+    };
+    sampler.stop.store(true, Ordering::Release);
+    sampler.task.await.unwrap_or_default()
+}
+
+// ------------ Tests ------------
+
 #[cfg(test)]
-mod tests;
+mod tests {
+    use std::collections::HashMap;
+
+    use peebify_helpers::shaders::warm_states::{Reason, State};
+
+    use crate::backend::shaders::gpu::{self, Gpu, Vendor};
+    use crate::backend::shaders::warm::Ended::{Complete, Crashed, Failed, Hang, Killed, Removed, Stopped};
+    use crate::backend::shaders::warm::{next_run, Tally};
+
+    use super::{failure_code, failure_reason, leg_end, *};
+
+    // ------------ Shader Compile Jobs Tests ------------
+    // Scans saved with their fingerprint, budgets and launch cards, the tally of what became of every item from the
+    // states file, refusals and failed legs, and compiles run again past a crash.
+
+    fn report(files: usize, with_shaders: usize, objects: usize, containers: usize, unreadable: usize) -> ScanReport {
+        ScanReport { files, with_shaders, objects, containers, unreadable, ..ScanReport::default() }
+    }
+
+    #[test]
+    fn a_scan_reports_and_saves_the_same_shader_count_with_the_games_fingerprint() {
+        use super::super::status::needs_scan;
+        let found = report(10, 2, 56, 759, 3);
+        let record = scan_record(&found, "a|b".into());
+        assert_eq!(
+            (record.files, record.files_with_shaders, record.groups, record.blobs, record.unreadable),
+            (10, 2, 56, 759, 3)
+        );
+        assert_eq!(record.fingerprint, "a|b");
+        let counts = scan_counts(&found);
+        assert_eq!(counts, ScanCounts { files: 10, with_shaders: 2, blobs: 759, unreadable: 3 });
+        assert_eq!(counts.blobs, record.blobs, "the finished list and the details count the same shaders");
+        assert_eq!(scan_counts(&report(3400, 0, 0, 0, 3000)).blobs, 0);
+        let scanned = |r: &ScanReport| GameState { scan: Some(scan_record(r, "a|b".into())), ..GameState::default() };
+        assert!(!needs_scan(&scanned(&found), "a|b"));
+        let failed = ScanReport { failed: 1, ..found };
+        assert!(needs_scan(&scanned(&failed), "a|b"), "a file that failed to read is read by the next scan");
+    }
+
+    #[test]
+    fn background_scans_and_compiles_plan_on_the_background_budget_and_a_launch_learns_briefly() {
+        let go = AtomicBool::new(false);
+        let ram = peebify_helpers::shaders::physical_memory().map_or(0, |(total, _)| total);
+        let limit = (ram / 4).clamp(2 << 30, 8 << 30);
+        let mut background = plan_budget(true, &go);
+        assert!(background.charge(limit).is_ok() && background.charge(1).is_err());
+        let mut launch = plan_budget(false, &go);
+        assert!(launch.charge(limit + 1).is_ok(), "a launch has the larger foreground share");
+        assert_eq!((launch.learn, background.learn), (LEARN_BEFORE_LAUNCH, PlanBudget::new(&go).learn));
+    }
+
+    #[test]
+    fn the_pill_only_shows_for_a_compile_that_takes_a_noticeable_time() {
+        assert!(!worth_showing(0, 400.0));
+        assert!(!worth_showing(300, 400.0));
+        assert!(worth_showing(600, 400.0));
+        assert!(worth_showing(12_326, 400.0));
+        assert!(worth_showing(2, 0.0));
+    }
+
+    #[test]
+    fn a_launch_card_shows_after_a_second_and_a_half_or_for_a_long_plan_and_is_never_hidden_again() {
+        assert!(!shown(false, 0.4, false), "a quick check stays hidden");
+        assert!(!shown(false, SHOW_AFTER_SECS - 0.01, false));
+        assert!(shown(false, SHOW_AFTER_SECS, false), "a long check before the plan shows its card");
+        assert!(shown(false, 0.2, true), "a long plan shows at once");
+        assert!(shown(true, 0.2, false), "a card once shown stays, however small the plan");
+    }
+
+    const CREATED: u8 = State::Created as u8;
+    const REFUSED: u8 = State::Refused as u8;
+    const UNBUILT: u8 = State::Unbuildable as u8;
+    const RUNNING: u8 = State::Running as u8;
+    const WAITING: u8 = State::Waiting as u8;
+
+    fn counts(created: usize, refused: usize, unbuilt: usize) -> Counts {
+        Counts { items: created + refused + unbuilt, created, refused, unbuilt, ..Counts::default() }
+    }
+
+    fn states(parts: &[(u8, usize)]) -> Vec<u8> {
+        parts.iter().flat_map(|(state, count)| std::iter::repeat_n(*state, *count)).collect()
+    }
+
+    fn end(states: Vec<u8>, ended: Ended) -> WarmEnd {
+        WarmEnd {
+            reported: Counts::default(),
+            seconds: 10.0,
+            ended,
+            error: None,
+            flushing: false,
+            noflush: false,
+            states: Some(states),
+            top: Vec::new(),
+            first: Vec::new(),
+            keys: BTreeSet::new(),
+            durable: usize::MAX,
+        }
+    }
+
+    fn keys(from: u8, count: u8) -> Vec<Key> {
+        (from..from + count).map(|b| [b; 20]).collect()
+    }
+
+    fn tally(reason: Reason, count: usize) -> Tally {
+        Tally { reason, hr: 0x8007_0057, count }
+    }
+
+    #[test]
+    fn a_leg_fails_only_when_it_created_nothing_and_nothing_was_created_before() {
+        assert_eq!(leg_end(0, &counts(0, 120, 0), Complete), LegEnd::Refused, "all refused on a first leg");
+        assert_eq!(leg_end(0, &counts(0, 0, 120), Complete), LegEnd::Refused, "nothing Peebify could build");
+        assert_eq!(leg_end(0, &counts(0, 70, 50), Complete), LegEnd::Refused);
+        assert_eq!(leg_end(40, &counts(0, 120, 0), Complete), LegEnd::Done, "earlier legs created pipelines");
+        assert_eq!(leg_end(0, &counts(90, 30, 0), Complete), LegEnd::Done, "partial refusals");
+        assert_eq!(leg_end(0, &Counts::default(), Complete), LegEnd::Done);
+        assert_eq!(leg_end(0, &counts(0, 120, 0), Stopped), LegEnd::Stopped);
+        assert_eq!(leg_end(0, &counts(0, 120, 0), Crashed), LegEnd::Crashed);
+        assert_eq!(leg_end(9, &counts(5, 0, 0), Removed), LegEnd::Crashed);
+        assert_eq!(leg_end(9, &counts(5, 0, 0), Hang), LegEnd::Crashed);
+        assert_eq!(leg_end(0, &counts(0, 120, 0), Killed), LegEnd::Killed);
+        assert_eq!(leg_end(0, &counts(5, 0, 0), Failed), LegEnd::Failed);
+        let plain = end(Vec::new(), Complete);
+        let none = Counts::default();
+        let failure = |code, detail: &str| Failure::new(code, detail);
+        assert!(
+            matches!(LegEnd::Killed.outcome(&plain, &none), Outcome::Stopped),
+            "a stop that needed a kill is a stop"
+        );
+        let crashed = failure(Code::CompilerCrashed, CRASHED);
+        assert!(matches!(LegEnd::Crashed.outcome(&plain, &none), Outcome::Failed(f) if f == crashed));
+        let boom = failure(Code::CompilerCrashed, "the shader compiler failed: boom");
+        let said = WarmEnd { error: Some(boom.clone()), ..end(Vec::new(), Failed) };
+        assert!(matches!(LegEnd::Failed.outcome(&said, &none), Outcome::Failed(f) if f == boom));
+        assert!(matches!(LegEnd::Done.outcome(&plain, &none), Outcome::Done));
+        assert!(matches!(LegEnd::Stopped.outcome(&plain, &none), Outcome::Stopped));
+    }
+
+    #[test]
+    fn a_compile_that_created_nothing_says_what_most_of_its_items_failed_for() {
+        let pipeline = [tally(Reason::Pipeline, 120)];
+        let root = [tally(Reason::RootSignature, 100), tally(Reason::Pipeline, 20)];
+        assert_eq!(failure_reason(&counts(0, 120, 0), &pipeline), "the driver refused all 120 pipelines");
+        assert_eq!(failure_reason(&counts(0, 120, 0), &[]), "the driver refused all 120 pipelines");
+        assert_eq!(
+            failure_reason(&counts(0, 120, 0), &root),
+            "the driver refused the root signature of all 120 pipelines"
+        );
+        let link = [tally(Reason::Link, 80)];
+        assert_eq!(failure_reason(&counts(0, 0, 80), &link), "Peebify can't build any of the 80 pipelines yet");
+        let mixed = failure_reason(&counts(0, 70, 50), &pipeline);
+        assert_eq!(mixed, "all 120 pipelines failed, most were refused by the driver");
+        let mixed = failure_reason(&counts(0, 20, 50), &root);
+        assert_eq!(mixed, "all 70 pipelines failed, most can't be built by Peebify yet");
+        let hung = Counts { hung: 9, refused: 2, items: 11, ..Counts::default() };
+        assert_eq!(failure_reason(&hung, &[]), "all 11 pipelines failed, most hung the graphics driver");
+        let outcome =
+            LegEnd::Refused.outcome(&WarmEnd { top: root.to_vec(), ..end(Vec::new(), Complete) }, &counts(0, 120, 0));
+        assert!(
+            matches!(outcome, Outcome::Failed(f) if f.code == Code::DriverRejectedAll && f.detail.contains("root signature of all 120"))
+        );
+        assert_eq!(failure_code(&counts(0, 120, 0)), Code::DriverRejectedAll);
+        assert_eq!(failure_code(&counts(0, 0, 80)), Code::CantBuildAll);
+        assert_eq!(failure_code(&counts(0, 70, 50)), Code::DriverRejectedAll, "most were refused");
+        assert_eq!(failure_code(&counts(0, 20, 50)), Code::CantBuildAll);
+        assert_eq!(failure_code(&hung), Code::Other, "most hung the driver");
+    }
+
+    #[test]
+    fn the_states_file_sorts_each_item_into_compiled_failed_or_still_to_do() {
+        let written = keys(0, 8);
+        let all =
+            [CREATED, REFUSED, UNBUILT, State::Hung as u8, RUNNING, WAITING, State::Left as u8, State::Suspect as u8];
+        let sorted = sort_leg(&written, &end(all.to_vec(), Complete));
+        assert_eq!((sorted.created, sorted.refused, sorted.unbuilt), (vec![[0; 20]], vec![[1; 20]], vec![[2; 20]]));
+        let want = Counts { items: 4, created: 1, refused: 1, unbuilt: 1, crashed: 0, hung: 1 };
+        assert_eq!(sorted.counts, want, "running, waiting and left items are simply still to do");
+        let crashed = sort_leg(&written, &end(all.to_vec(), Crashed)).counts;
+        assert_eq!((crashed.crashed, crashed.items), (0, 4), "items in flight at a crash are run again, not counted");
+        let unread = WarmEnd { states: None, ..end(Vec::new(), Complete) };
+        assert_eq!(sort_leg(&written, &unread).counts, Counts::default(), "without its states nothing counts");
+        let short = end(vec![CREATED; 7], Complete);
+        assert!(sort_leg(&written, &short).created.is_empty(), "states of another pack");
+        let all_made = WarmEnd { reported: counts(8, 0, 0), ..unread };
+        assert_eq!(sort_leg(&written, &all_made).created, written, "a clean run that created everything");
+        let unsaved = WarmEnd { durable: 7, ..all_made };
+        assert!(sort_leg(&written, &unsaved).created.is_empty(), "unless the driver didn't confirm it saved them all");
+    }
+
+    #[test]
+    fn a_pipeline_this_gpu_cant_build_is_kept_apart_but_counts_with_the_unbuilt_ones() {
+        let unsupported = State::Unsupported as u8;
+        let sorted = sort_leg(&keys(0, 4), &end(vec![CREATED, UNBUILT, unsupported, unsupported], Complete));
+        assert_eq!((sorted.unbuilt, sorted.unsupported), (vec![[1; 20]], vec![[2; 20], [3; 20]]));
+        assert_eq!((sorted.counts.items, sorted.counts.unbuilt), (4, 3), "the finished line reads as before");
+        let (mut state, mut warmed, mut failed) = (GameState::default(), HashSet::new(), FailedKeys::default());
+        let only = end(vec![CREATED, UNBUILT, unsupported, unsupported], Complete);
+        settle_leg(&mut state, &mut warmed, &mut failed, &keys(0, 4), &only, "d|p".into(), 0, || 9);
+        assert_eq!((failed.unbuilt.len(), failed.unsupported.len()), (1, 2));
+    }
+
+    #[test]
+    fn where_the_driver_saves_behind_only_items_below_its_last_confirmed_mark_count_as_compiled() {
+        let mut capped = vec![CREATED, REFUSED, CREATED, CREATED, UNBUILT, CREATED];
+        assert_eq!(warm::cap_states(&mut capped, 3), vec![3, 5], "created above the mark");
+        assert_eq!(capped, vec![CREATED, REFUSED, CREATED, LEFT, UNBUILT, LEFT], "other states stay as they are");
+        let mut all = vec![CREATED; 3];
+        assert!(warm::cap_states(&mut all, usize::MAX).is_empty(), "everything saved");
+        let mut leg = WarmEnd { durable: 2, ..end(vec![CREATED; 4], Complete) };
+        assert_eq!(note_unsaved("game", &mut leg), vec![2, 3]);
+        let (mut state, mut warmed, mut failed) = (GameState::default(), HashSet::new(), FailedKeys::default());
+        let done = settle_leg(&mut state, &mut warmed, &mut failed, &keys(0, 4), &leg, "d|p".into(), 0, || 9);
+        assert_eq!((done, warmed.len()), (LegEnd::Done, 2), "the rest stay to compile");
+    }
+
+    #[test]
+    fn a_refused_compile_marks_nothing_compiled_even_after_a_stopped_leg_that_created_nothing() {
+        let mut state = GameState { created: Some(0), ..GameState::default() };
+        let (mut warmed, mut failed) = (HashSet::new(), FailedKeys::default());
+        let first = end(states(&[(REFUSED, 40), (WAITING, 80)]), Stopped);
+        let leg = settle_leg(&mut state, &mut warmed, &mut failed, &keys(0, 120), &first, "d|p".into(), 0, || 9);
+        assert_eq!(leg, LegEnd::Stopped);
+        assert_eq!((warmed.len(), failed.refused.len(), state.created), (0, 40, Some(0)), "a resume skips them");
+        let second = end(states(&[(REFUSED, 80)]), Complete);
+        let leg = settle_leg(&mut state, &mut warmed, &mut failed, &keys(40, 80), &second, "d|p".into(), 0, || 9);
+        assert_eq!(leg, LegEnd::Refused);
+        assert!(warmed.is_empty(), "nothing is marked compiled");
+        assert_eq!(failed.refused.len(), 120, "and none of it is tried again on this driver");
+        assert_eq!(state.failed_at.as_deref(), Some("d|p"));
+        assert_eq!((state.last_compile_secs, state.cache_bytes), (None, None));
+        assert_eq!((state.cache_partial, state.secs_partial), (0, 0.0));
+        assert_eq!(state.last, Some(counts(0, 120, 0)));
+        assert_eq!(state.counts_partial, Counts::default());
+    }
+
+    #[test]
+    fn a_compile_that_created_anything_ends_done_and_forgets_an_earlier_refusal() {
+        let mut state = GameState { created: Some(0), failed_at: Some("d|p".into()), ..GameState::default() };
+        let (mut warmed, mut failed) = (HashSet::new(), FailedKeys::default());
+        let first = end(states(&[(CREATED, 30), (REFUSED, 10)]), Stopped);
+        let leg = settle_leg(&mut state, &mut warmed, &mut failed, &keys(0, 40), &first, "d|p".into(), 0, || 9);
+        assert_eq!((leg, state.created, state.failed_at.clone()), (LegEnd::Stopped, Some(30), None));
+        let second = end(states(&[(REFUSED, 80)]), Complete);
+        let leg = settle_leg(&mut state, &mut warmed, &mut failed, &keys(40, 80), &second, "d|p".into(), 0, || 9);
+        assert_eq!(leg, LegEnd::Done, "all refused, but an earlier leg created pipelines");
+        assert_eq!((warmed.len(), failed.refused.len(), state.created), (30, 90, Some(30)));
+        assert_eq!(state.last, Some(counts(30, 90, 0)), "the counts of both legs");
+
+        let mut partly = GameState { created: Some(0), ..GameState::default() };
+        let (mut some, mut failed) = (HashSet::new(), FailedKeys::default());
+        let only = end(states(&[(CREATED, 30), (REFUSED, 15), (UNBUILT, 5)]), Complete);
+        let leg = settle_leg(&mut partly, &mut some, &mut failed, &keys(0, 50), &only, "d|p".into(), 0, || 9);
+        assert_eq!((some.len(), failed.refused.len(), failed.unbuilt.len()), (30, 15, 5), "only created items count");
+        assert_eq!((leg, partly.created, partly.cache_bytes), (LegEnd::Done, Some(30), Some(9)));
+    }
+
+    #[test]
+    fn a_crashed_leg_keeps_what_it_created_and_counts_only_the_pipeline_it_blamed() {
+        let mut state = GameState { created: Some(0), ..GameState::default() };
+        let (mut warmed, mut failed) = (HashSet::new(), FailedKeys::default());
+        let crashed = end(states(&[(CREATED, 12), (RUNNING, 4), (WAITING, 34)]), Crashed);
+        let leg = settle_leg(&mut state, &mut warmed, &mut failed, &keys(0, 50), &crashed, "d|p".into(), 1, || 9);
+        assert_eq!((leg, warmed.len(), state.created), (LegEnd::Crashed, 12, Some(12)));
+        assert_eq!((state.counts_partial.crashed, state.secs_partial), (1, 0.0), "no time for a crash");
+        let mut hung = GameState { created: Some(0), ..GameState::default() };
+        let (mut made, mut kept_out) = (HashSet::new(), FailedKeys::default());
+        let hang = end(states(&[(CREATED, 3), (State::Hung as u8, 9), (State::Left as u8, 8)]), Hang);
+        let leg = settle_leg(&mut hung, &mut made, &mut kept_out, &keys(0, 20), &hang, "d|p".into(), 0, || 0);
+        assert_eq!((leg, made.len(), hung.counts_partial.hung), (LegEnd::Crashed, 3, 9));
+        assert_eq!(kept_out, FailedKeys::default(), "hung items are kept out of compiled and failed alike");
+        assert_eq!(hung.secs_partial, 10.0, "a hung run still compiled for its time");
+        let mut legacy = GameState::default();
+        let clean = end(vec![CREATED; 5], Complete);
+        settle_leg(
+            &mut legacy,
+            &mut HashSet::new(),
+            &mut FailedKeys::default(),
+            &keys(0, 5),
+            &clean,
+            "d|p".into(),
+            0,
+            || 0,
+        );
+        assert_eq!(legacy.created, Some(5));
+    }
+
+    #[test]
+    fn a_leg_closed_after_a_stuck_stop_counts_only_what_its_states_file_marks_created() {
+        let mut state = GameState { created: Some(0), ..GameState::default() };
+        let (mut warmed, mut failed) = (HashSet::new(), FailedKeys::default());
+        let stuck = end(states(&[(CREATED, 25), (REFUSED, 5), (RUNNING, 3), (WAITING, 17)]), Killed);
+        let leg = settle_leg(&mut state, &mut warmed, &mut failed, &keys(0, 50), &stuck, "d|p".into(), 0, || 9);
+        assert_eq!((leg, warmed.len(), state.created), (LegEnd::Killed, 25, Some(25)));
+        assert_eq!(
+            (failed.refused.len(), state.counts_partial.crashed),
+            (5, 0),
+            "items stuck in the driver aren't blamed"
+        );
+        assert_eq!((state.secs_partial, state.cache_partial, state.last_compile_secs), (10.0, 9, None));
+    }
+
+    #[test]
+    fn pipelines_given_up_for_memory_count_as_skipped_and_never_make_a_compile_refused() {
+        let mut state = GameState { created: Some(0), ..GameState::default() };
+        let (mut warmed, mut failed) = (HashSet::new(), FailedKeys::default());
+        let starved = State::Starved as u8;
+        let grown = end(states(&[(CREATED, 2), (starved, 1), (RUNNING, 1), (WAITING, 4)]), Ended::Memory);
+        let leg = settle_leg(&mut state, &mut warmed, &mut failed, &keys(0, 8), &grown, "d|p".into(), 0, || 0);
+        count_starved(&mut state, leg, 1);
+        assert_eq!((leg, state.counts_partial.crashed, state.counts_partial.items), (LegEnd::Crashed, 1, 3));
+        assert_eq!(failed, FailedKeys::default(), "it is neither refused nor kept out next time");
+        let mut only = GameState { created: Some(0), ..GameState::default() };
+        let alone = end(vec![starved; 3], Complete);
+        let leg = settle_leg(&mut only, &mut warmed, &mut failed, &keys(10, 3), &alone, "d|p".into(), 0, || 0);
+        count_starved(&mut only, leg, 3);
+        assert_eq!((leg, only.failed_at.clone()), (LegEnd::Done, None), "a PC short of memory is not a refusal");
+        assert_eq!(only.last.map(|last| (last.items, last.created, last.crashed)), Some((3, 0, 3)));
+        assert_eq!(warmed.len(), 2, "so they are planned again at the next compile");
+    }
+
+    #[test]
+    fn an_item_a_checkpoint_or_an_earlier_run_saved_counts_once() {
+        let mut state = GameState { created: Some(2), ..GameState::default() };
+        let mut warmed: HashSet<Key> = keys(0, 2).into_iter().collect();
+        assert_eq!(add_created(&mut state, &mut warmed, keys(1, 3)), 2, "one of them was compiled already");
+        assert_eq!((warmed.len(), state.created), (4, Some(4)));
+        let written = keys(10, 4);
+        let checkpoint = states(&[(CREATED, 2), (RUNNING, 1), (WAITING, 1)]);
+        add_created(&mut state, &mut warmed, warm::created_keys(&checkpoint, &written));
+        assert_eq!(state.created, Some(6), "running and waiting items don't count yet");
+        let finished = end(states(&[(CREATED, 3), (REFUSED, 1)]), Complete);
+        let mut failed = FailedKeys::default();
+        let leg = settle_leg(&mut state, &mut warmed, &mut failed, &written, &finished, "d|p".into(), 0, || 0);
+        assert_eq!((leg, state.created, warmed.len()), (LegEnd::Done, Some(7), 7));
+        assert_eq!(state.last.map(|last| last.created), Some(3), "the leg still counts all it created");
+        let mut first = GameState::default();
+        add_created(&mut first, &mut HashSet::new(), Vec::new());
+        assert_eq!(first.created, Some(0));
+    }
+
+    #[test]
+    fn what_unfinished_runs_created_counts_once_the_compile_completes_unless_a_run_saw_earlier_files_vanish() {
+        let mut state = GameState { created: Some(0), ..GameState::default() };
+        let mut warmed: HashSet<Key> = keys(0, 2).into_iter().collect();
+        let (mut partial, mut failed) = (HashSet::new(), FailedKeys::default());
+        let stopped = end(states(&[(CREATED, 3), (WAITING, 2)]), Stopped);
+        let leg = settle_leg(&mut state, &mut partial, &mut failed, &keys(10, 5), &stopped, "d|p".into(), 0, || 0);
+        assert_eq!(
+            (leg, warmed.len(), partial.len()),
+            (LegEnd::Stopped, 2, 3),
+            "a stopped run waits in the partial set"
+        );
+        let finished = end(states(&[(CREATED, 2)]), Complete);
+        let last = keys(13, 2);
+        assert_eq!(
+            settle_leg(&mut state, &mut partial, &mut failed, &last, &finished, "d|p".into(), 0, || 0),
+            LegEnd::Done
+        );
+        let (mut kept, mut waiting) = (warmed.clone(), partial.clone());
+        settle_partial(&mut kept, &mut waiting, sort_leg(&last, &finished).created, false, true);
+        assert_eq!((kept.len(), waiting.len()), (7, 0), "earlier compiles, the partial set and this run");
+        let (mut lost, mut held) = (warmed.clone(), partial.clone());
+        settle_partial(&mut lost, &mut held, sort_leg(&last, &finished).created, true, false);
+        assert_eq!((lost.len(), held.len()), (0, 2), "a stopped run that saw them vanish keeps only its own, waiting");
+        settle_partial(&mut lost, &mut held, Vec::new(), false, true);
+        assert_eq!(lost, last.iter().copied().collect(), "and they count once the compile completes");
+        settle_partial(&mut warmed, &mut partial, sort_leg(&last, &finished).created, true, true);
+        assert_eq!(warmed, last.into_iter().collect(), "only what the completing run created");
+        assert!(partial.is_empty());
+    }
+
+    #[test]
+    fn a_game_that_needs_no_files_compiles_from_its_recordings_when_its_data_folder_is_gone() {
+        let data = PathBuf::from("Game_Data");
+        assert_eq!(data_folder(Some(data.clone()), || panic!("not asked when the folder is there")), Ok(Some(data)));
+        assert_eq!(data_folder(None, || false), Ok(None), "refresh_recorded reads the recordings alone");
+        let missing = Err(Failure::new(Code::DataFolderMissing, NO_DATA));
+        assert_eq!(data_folder(None, || true), missing, "a game read from its files can't go on");
+    }
+
+    #[test]
+    fn the_log_names_the_first_refused_items_and_sums_up_a_compile() {
+        let written = keys(0, 3);
+        let refused = WarmEnd { first: vec![(1, 0x8007_0057), (9, 1)], ..end(Vec::new(), Complete) };
+        let note = refusal_note(&refused, &written).unwrap();
+        assert_eq!(note, format!("the driver refused {} (0x80070057)", "01".repeat(20)), "unknown items are left out");
+        assert_eq!(refusal_note(&end(Vec::new(), Complete), &written), None);
+        let line = summary(&counts(90, 6, 4), 123.4);
+        assert!(line.starts_with("done in 2m03s, 90 of 100 created, 6 refused by the driver, 4 skipped"), "{line}");
+        assert!(summary(&Counts::default(), 9.0).starts_with("done in 9s"));
+    }
+
+    const SUSPECT: u8 = State::Suspect as u8;
+    const LEFT: u8 = State::Left as u8;
+
+    #[test]
+    fn a_d3d11_batch_lost_with_its_device_never_reaches_failed_and_runs_again_one_at_a_time() {
+        let mut state = GameState { created: Some(0), ..GameState::default() };
+        let (mut warmed, mut failed) = (HashSet::new(), FailedKeys::default());
+        let lost = end(states(&[(CREATED, 8), (SUSPECT, 16), (LEFT, 26)]), Removed);
+        let leg = settle_leg(&mut state, &mut warmed, &mut failed, &keys(0, 50), &lost, "d|p".into(), 0, || 0);
+        assert_eq!((leg, warmed.len(), state.counts_partial.refused), (LegEnd::Crashed, 8, 0));
+        assert_eq!(failed, FailedKeys::default(), "nothing in the lost batch is kept out for good");
+        let order: Vec<usize> = (8..50).collect();
+        let next = next_run(lost.states.as_deref().unwrap(), Removed, 0, &mut Tries::default());
+        let first = Next::Relaunch { culprit: None, order, isolate: 16, stuck: Vec::new() };
+        assert_eq!(next, first, "the batch runs first, each item confirmed on its own");
+    }
+
+    #[test]
+    fn crashing_pipelines_are_left_out_and_the_next_run_takes_the_items_in_the_order_given() {
+        let items =
+            vec![Record::Vertex { vs: [1; 20] }, Record::Vertex { vs: [2; 20] }, Record::Vertex { vs: [3; 20] }];
+        let item_keys = keys(0, 3);
+        let crashed: HashSet<Key> = [[1; 20]].into_iter().collect();
+        let skip = |k: &Key| crashed.contains(k);
+        let mut warmed = HashSet::new();
+        let pending =
+            to_compile_covered(items.clone(), &item_keys, &mut warmed, skip, &HashSet::new(), &HashMap::new()).pending;
+        assert_eq!(pending.len(), 2);
+        assert!(matches!(pending[1], Record::Vertex { vs } if vs == [3; 20]));
+        let picked: Vec<Key> = pick(items, &[2, 0, 7, 2]).iter().flat_map(Record::keys).collect();
+        assert_eq!(picked, vec![[3; 20], [1; 20]], "an index past the end or taken twice is skipped");
+    }
+
+    #[test]
+    fn only_a_compile_someone_asks_for_starts_a_game_over_its_cache_limit_over() {
+        use crate::backend::shaders::cache::{starts_over, CacheLoss};
+        assert!(starts_over(CacheLoss::OverLimit, asked_for(Source::Now, false)), "Compile now");
+        assert!(starts_over(CacheLoss::OverLimit, asked_for(Source::Manual, false)), "the queue");
+        assert!(!starts_over(CacheLoss::OverLimit, asked_for(Source::Now, true)), "not before every launch");
+        assert!(!starts_over(CacheLoss::OverLimit, asked_for(Source::Background, false)));
+        assert!(starts_over(CacheLoss::PartGone, asked_for(Source::Now, true)), "a lost cache always starts over");
+    }
+
+    fn temp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("peebify-compile-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_setting_saved_while_a_compile_runs_survives_the_compiles_save() {
+        use super::super::status::save_state;
+        use super::super::verdict::Auto;
+        let dir = temp("setting");
+        save_state(&dir, &GameState { exe: "Game.exe".into(), ..GameState::default() }).unwrap();
+        let mut compiling = load_state(&dir);
+        let asked = Auto { asked: Some("d|p|0|new1".into()), held_key: Some("k".into()), ..Auto::default() };
+        update_state(&dir, |state| state.auto = asked.clone()).unwrap();
+        (compiling.last_compile_ms, compiling.created) = (Some(9), Some(4));
+        update_state(&dir, |fresh| take_compile_fields(fresh, &compiling, false)).unwrap();
+        let saved = load_state(&dir);
+        assert_eq!(saved.auto, asked, "what another path saved meanwhile stays");
+        assert_eq!((saved.last_compile_ms, saved.created, saved.exe.as_str()), (Some(9), Some(4), "Game.exe"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn others_saved() -> GameState {
+        use super::super::verdict::Auto;
+        GameState {
+            replan_failed: "stamp".into(),
+            launched_name: "GAME.exe".into(),
+            auto: Auto { asked: Some("ask".into()), ..Auto::default() },
+            reach: Some(super::super::status::Reach { compile_ms: 3, reached: true }),
+            ..GameState::default()
+        }
+    }
+
+    #[test]
+    fn a_compile_saves_its_target_plan_and_scan_over_what_others_saved() {
+        let read = ScanRecord { fingerprint: "r1|2.6".into(), blobs: 7, ..ScanRecord::default() };
+        let compiled = GameState {
+            driver: "10de:2684:0:1".into(),
+            driver_label: "625.00".into(),
+            exe: "Game.exe".into(),
+            warmed_ags: "App".into(),
+            api: "dx12".into(),
+            left_out: 4,
+            recorded_only: true,
+            plan_stamp: "plan".into(),
+            shaders: 7,
+            shader_files: vec!["level0".into()],
+            scan: Some(read.clone()),
+            print: "r1|2.6".into(),
+            nothing_found: true,
+            planned_more: true,
+            ..GameState::default()
+        };
+        let mut fresh = others_saved();
+        take_compile_fields(&mut fresh, &compiled, true);
+        assert_eq!((fresh.driver.as_str(), fresh.driver_label.as_str()), ("10de:2684:0:1", "625.00"));
+        assert_eq!((fresh.exe.as_str(), fresh.warmed_ags.as_str(), fresh.api.as_str()), ("Game.exe", "App", "dx12"));
+        assert_eq!((fresh.left_out, fresh.recorded_only, fresh.plan_stamp.as_str()), (4, true, "plan"));
+        assert_eq!(
+            (fresh.shaders, fresh.shader_files.clone(), fresh.scan.clone()),
+            (7, vec!["level0".to_string()], Some(read))
+        );
+        assert_eq!((fresh.print.as_str(), fresh.nothing_found, fresh.planned_more), ("r1|2.6", true, true));
+        let others = others_saved();
+        assert_eq!((fresh.replan_failed, fresh.launched_name), (others.replan_failed, others.launched_name));
+        assert_eq!((fresh.auto, fresh.reach), (others.auto, others.reach), "fields the compile never writes stay");
+    }
+
+    #[test]
+    fn a_compile_saves_its_results_progress_and_measures_over_what_others_saved() {
+        use super::super::cache::WarmedFile;
+        use super::super::warm::Speed;
+        let file = WarmedFile { name: "0f6da91d.nvph".into(), len: 9, used: None, created_ms: 1, id: None };
+        let (api, vendor, driver) = ("dx12".to_string(), "nvidia".to_string(), "d".to_string());
+        let speed = Speed { rate: 400.0, workers: 8, api, vendor, items: 9, driver, noflush: false };
+        let compiled = GameState {
+            last_compile_ms: Some(10),
+            complete_ms: Some(11),
+            failed_at: Some("d|p".into()),
+            created: Some(12),
+            last: Some(counts(12, 1, 0)),
+            counts_partial: counts(2, 0, 0),
+            cache_partial: 13,
+            secs_partial: 1.5,
+            last_compile_secs: Some(14.0),
+            cache_bytes: Some(15),
+            cache_keys: ["0f6da91d".to_string()].into_iter().collect(),
+            warmed_files: vec![file.clone()],
+            warmed_at_ms: Some(16),
+            bytes_per_item: Some(17),
+            speed: Some(speed.clone()),
+            cold: Some(ColdRun { items: 18, ..ColdRun::default() }),
+            ..GameState::default()
+        };
+        let mut fresh = GameState { complete_ms: Some(1), last_compile_ms: Some(1), ..others_saved() };
+        take_compile_fields(&mut fresh, &compiled, true);
+        assert_eq!(
+            (fresh.last_compile_ms, fresh.complete_ms, fresh.failed_at.as_deref()),
+            (Some(10), Some(11), Some("d|p"))
+        );
+        assert_eq!(
+            (fresh.created, fresh.last, fresh.counts_partial),
+            (Some(12), Some(counts(12, 1, 0)), counts(2, 0, 0))
+        );
+        assert_eq!((fresh.cache_partial, fresh.secs_partial), (13, 1.5));
+        assert_eq!((fresh.last_compile_secs, fresh.cache_bytes), (Some(14.0), Some(15)));
+        assert_eq!((fresh.cache_keys, fresh.warmed_files), (compiled.cache_keys, vec![file]));
+        assert_eq!((fresh.warmed_at_ms, fresh.bytes_per_item, fresh.speed), (Some(16), Some(17), Some(speed)));
+        assert_eq!(fresh.cold.map(|cold| cold.items), Some(18));
+        assert_eq!(fresh.auto, others_saved().auto);
+    }
+
+    #[test]
+    fn a_mark_a_refused_leg_saved_is_cleared_on_disk_once_a_later_leg_creates_pipelines() {
+        let dir = temp("mark-cleared");
+        let mut state = GameState { created: Some(0), ..load_state(&dir) };
+        let mut marked = false;
+        let save = |state: &GameState, marked| {
+            update_state(&dir, |fresh| take_compile_fields(fresh, state, marked)).unwrap();
+        };
+        let (mut warmed, mut failed) = (HashSet::new(), FailedKeys::default());
+        let refused = end(states(&[(REFUSED, 10)]), Complete);
+        let leg = settle_leg(&mut state, &mut warmed, &mut failed, &keys(0, 10), &refused, "d|p".into(), 0, || 0);
+        marked |= writes_mark(leg, &state);
+        save(&state, marked);
+        assert_eq!((leg, load_state(&dir).failed_at.as_deref()), (LegEnd::Refused, Some("d|p")));
+        let created = end(states(&[(CREATED, 5)]), Complete);
+        let leg = settle_leg(&mut state, &mut warmed, &mut failed, &keys(10, 5), &created, "d|p".into(), 0, || 0);
+        marked |= writes_mark(leg, &state);
+        save(&state, marked);
+        assert_eq!((leg, load_state(&dir).failed_at), (LegEnd::Done, None), "the compile succeeded in the end");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mark_the_compile_loaded_goes_back_only_once_a_leg_wrote_it_and_a_leg_that_clears_it_clears_it() {
+        use super::super::status::{forget_failure, save_state};
+        let dir = temp("mark-loaded");
+        let seed = || save_state(&dir, &GameState { failed_at: Some("d|p".into()), ..GameState::default() }).unwrap();
+        let save = |state: &GameState, marked| {
+            update_state(&dir, |fresh| take_compile_fields(fresh, state, marked)).unwrap();
+        };
+        let (mut warmed, mut failed) = (HashSet::new(), FailedKeys::default());
+        seed();
+        let mut state = load_state(&dir);
+        let mut marked = false;
+        update_state(&dir, |fresh| {
+            forget_failure(fresh, true);
+        })
+        .unwrap();
+        save(&state, marked);
+        assert_eq!(load_state(&dir).failed_at, None, "a game update forgot it before the compile judged its target");
+        let stopped = end(states(&[(WAITING, 10)]), Stopped);
+        let leg = settle_leg(&mut state, &mut warmed, &mut failed, &keys(0, 10), &stopped, "d|p".into(), 0, || 0);
+        marked |= writes_mark(leg, &state);
+        save(&state, marked);
+        assert_eq!(load_state(&dir).failed_at, None, "a leg that judged nothing leaves it forgotten");
+        let refused = end(states(&[(REFUSED, 10)]), Complete);
+        let leg = settle_leg(&mut state, &mut warmed, &mut failed, &keys(0, 10), &refused, "d|p".into(), 0, || 0);
+        marked |= writes_mark(leg, &state);
+        save(&state, marked);
+        assert_eq!(
+            load_state(&dir).failed_at.as_deref(),
+            Some("d|p"),
+            "a refused leg marks it again, same mark or not"
+        );
+
+        seed();
+        let (mut state, mut marked) = (load_state(&dir), false);
+        let created = end(states(&[(CREATED, 5)]), Complete);
+        let leg = settle_leg(&mut state, &mut warmed, &mut failed, &keys(20, 5), &created, "d|p".into(), 0, || 0);
+        marked |= writes_mark(leg, &state);
+        save(&state, marked);
+        assert_eq!(load_state(&dir).failed_at, None, "a compile that created pipelines clears the mark it loaded");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_compile_saves_only_its_fold_flags_and_the_reach_of_the_amd_key_it_judged() {
+        use super::super::amd::GameKey;
+        use super::super::d3dscache::FoldState;
+        let key = |key: &str, reachable| GameKey { key: key.into(), name: "Game.exe".into(), ags: false, reachable };
+        let folded =
+            FoldState { folder: "abc".into(), since_ms: Some(7), kept: true, read_ms: Some(8), ..FoldState::default() };
+        let compiled = GameState {
+            d3dscache: FoldState { damaged: true, traced: true, ..FoldState::default() },
+            game_key: Some(key("dxc:1", true)),
+            ..GameState::default()
+        };
+        let mut fresh =
+            GameState { d3dscache: folded.clone(), game_key: Some(key("dxc:1", false)), ..GameState::default() };
+        take_compile_fields(&mut fresh, &compiled, true);
+        assert_eq!(fresh.d3dscache, FoldState { damaged: true, traced: true, ..folded }, "the fold's fields stay");
+        assert_eq!(fresh.game_key, Some(key("dxc:1", true)), "the compile judged this key");
+        let mut learned = GameState { game_key: Some(key("dxc:2", false)), ..GameState::default() };
+        take_compile_fields(&mut learned, &compiled, false);
+        assert_eq!(learned.game_key, Some(key("dxc:2", false)), "a key learned meanwhile keeps its own reach");
+        let mut none = GameState::default();
+        take_compile_fields(&mut none, &compiled, false);
+        assert_eq!(none.game_key, None, "nor is a key brought back");
+    }
+
+    // ------------ Shader Compiler Staging Tests ------------
+
+    fn target(root: &str, exe: &str, dir: &str) -> Target {
+        Target {
+            root: PathBuf::from(root),
+            exe: PathBuf::from(exe),
+            exe_name: "Game.exe".into(),
+            api: "dx11".into(),
+            gpu: Gpu {
+                vendor: Vendor::Nvidia,
+                name: "GPU".into(),
+                luid: 1,
+                ids: (0x10de, 0x2b85, 0),
+                memory: 0,
+                driver_id: "id".into(),
+                driver_version: "1.0.0.0".into(),
+            },
+            dir: PathBuf::from(dir),
+            ags: None,
+            ray_tracing: true,
+        }
+    }
+
+    #[test]
+    fn amd_stages_the_nt_heap_build_and_every_other_card_the_segment_heap_one() {
+        assert_eq!(warm_exe(gpu::caps(Vendor::Amd)), "peebify-shader-warm-nt.exe");
+        assert_eq!(warm_exe(gpu::caps(Vendor::Nvidia)), "peebify-shader-warm.exe", "NVIDIA keeps the segment heap");
+        assert_eq!(warm_exe(gpu::caps(Vendor::Intel)), "peebify-shader-warm.exe");
+    }
+
+    #[test]
+    fn a_copy_staged_from_one_build_is_staged_again_from_the_other() {
+        let dir = std::env::temp_dir().join(format!("peebify-stage-heap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (segment, nt, staged) = (dir.join(WARM_EXE), dir.join(WARM_NT_EXE), dir.join("Game.exe"));
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_790_000_000);
+        for (path, bytes) in [(&segment, b"segment"), (&nt, b"ntheap!")] {
+            std::fs::write(path, bytes).unwrap();
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(at).unwrap();
+        }
+        place(&segment, &staged, Some(&nt), false).unwrap();
+        assert_eq!(std::fs::read(&staged).unwrap(), b"segment");
+        place(&nt, &staged, Some(&segment), true).unwrap();
+        assert_eq!(std::fs::read(&staged).unwrap(), b"ntheap!", "the same size and write time, other bytes");
+        place(&segment, &staged, None, false).unwrap();
+        assert_eq!(std::fs::read(&staged).unwrap(), b"ntheap!", "a runtime file is only checked by size and time");
+        let later = at + std::time::Duration::from_secs(60);
+        std::fs::File::options().write(true).open(&nt).unwrap().set_modified(later).unwrap();
+        std::fs::write(&staged, b"segmenX").unwrap();
+        std::fs::File::options().write(true).open(&staged).unwrap().set_modified(at).unwrap();
+        place(&segment, &staged, Some(&nt), false).unwrap();
+        assert_eq!(std::fs::read(&staged).unwrap(), b"segmenX", "builds told apart by their stamps are never read");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_compiler_is_staged_at_a_path_that_mirrors_the_install() {
+        let t = target("games\\Root", "games\\Root\\bin\\Game.exe", "data\\game");
+        assert_eq!(stage_path(&t, 0), Path::new("data\\game\\stage\\Root\\bin\\Game.exe"));
+    }
+
+    #[test]
+    fn a_path_too_long_for_windows_falls_back_to_the_exe_name_alone() {
+        let long = "x".repeat(MAX_STAGE_PATH);
+        let t = target(&format!("games\\{long}"), &format!("games\\{long}\\Game.exe"), "data\\game");
+        assert_eq!(stage_path(&t, 0), Path::new("data\\game\\stage\\Game.exe"));
+        assert_eq!(stage_path(&t, 4), Path::new("data\\game\\stage\\4\\Game.exe"));
+    }
+
+    #[test]
+    fn a_staged_copy_that_cant_be_replaced_is_staged_again_under_stage_with_the_same_tail() {
+        let t = target("games\\Root", "games\\Root\\bin\\Game.exe", "data\\game");
+        let held = |path: &Path| match path.starts_with("data\\game\\stage\\2") {
+            true => Ok(()),
+            false => Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        };
+        assert_eq!(first_staged(&t, held), Ok(PathBuf::from("data\\game\\stage\\2\\Root\\bin\\Game.exe")));
+        let mut tried = Vec::new();
+        let never = first_staged(&t, |path| {
+            tried.push(path.to_path_buf());
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        });
+        assert!(never.is_err_and(|e| e.starts_with("could not prepare the compiler")));
+        assert_eq!(tried.len(), STAGE_SLOTS);
+        let mirrored = |path: &PathBuf| path.starts_with("data\\game\\stage") && path.ends_with("Root\\bin\\Game.exe");
+        assert!(tried.iter().all(mirrored));
+    }
+
+    #[test]
+    fn a_copy_staged_under_another_case_is_staged_again_under_the_new_one() {
+        let dir = std::env::temp_dir().join(format!("peebify-stage-case-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("peebify-shader-warm.exe");
+        std::fs::write(&source, b"warm").unwrap();
+        place(&source, &dir.join("client-win64-shipping.exe"), None, true).unwrap();
+        assert!(!recased(&dir.join("client-win64-shipping.exe")));
+        assert!(recased(&dir.join("Client-Win64-Shipping.exe")));
+        place(&source, &dir.join("Client-Win64-Shipping.exe"), None, true).unwrap();
+        let names: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into()).collect();
+        assert!(names.contains(&"Client-Win64-Shipping.exe".to_string()), "{names:?}");
+        assert!(!names.contains(&"client-win64-shipping.exe".to_string()), "{names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_agility_folder_takes_a_safe_relative_path_then_falls_back_in_order() {
+        let exe = Path::new("C:\\Games\\WuWa\\Client\\Binaries\\Win64");
+        let all = |_: &Path| true;
+        assert_eq!(
+            agility_folder(exe, Some(".\\D3D12\\"), all),
+            Some(exe.join("D3D12")),
+            "the exe's own relative path wins when its folder has the core"
+        );
+        assert_eq!(agility_folder(exe, Some("C:\\elsewhere"), all), Some(exe.join("D3D12")), "an absolute path is refused");
+        assert_eq!(agility_folder(exe, Some("..\\..\\steal"), all), Some(exe.join("D3D12")), "a parent escape is refused");
+        assert_eq!(agility_folder(exe, None, |dir| dir.ends_with("x64")), Some(exe.join("D3D12").join("x64")));
+        assert_eq!(agility_folder(exe, Some("..\\no"), |_| false), None, "no folder holds the core");
+        assert_eq!(safe_relative(exe, "sub\\D3D12"), Some(exe.join("sub").join("D3D12")));
+        assert_eq!(safe_relative(exe, ""), None);
+    }
+
+    #[test]
+    fn a_copy_closed_as_it_started_has_its_own_failure_and_names_the_large_page_setting_when_it_is_on() {
+        let plain = closed_at_start("Game.exe", false);
+        assert_eq!(plain.code, Code::StoppedAtStart);
+        assert!(plain.detail.starts_with("Windows closed the compiler's copy of Game.exe before its code ran"));
+        let pages = closed_at_start("Game.exe", true);
+        assert_eq!(pages.code, Code::LargePages);
+        assert!(pages.detail.contains("UseLargePages"), "{}", pages.detail);
+        assert!(!large_pages("peebify-no-such-game.exe"), "an exe name without the setting");
+        assert_eq!(start_failure("peebify-no-such-game.exe").code, Code::StoppedAtStart);
+    }
+
+    // ------------ Which Files A Warm Holds Tests ------------
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("peebify-holders-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_file_this_process_holds_open_names_this_process() {
+        let dir = temp_dir("holders");
+        let path = dir.join("0f6da91d1a2b3c4d.nvph");
+        let held = std::fs::File::create(&path).unwrap();
+        let ids = holders(&path).expect("Windows lists who holds the file");
+        assert!(ids.contains(&(std::process::id() as usize)), "{ids:?}");
+        drop(held);
+        assert!(holders(&dir.join("missing.nvph")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_compile_learns_the_file_it_holds() {
+        const I1: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let dir = temp_dir("sample");
+        std::fs::write(dir.join(I1), vec![0u8; 4_096]).unwrap();
+        std::fs::write(dir.join("index.bin"), [0u8; 10]).unwrap();
+        let held = std::fs::File::open(dir.join(I1)).unwrap();
+        let stop = AtomicBool::new(false);
+        let found = sample_keys(&dir, Folder::Intel, std::process::id(), None, 0, &stop);
+        assert_eq!(found, BTreeSet::from([I1.to_string()]));
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

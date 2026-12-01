@@ -2,9 +2,10 @@
 // Checks the latest GitHub release for a newer launcher, or an older one when rollbacks are allowed.
 // Its setup is downloaded, checked against the release key and unpacked ahead before it is offered or installed.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::LazyLock;
-use std::time::Duration;
+use std::sync::{LazyLock, OnceLock};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -12,18 +13,10 @@ use parking_lot::RwLock;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256, Sha512};
 
-use crate::backend::ok_with;
-use super::host::{self, App};
-use download::{
-    applies, discard, download, fetch_feed, install_dir, is_release_page, next_wait, ready_on_disk, setup_path, stage,
-    still_whole, updates_dir, CheckError,
-};
-use install::{auto_attempts_exhausted, install_and_restart, run_startup_auto_update, InstallOutcome, StartupGateGuard};
-
-mod download;
-mod install;
-pub(crate) use install::{begin_startup_update_gate, restart_and_install_update, startup_update_active};
+use crate::backend::system::host::{self, App};
+use crate::backend::{ok_response, ok_with};
 
 const RELEASES_API: &str = "https://api.github.com/repos/Peebify-Launcher/peebify-launcher-lite/releases";
 const RELEASES_PAGE: &str = "https://github.com/Peebify-Launcher/peebify-launcher-lite/releases";
@@ -613,5 +606,1083 @@ pub(super) fn setting_delta(key: &str, value: &str) -> Option<serde_json::Map<St
     })
 }
 
+// ------------ Update Downloads ------------
+// One client for the GitHub API and the downloads, and the signature and setup brought into download/, checked
+// against GitHub's size and digest and the release key, then recorded in ready.json.
+
+// ------------ GitHub Requests ------------
+// Only https to github.com, api.github.com and *.githubusercontent.com is allowed, redirects included.
+// The ETag kept in feed.json makes an unchanged answer free, and a rate limit holds every check back until reset.
+
+#[derive(Debug)]
+enum CheckError {
+    Limited(String),
+    Refused(String),
+    Failed(String),
+}
+
+impl std::fmt::Display for CheckError {
+    // Writes the check failure's detail for the log.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CheckError::Limited(detail) | CheckError::Refused(detail) | CheckError::Failed(detail) => {
+                f.write_str(detail)
+            }
+        }
+    }
+}
+
+impl From<String> for CheckError {
+    // Turns an error message into a failed check.
+    fn from(detail: String) -> Self {
+        CheckError::Failed(detail)
+    }
+}
+
+impl CheckError {
+    // Returns the short message the window shows for this kind of failure.
+    fn user_facing(&self) -> &'static str {
+        match self {
+            CheckError::Limited(_) => RATE_LIMITED,
+            CheckError::Refused(_) => REFUSED,
+            CheckError::Failed(_) => CHECK_FAILED,
+        }
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct FeedCache {
+    url: String,
+    etag: String,
+    body: String,
+}
+
+// Tells whether an address is plain https on GitHub or its release file hosts.
+fn allowed_url(url: &url::Url) -> bool {
+    let host = url.host_str().map(str::to_ascii_lowercase).unwrap_or_default();
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && (host == "github.com" || host == "api.github.com" || host.ends_with(".githubusercontent.com"))
+}
+
+// Tells whether an address text parses and points at GitHub or its release file hosts.
+fn allowed(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|url| allowed_url(&url))
+}
+
+// Tells whether an address is a page on github.com itself.
+fn is_release_page(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|url| allowed_url(&url) && url.host_str() == Some("github.com"))
+}
+
+// Returns the shared GitHub client, https only and following redirects only within GitHub.
+fn client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        let policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= MAX_REDIRECTS {
+                attempt.error("too many redirects")
+            } else if allowed_url(attempt.url()) {
+                attempt.follow()
+            } else {
+                let host = attempt.url().host_str().unwrap_or("?").to_string();
+                attempt.error(format!("refused a redirect to {host}, which is not GitHub"))
+            }
+        });
+        super::http::builder()
+            .https_only(true)
+            .redirect(policy)
+            .no_gzip()
+            .user_agent(USER_AGENT)
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(30))
+            .build()
+            .expect("reqwest client construction cannot fail with these options")
+    })
+}
+
+// Returns when a rate-limited answer lets the next check run, or nothing when it was not limited.
+fn backoff_until(status: u16, headers: &reqwest::header::HeaderMap, now_ms: i64) -> Option<i64> {
+    if status != 403 && status != 429 {
+        return None;
+    }
+    let number = |name: &str| headers.get(name)?.to_str().ok()?.trim().parse::<i64>().ok();
+    let until = match (super::http::retry_after_secs(headers), number("x-ratelimit-remaining")) {
+        (Some(secs), _) => now_ms + i64::try_from(secs).unwrap_or(i64::MAX / 2).saturating_mul(1000),
+        (None, Some(0)) => number("x-ratelimit-reset").map_or(now_ms + DEFAULT_BACKOFF_MS, |reset| reset * 1000),
+        (None, _) if status == 429 => now_ms + DEFAULT_BACKOFF_MS,
+        _ => return None,
+    };
+    Some(until.clamp(now_ms + 1000, now_ms + MAX_BACKOFF_MS))
+}
+
+// Returns how long to wait before the next check, shorter when a rate limit resets sooner.
+fn next_wait(now_ms: i64, backoff_until: i64) -> Duration {
+    let wait = backoff_until - now_ms;
+    let interval = CHECK_INTERVAL.as_millis() as i64;
+    if wait > 0 && wait < interval {
+        Duration::from_millis(wait as u64 + 1000)
+    } else {
+        CHECK_INTERVAL
+    }
+}
+
+// Reads a JSON file, or nothing when it is missing or does not parse.
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+// Writes a JSON file through a temporary file so a crash never leaves half of it.
+fn write_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+    let temp = path.with_extension("json.tmp");
+    std::fs::write(&temp, bytes)
+        .and_then(|()| std::fs::rename(&temp, path))
+        .map_err(|e| format!("could not write {}: {e}", path.display()))
+}
+
+// Asks GitHub for the latest release with the saved ETag, honouring and recording rate limits.
+async fn fetch_feed(dir: &Path) -> Result<Option<Release>, CheckError> {
+    let url = feed_url();
+    let now = crate::backend::now_ms();
+    if BACKOFF_UNTIL.load(Ordering::SeqCst) > now {
+        return Err(CheckError::Limited("GitHub's rate limit has not reset yet".into()));
+    }
+    let cache_path = dir.join(FEED_NAME);
+    let cached = read_json::<FeedCache>(&cache_path).filter(|cache| cache.url == url && !cache.etag.is_empty());
+    let mut request = client()
+        .get(&url)
+        .timeout(API_TIMEOUT)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", API_VERSION);
+    if let Some(cache) = &cached {
+        request = request.header(reqwest::header::IF_NONE_MATCH, cache.etag.as_str());
+    }
+    let response = request.send().await.map_err(|e| format!("GitHub did not answer: {}", super::http::describe(&e)))?;
+    let status = response.status().as_u16();
+    if let Some(until) = backoff_until(status, response.headers(), now) {
+        BACKOFF_UNTIL.store(until, Ordering::SeqCst);
+        return Err(CheckError::Limited(format!(
+            "GitHub's rate limit was reached (HTTP {status}), waiting {} s",
+            (until - now) / 1000
+        )));
+    }
+    let body = match status {
+        304 => cached
+            .map(|cache| cache.body)
+            .ok_or_else(|| "GitHub said nothing changed, but nothing was saved".to_string())?,
+        404 => return Ok(None),
+        200 => {
+            let etag = response
+                .headers()
+                .get(reqwest::header::ETAG)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            let body = super::http::read_text_capped(response, &url, API_MAX_BYTES).await?;
+            let saved = std::fs::create_dir_all(dir)
+                .map_err(|e| e.to_string())
+                .and_then(|()| write_json(&cache_path, &FeedCache { url: url.clone(), etag, body: body.clone() }));
+            if let Err(e) = saved {
+                log::warn!("Launcher updates: could not keep GitHub's answer: {e}");
+            }
+            body
+        }
+        other => return Err(CheckError::Failed(format!("GitHub answered HTTP {other}"))),
+    };
+    Ok(parse_feed(body.as_bytes())?)
+}
+
+// ------------ Downloading ------------
+// The setup must be exactly the size GitHub lists, match its SHA-256 digest when given and carry a valid signature.
+// Only then is it named and recorded in ready.json.
+
+// Returns the updates folder in the data folder, or nothing before the backend is up.
+fn updates_dir(app: &App) -> Option<PathBuf> {
+    app.try_backend().map(|state| state.user_data.join(DIR_NAME))
+}
+
+// Returns the folder the update's setup and signature are downloaded into.
+fn download_dir(dir: &Path) -> PathBuf {
+    dir.join(DOWNLOAD_DIR_NAME)
+}
+
+// Returns where the downloaded setup of an update is kept.
+fn setup_path(dir: &Path, ready: &Ready) -> PathBuf {
+    download_dir(dir).join(&ready.release.setup_name)
+}
+
+// Gives the folder the running launcher is installed in.
+fn install_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf))
+}
+
+// Tells whether fetching ahead applies, which needs a release build in a real install.
+fn applies() -> bool {
+    !cfg!(debug_assertions) && install_dir().is_some_and(|dir| dir.join(INSTALL_MANIFEST_NAME).is_file())
+}
+
+// Downloads a release's signature text, capped in size.
+async fn fetch_signature(url: &str) -> Result<String, String> {
+    let response = client()
+        .get(url)
+        .timeout(API_TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| format!("the signature download failed: {}", super::http::describe(&e)))?;
+    if !response.status().is_success() {
+        return Err(format!("the signature download answered HTTP {}", response.status().as_u16()));
+    }
+    Ok(super::http::read_text_capped(response, url, SIG_MAX_BYTES).await?.trim().to_string())
+}
+
+// Streams the setup to a file, refusing more bytes than listed, and returns its length and hashes.
+async fn stream_to(url: &str, dest: &Path, size: u64) -> Result<(u64, Vec<u8>, Vec<u8>), String> {
+    use futures::StreamExt;
+    use tokio::io::AsyncWriteExt;
+
+    let response = client()
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("the setup download failed: {}", super::http::describe(&e)))?;
+    if !response.status().is_success() {
+        return Err(format!("the setup download answered HTTP {}", response.status().as_u16()));
+    }
+    if let Some(announced) = response.content_length().filter(|announced| *announced != size) {
+        return Err(format!("GitHub sent {announced} bytes for a setup it lists at {size}"));
+    }
+    let mut file =
+        tokio::fs::File::create(dest).await.map_err(|e| format!("could not create {}: {e}", dest.display()))?;
+    let (mut sha512, mut sha256, mut len) = (Sha512::new(), Sha256::new(), 0u64);
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("the setup download broke off: {}", super::http::describe(&e)))?;
+        len += chunk.len() as u64;
+        if len > size {
+            return Err(format!("GitHub sent more than the {size} bytes it lists"));
+        }
+        sha512.update(&chunk);
+        sha256.update(&chunk);
+        file.write_all(&chunk).await.map_err(|e| format!("could not write the setup: {e}"))?;
+    }
+    file.flush().await.map_err(|e| format!("could not write the setup: {e}"))?;
+    Ok((len, sha512.finalize().to_vec(), sha256.finalize().to_vec()))
+}
+
+// Downloads and checks a release's signature and setup, then records it as ready.
+async fn download(dir: &Path, release: &Release) -> Result<Ready, CheckError> {
+    let refuse = |detail: String| CheckError::Refused(detail);
+    let Some(sig_url) = release.sig_url.as_deref() else {
+        return Err(refuse(format!(
+            "release {} has no {}.sig, so it is not signed",
+            release.version, release.setup_name
+        )));
+    };
+    if release.size == 0 || release.size > SETUP_MAX_BYTES {
+        return Err(refuse(format!("release {} lists a setup of {} bytes", release.version, release.size)));
+    }
+    if let Some(url) = [sig_url, release.setup_url.as_str()].into_iter().find(|url| !allowed(url)) {
+        return Err(refuse(format!("refusing {url}: it is not on GitHub")));
+    }
+    let signature = fetch_signature(sig_url).await?;
+    let folder = download_dir(dir);
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).map_err(|e| format!("could not create {}: {e}", folder.display()))?;
+    let part = folder.join(format!("{}.part", release.setup_name));
+    let started = Instant::now();
+    let fetched = stream_to(&release.setup_url, &part, release.size).await;
+    let checked = fetched.map_err(CheckError::Failed).and_then(|(len, sha512, sha256)| {
+        if len != release.size {
+            return Err(refuse(format!("the setup is {len} bytes, but GitHub lists {}", release.size)));
+        }
+        if release.sha256_hex.as_ref().is_some_and(|expected| *expected != hex::encode(&sha256)) {
+            return Err(refuse("the setup does not match the SHA-256 digest GitHub lists".into()));
+        }
+        let ready = Ready {
+            release: release.clone(),
+            sha512_base64: base64::engine::general_purpose::STANDARD.encode(&sha512),
+            signature: signature.clone(),
+        };
+        verify_ready(&ready).map_err(refuse)?;
+        Ok(ready)
+    });
+    let ready = match checked {
+        Ok(ready) => ready,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&folder);
+            return Err(e);
+        }
+    };
+    std::fs::rename(&part, setup_path(dir, &ready)).map_err(|e| format!("could not keep the setup: {e}"))?;
+    write_json(&folder.join(READY_NAME), &ready)?;
+    log::info!(
+        "Launcher update v{} downloaded and its signature checked in {} ms.",
+        release.version,
+        started.elapsed().as_millis()
+    );
+    Ok(ready)
+}
+
+// Reads the recorded ready update when its setup is still on disk at the listed size.
+fn ready_on_disk(dir: &Path) -> Option<Ready> {
+    let ready: Ready = read_json(&download_dir(dir).join(READY_NAME))?;
+    let fits = safe_file_name(&ready.release.setup_name)
+        && std::fs::metadata(setup_path(dir, &ready)).ok()?.len() == ready.release.size;
+    fits.then_some(ready)
+}
+
+// Reads a file through and gives its length and sha512.
+fn sha512_file(path: &Path) -> std::io::Result<(u64, Vec<u8>)> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha512::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut len = 0u64;
+    loop {
+        let read = file.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+        len += read as u64;
+    }
+    Ok((len, hasher.finalize().to_vec()))
+}
+
+// Tells whether the downloaded setup still hashes and verifies as recorded.
+async fn still_whole(dir: &Path, ready: &Ready) -> bool {
+    let setup = setup_path(dir, ready);
+    let hashed = host::spawn_blocking(move || sha512_file(&setup)).await;
+    let Ok(Ok((len, digest))) = hashed else {
+        return false;
+    };
+    len == ready.release.size
+        && base64::engine::general_purpose::STANDARD.encode(digest) == ready.sha512_base64
+        && verify_ready(ready).is_ok()
+}
+
+// Deletes the downloaded update and any unpacked copy of it beside the install.
+fn discard(dir: &Path) {
+    let folder = download_dir(dir);
+    if !folder.exists() {
+        return;
+    }
+    if let Some(install) = install_dir() {
+        let staged = install.join(STAGED_DIR_NAME);
+        if staged.join(STAGE_STAMP_NAME).is_file() {
+            let _ = std::fs::remove_dir_all(staged);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+    log::info!("Dropped the downloaded launcher update.");
+}
+
+// Runs setup with /STAGE at low priority and tells whether it unpacked within the time allowed.
+async fn stage(setup: &Path, install: &Path) -> bool {
+    use super::process::CREATE_NO_WINDOW;
+    use std::os::windows::process::CommandExt;
+    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+
+    let mut command = std::process::Command::new(setup);
+    command
+        .arg("/STAGE")
+        .arg("--install-dir")
+        .arg(install)
+        .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+    if let Some(dir) = setup.parent() {
+        command.current_dir(dir);
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            log::warn!("Could not start setup to unpack the update: {e}");
+            return false;
+        }
+    };
+    let deadline = Instant::now() + STAGE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    log::warn!("Setup could not unpack the update ({status}).");
+                }
+                return status.success();
+            }
+            Ok(None) if Instant::now() < deadline => tokio::time::sleep(Duration::from_millis(100)).await,
+            other => {
+                log::warn!("Setup did not finish unpacking the update ({other:?}), stopping it.");
+                let _ = child.kill();
+                return false;
+            }
+        }
+    }
+}
+
+// ------------ Installing Updates ------------
+// Hands the checked setup over in /UPDATE mode, tried once per build for an automatic install, and the startup gate
+// that installs an unpacked newer update before the main window shows.
+
+// ------------ Installing ------------
+// Setup runs in /UPDATE mode with this process and folder, waits for the exit, swaps the version in and reopens it.
+// An automatic install takes only a newer version, once per build, without a window on a hidden boot launch.
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AttemptMarker {
+    version: String,
+    sha512_base64: String,
+    attempts: u32,
+    #[serde(default)]
+    from_version: String,
+}
+
+impl AttemptMarker {
+    // Tells whether this marker is for the same update and the same running version.
+    fn covers(&self, ready: &Ready, local_version: &str) -> bool {
+        self.version == ready.release.version
+            && self.sha512_base64 == ready.sha512_base64
+            && self.from_version == local_version
+    }
+
+    // Tells whether the automatic install attempts for the release are used up.
+    fn exhausted(&self) -> bool {
+        self.attempts >= AUTO_INSTALL_ATTEMPTS
+    }
+}
+
+// Reads the saved record of automatic install attempts, if any.
+fn read_attempts(dir: &Path) -> Option<AttemptMarker> {
+    read_json(&dir.join(ATTEMPT_MARKER_NAME))
+}
+
+// Counts one more install attempt for this update from this version and saves it.
+fn record_attempt(dir: &Path, ready: &Ready, local_version: &str) -> Result<(), String> {
+    let attempts =
+        read_attempts(dir).filter(|marker| marker.covers(ready, local_version)).map_or(0, |marker| marker.attempts);
+    let marker = AttemptMarker {
+        version: ready.release.version.clone(),
+        sha512_base64: ready.sha512_base64.clone(),
+        attempts: attempts.saturating_add(1),
+        from_version: local_version.to_string(),
+    };
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    write_json(&dir.join(ATTEMPT_MARKER_NAME), &marker)
+}
+
+// Tells whether this update already used up its automatic install attempts.
+fn auto_attempts_exhausted(dir: &Path, ready: &Ready) -> bool {
+    read_attempts(dir).is_some_and(|marker| marker.covers(ready, host::VERSION) && marker.exhausted())
+}
+
+// Tells whether start-on-boot is on with a minimized or tray start.
+fn boot_action_hides_window(start_on_boot: &Value, action: &Value) -> bool {
+    *start_on_boot == Value::Bool(true) && matches!(action.as_str(), Some("minimized") | Some("tray"))
+}
+
+// Tells whether this is a boot start that keeps the window hidden.
+fn boot_launch_stays_hidden(app: &App) -> bool {
+    super::platform::is_boot_launch()
+        && app.try_backend().is_some_and(|state| {
+            boot_action_hides_window(
+                &state.config.get("behavior.startOnBoot"),
+                &state.config.get("behavior.startOnBootAction"),
+            )
+        })
+}
+
+// Builds setup's /UPDATE arguments with this process and the install folder, silent when headless.
+fn setup_args(pid: u32, install_dir: &Path, headless: bool) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> =
+        vec!["/UPDATE".into(), "--pid".into(), pid.to_string().into(), "--install-dir".into(), install_dir.into()];
+    if headless {
+        args.push("/S".into());
+    }
+    args
+}
+
+// Starts setup detached from the launcher so it survives the exit.
+fn spawn_setup(setup: &Path, args: Vec<std::ffi::OsString>) -> Result<(), String> {
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    use std::os::windows::process::CommandExt;
+
+    let mut command = std::process::Command::new(setup);
+    command.args(args).creation_flags(DETACHED_PROCESS);
+    if let Some(dir) = setup.parent() {
+        command.current_dir(dir);
+    }
+    command.spawn().map(|_| ()).map_err(|e| format!("failed to start setup: {e}"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstallOutcome {
+    Spawned,
+    AutoExhausted,
+}
+
+// Hands off to setup once, and lets a later try run again when it did not start.
+async fn install_and_restart(app: &App, auto: bool) -> Result<InstallOutcome, String> {
+    if INSTALL_SPAWNED.swap(true, Ordering::SeqCst) {
+        log::info!("install-and-restart: setup already started, ignoring.");
+        return Ok(InstallOutcome::Spawned);
+    }
+    let result = hand_off(app, auto).await;
+    if result != Ok(InstallOutcome::Spawned) {
+        INSTALL_SPAWNED.store(false, Ordering::SeqCst);
+    }
+    result
+}
+
+// Checks the offered update once more, starts setup and exits the launcher, refusing what may not install.
+async fn hand_off(app: &App, auto: bool) -> Result<InstallOutcome, String> {
+    let ready = OFFER.read().clone().ok_or(NOTHING_READY)?;
+    let dir = updates_dir(app).ok_or(NOTHING_READY)?;
+    let order = order_of(&ready);
+    match order {
+        VersionOrder::Same => return Err(ALREADY_CURRENT.into()),
+        VersionOrder::RemoteOlder if !rollback_allowed(app) => {
+            return Err(format!(
+                "Peebify {} is older than your v{} and rolling back is turned off.",
+                ready.release.version,
+                host::VERSION
+            ));
+        }
+        _ => {}
+    }
+    if !auto_order_allowed(auto, order) {
+        log::warn!("install-and-restart: automatic install of v{} refused, it is not newer", ready.release.version);
+        return Err(AUTO_NOT_NEWER.into());
+    }
+    if auto && auto_attempts_exhausted(&dir, &ready) {
+        log::warn!(
+            "install-and-restart: automatic update to v{} skipped, it already failed once",
+            ready.release.version
+        );
+        return Ok(InstallOutcome::AutoExhausted);
+    }
+    if !still_whole(&dir, &ready).await {
+        log::warn!("install-and-restart: the downloaded v{} no longer matches its signature", ready.release.version);
+        forget_offer(app, "the download is damaged");
+        discard(&dir);
+        return Err(DAMAGED.into());
+    }
+    let install = install_dir().ok_or(SETUP_WONT_START)?;
+    let visible = super::window::main_view().is_some_and(|view| view.visible.unwrap_or(false));
+    let headless = auto && !visible && boot_launch_stays_hidden(app);
+    if let Err(e) = record_attempt(&dir, &ready, host::VERSION) {
+        log::warn!("install-and-restart: could not record the update attempt: {e}");
+    }
+    spawn_setup(&setup_path(&dir, &ready), setup_args(std::process::id(), &install, headless)).map_err(|e| {
+        log::warn!("install-and-restart: {e}");
+        SETUP_WONT_START.to_string()
+    })?;
+
+    if let Some(state) = app.try_backend() {
+        state.window.begin_exit();
+    }
+    super::window::hide_main();
+    log::info!("install-and-restart: setup is installing v{}, exiting", ready.release.version);
+    super::logger::flush();
+
+    let app = app.clone();
+    host::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        if let Some(state) = app.try_backend() {
+            state.game.playtime.checkpoint();
+        }
+        super::logger::end_session("update handoff");
+        super::window::exit(0);
+    });
+    Ok(InstallOutcome::Spawned)
+}
+
+// Installs the offered update for the window, deferring an automatic one while something runs.
+pub(crate) async fn restart_and_install_update(app: &App, args: &[Value]) -> Result<Value, String> {
+    log::info!("Restart and update triggered from the views.");
+    let auto = args.first().and_then(|params| params.get("auto")).and_then(Value::as_bool) == Some(true);
+    if auto {
+        if let Some(reason) = auto_install_blocker(app) {
+            log::info!("Automatic launcher update deferred because {reason}.");
+            return Ok(ok_with(json!({ "deferred": true })));
+        }
+    }
+    match install_and_restart(app, auto).await {
+        Ok(InstallOutcome::Spawned) => Ok(ok_response()),
+        Ok(InstallOutcome::AutoExhausted) => Ok(ok_with(json!({ "deferred": true, "exhausted": true }))),
+        Err(e) => {
+            log::error!("updater.installAndRestart failed: {e}");
+            *LAST_ERROR.write() = Some(e.clone());
+            Ok(json!({ "success": false, "error": e }))
+        }
+    }
+}
+
+// ------------ Startup Gate ------------
+// With automatic updates, a newer update already unpacked installs at the next start before the main window shows.
+// The gate holds the window back while setup takes over, and lets it show if setup does not start.
+
+// Reads the version stamped on the unpacked update beside the install, if any.
+fn stamped_version(install: &Path) -> Option<String> {
+    let stamp: Value = read_json(&install.join(STAGED_DIR_NAME).join(STAGE_STAMP_NAME))?;
+    stamp["version"].as_str().map(str::to_string)
+}
+
+// Returns the downloaded update when it is newer, signed, unpacked and still has automatic attempts left.
+fn staged_startup_update(app: &App) -> Option<Ready> {
+    if !applies() || !checks_on(app) {
+        return None;
+    }
+    let dir = updates_dir(app)?;
+    let ready = ready_on_disk(&dir)?;
+    let staged = install_dir().and_then(|install| stamped_version(&install));
+    let usable = verify_ready(&ready).is_ok()
+        && order_of(&ready) == VersionOrder::RemoteNewer
+        && staged.as_deref() == Some(ready.release.version.as_str())
+        && !auto_attempts_exhausted(&dir, &ready);
+    usable.then_some(ready)
+}
+
+// Tells whether the main window is held back for a start-up install.
+pub(crate) fn startup_update_active() -> bool {
+    STARTUP_UPDATE_ACTIVE.load(Ordering::SeqCst)
+}
+
+// Holds the main window back when an unpacked update will install at start, and tells whether it did.
+pub(crate) fn begin_startup_update_gate(app: &App) -> bool {
+    let Some(state) = app.try_backend() else {
+        return false;
+    };
+    if !auto_install_chosen(&state.config.get("behavior.updateBehavior")) || boot_launch_stays_hidden(app) {
+        return false;
+    }
+    if auto_install_blocker(app).is_some() || staged_startup_update(app).is_none() {
+        return false;
+    }
+    STARTUP_UPDATE_ACTIVE.store(true, Ordering::SeqCst);
+    log::info!("Holding the main window to install the update unpacked in the background.");
+    true
+}
+
+// Lets the held main window show, after a short grace when the view has not signalled yet.
+fn release_startup_update_gate(app: &App) {
+    if !STARTUP_UPDATE_ACTIVE.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let Some(state) = app.try_backend() else {
+        return;
+    };
+    let window = state.window.clone();
+    if window.renderer_signaled() {
+        window.ready_to_show(super::window::ReadySource::GateRelease);
+        return;
+    }
+    host::spawn(async move {
+        tokio::time::sleep(GATE_REVEAL_GRACE).await;
+        window.ready_to_show(super::window::ReadySource::GateRelease);
+    });
+}
+
+struct StartupGateGuard {
+    app: App,
+    armed: bool,
+}
+
+impl StartupGateGuard {
+    // Makes a guard that releases the start-up window hold when dropped.
+    fn new(app: &App) -> Self {
+        Self { app: app.clone(), armed: true }
+    }
+
+    // Keeps the start-up window hold in place because setup took over.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StartupGateGuard {
+    // Releases the start-up window hold unless the guard was disarmed.
+    fn drop(&mut self) {
+        if self.armed {
+            release_startup_update_gate(&self.app);
+        }
+    }
+}
+
+// Installs the unpacked update before the window opens, and tells whether setup started.
+async fn run_startup_auto_update(app: &App) -> bool {
+    let Some(ready) = staged_startup_update(app) else {
+        return false;
+    };
+    log::info!(
+        "Pre-window update: v{} -> v{}, unpacked in the background, handing off to setup before launch.",
+        host::VERSION,
+        ready.release.version
+    );
+    *OFFER.write() = Some(ready.clone());
+    match install_and_restart(app, true).await {
+        Ok(InstallOutcome::Spawned) => true,
+        Ok(InstallOutcome::AutoExhausted) => {
+            drop_unannounced_offer(&ready);
+            false
+        }
+        Err(e) => {
+            log::warn!("Pre-window update could not start setup: {e}");
+            drop_unannounced_offer(&ready);
+            false
+        }
+    }
+}
+
+// ------------ Tests ------------
+
 #[cfg(test)]
-mod tests;
+mod tests {
+    use std::path::Path;
+
+    use super::{allowed, backoff_until, boot_action_hides_window, read_attempts, record_attempt, setup_args, *};
+
+    // ------------ Launcher Updates Tests ------------
+    // Releases and versions read from GitHub, which update installs and when, the update settings, signatures against
+    // the release key, and the hosts a download may reach.
+
+    fn asset(name: &str) -> GhAsset {
+        GhAsset {
+            name: name.into(),
+            size: 1234,
+            browser_download_url: format!(
+                "https://github.com/Peebify-Launcher/peebify-launcher-lite/releases/download/v/{name}"
+            ),
+            digest: None,
+        }
+    }
+
+    fn gh(tag: &str, prerelease: bool, names: &[&str]) -> GhRelease {
+        GhRelease {
+            tag_name: tag.into(),
+            draft: false,
+            prerelease,
+            html_url: format!("https://github.com/Peebify-Launcher/peebify-launcher-lite/releases/tag/{tag}"),
+            assets: names.iter().map(|name| asset(name)).collect(),
+        }
+    }
+
+    fn release(version: &str) -> Release {
+        Release {
+            version: version.into(),
+            page: RELEASES_PAGE.into(),
+            setup_name: format!("Peebify-Launcher-Lite-Setup-{version}.exe"),
+            setup_url: String::new(),
+            size: 1,
+            sha256_hex: None,
+            sig_url: None,
+        }
+    }
+
+    #[test]
+    fn the_version_comes_from_the_tag() {
+        assert_eq!(version_of_tag("v5.3.3").as_deref(), Some("5.3.3"));
+        assert_eq!(version_of_tag("5.3.3").as_deref(), Some("5.3.3"));
+        assert_eq!(version_of_tag(" V5.4.0-beta.2 ").as_deref(), Some("5.4.0-beta.2"));
+        for bad in ["latest", "v5.3", "vv5.3.3", "", "release-5.3.3"] {
+            assert_eq!(version_of_tag(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_setup_and_its_signature_are_picked_by_name_whatever_number_the_setup_carries() {
+        let misnamed = gh("v5.2.1", false, &["notes.txt", "Peebify-Launcher-Lite-Setup-5.1.2.exe"]);
+        let picked = release_of(&misnamed).unwrap();
+        assert_eq!(
+            (picked.version.as_str(), picked.setup_name.as_str()),
+            ("5.2.1", "Peebify-Launcher-Lite-Setup-5.1.2.exe")
+        );
+        assert_eq!(picked.sig_url, None, "no .sig asset, so the release counts as unsigned");
+
+        let signed = gh(
+            "v5.3.3",
+            false,
+            &["Peebify-Launcher-Lite-Setup-5.3.3.exe.sig", "Peebify-Launcher-Lite-Setup-5.3.3.exe", "other.sig"],
+        );
+        let picked = release_of(&signed).unwrap();
+        assert!(picked
+            .sig_url
+            .as_deref()
+            .is_some_and(|url| url.ends_with("Peebify-Launcher-Lite-Setup-5.3.3.exe.sig")));
+
+        let two = gh(
+            "v5.3.3",
+            true,
+            &[
+                "Peebify-Launcher-Lite-Setup-old.exe",
+                "Peebify-Launcher-Lite-Setup-5.3.3.exe",
+                "Peebify-Launcher-Lite-Setup-5.3.3.exe.sig",
+            ],
+        );
+        assert!(release_of(&two).is_none(), "a pre-release is never offered");
+        let two = GhRelease { prerelease: false, ..two };
+        assert_eq!(release_of(&two).unwrap().setup_name, "Peebify-Launcher-Lite-Setup-5.3.3.exe");
+
+        for names in [
+            &["Peebify-Launcher-Setup-5.3.3.exe"][..],
+            &["Peebify-Launcher-Lite-Setup-.exe"],
+            &["Peebify-Launcher-Lite-Setup-5 3.exe"],
+            &["Peebify-Launcher-Lite-Setup-5.3.3.zip"],
+        ] {
+            assert!(release_of(&gh("v5.3.3", false, names)).is_none(), "{names:?}");
+        }
+        assert!(release_of(&gh("nightly", false, &["Peebify-Launcher-Lite-Setup-5.3.3.exe"])).is_none());
+        let draft = GhRelease { draft: true, ..gh("v5.3.3", false, &["Peebify-Launcher-Lite-Setup-5.3.3.exe"]) };
+        assert!(release_of(&draft).is_none());
+    }
+
+    #[test]
+    fn github_digests_and_pages_are_read_only_when_well_formed() {
+        let hex = "ab".repeat(32);
+        assert_eq!(sha256_of_digest(&format!("sha256:{}", hex.to_uppercase())), Some(hex.clone()));
+        assert_eq!(sha256_of_digest(&format!("sha512:{hex}")), None);
+        assert_eq!(sha256_of_digest("sha256:abc"), None);
+        let mut odd = gh("v5.3.3", false, &["Peebify-Launcher-Lite-Setup-5.3.3.exe"]);
+        odd.html_url = "https://evil.example/releases".into();
+        assert_eq!(release_of(&odd).unwrap().page, RELEASES_PAGE);
+    }
+
+    #[test]
+    fn the_latest_release_is_read_and_older_ones_are_offered_only_as_allowed_rollbacks() {
+        assert_eq!(feed_url(), format!("{RELEASES_API}/latest"));
+        let body = serde_json::to_vec(&json!({ "tag_name": "v5.3.3", "prerelease": true, "assets": [] })).unwrap();
+        assert_eq!(parse_feed(&body).unwrap(), None);
+        assert!(parse_feed(b"[]").is_err());
+        assert_eq!(compare_versions("5.3.3", "5.3.2"), VersionOrder::RemoteNewer);
+        assert_eq!(compare_versions("5.2.1", "5.3.2"), VersionOrder::RemoteOlder);
+        assert_eq!(compare_versions("5.3.2", "5.3.2"), VersionOrder::Same);
+        assert_eq!(compare_versions("nightly", "5.3.2"), VersionOrder::Same);
+        assert!(offerable(VersionOrder::RemoteNewer, false));
+        assert!(offerable(VersionOrder::RemoteOlder, true));
+        assert!(!offerable(VersionOrder::RemoteOlder, false));
+        assert!(!offerable(VersionOrder::Same, true));
+    }
+
+    #[test]
+    fn an_automatic_update_only_installs_a_newer_build() {
+        assert!(auto_order_allowed(true, VersionOrder::RemoteNewer));
+        assert!(!auto_order_allowed(true, VersionOrder::Same));
+        assert!(!auto_order_allowed(true, VersionOrder::RemoteOlder));
+        assert!(auto_order_allowed(false, VersionOrder::RemoteOlder));
+    }
+
+    #[test]
+    fn an_update_found_at_start_installs_at_once_only_with_automatic_updates_and_nothing_running() {
+        let newer = VersionOrder::RemoteNewer;
+        assert_eq!(found_update(true, true, newer, None), FoundUpdate::InstallNow);
+        assert_eq!(found_update(false, true, newer, None), FoundUpdate::Offer, "already open, the countdown asks");
+        assert_eq!(found_update(true, false, newer, None), FoundUpdate::Offer);
+        assert_eq!(found_update(true, true, VersionOrder::RemoteOlder, None), FoundUpdate::Offer);
+        assert_eq!(found_update(true, true, VersionOrder::Same, None), FoundUpdate::Offer);
+        let game = auto_install_deferral(true, false);
+        assert_eq!(found_update(true, true, newer, game), FoundUpdate::WaitFor("a game is running or launching"));
+        let queue = auto_install_deferral(false, true);
+        assert_eq!(found_update(true, true, newer, queue), FoundUpdate::WaitFor("a download job is running"));
+    }
+
+    #[test]
+    fn only_the_auto_install_setting_counts_and_a_malformed_rollback_setting_refuses() {
+        assert!(auto_install_chosen(&json!("auto-install")));
+        assert!(!auto_install_chosen(&json!("notify")));
+        assert!(!auto_install_chosen(&json!("auto")));
+        assert!(!auto_install_chosen(&Value::Null));
+        assert!(rollback_setting_allows(&json!(true)) && rollback_setting_allows(&json!("true")));
+        for refused in [Value::Null, json!(1), json!("yes"), json!(false), json!("false")] {
+            assert!(!rollback_setting_allows(&refused), "{refused}");
+        }
+        assert!(boot_action_hides_window(&json!(true), &json!("tray")));
+        assert!(!boot_action_hides_window(&json!(false), &json!("tray")));
+        assert!(!boot_action_hides_window(&json!(true), &json!("open")));
+    }
+
+    #[test]
+    fn one_failed_attempt_stops_further_automatic_updates_to_that_build() {
+        let dir = std::env::temp_dir().join(format!("peebify-lite-attempts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let build = Ready { release: release("9.9.9"), sha512_base64: "c2hh".into(), signature: String::new() };
+        assert!(read_attempts(&dir).is_none());
+        record_attempt(&dir, &build, "9.9.8").unwrap();
+        let stored = read_attempts(&dir).unwrap();
+        assert!(stored.covers(&build, "9.9.8") && stored.exhausted());
+        assert!(!stored.covers(&build, "9.9.7"), "a different launcher build gets a fresh automatic attempt");
+        let rebuilt = Ready { sha512_base64: "bmV3".into(), ..build };
+        assert!(!stored.covers(&rebuilt, "9.9.8"), "a re-signed build gets its own attempt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unannounced_offer_is_dropped_only_while_it_is_still_the_one_on_offer() {
+        let startup = Ready { release: release("9.9.9"), sha512_base64: "c2hh".into(), signature: String::new() };
+        *OFFER.write() = Some(startup.clone());
+        drop_unannounced_offer(&startup);
+        assert!(OFFER.read().is_none());
+        let newer = Ready { release: release("9.9.10"), ..startup.clone() };
+        *OFFER.write() = Some(newer.clone());
+        drop_unannounced_offer(&startup);
+        assert_eq!(OFFER.read().as_ref(), Some(&newer));
+        *OFFER.write() = None;
+    }
+
+    #[test]
+    fn the_update_settings_map_between_the_config_and_the_interface() {
+        let mut behavior = serde_json::Map::new();
+        behavior.insert("updateBranch".into(), json!("beta"));
+        behavior.insert("updateBehavior".into(), json!("sometimes"));
+        heal_update_settings(&mut behavior);
+        assert!(!behavior.contains_key("updateBranch"));
+        assert_eq!(behavior["updateBehavior"], json!("auto-install"));
+        let mut flat = serde_json::Map::new();
+        settings_view(&behavior, &mut flat);
+        assert_eq!(flat["updateBehavior"], json!("auto"));
+        assert_eq!(setting_delta("updateBehavior", "auto").unwrap()["updateBehavior"], json!("auto-install"));
+        assert_eq!(setting_delta("updateBehavior", "notify").unwrap()["updateBehavior"], json!("notify"));
+        assert!(setting_delta("allowRollback", "true").is_none());
+    }
+
+    fn test_key(seed: u8) -> ed25519_dalek::SigningKey {
+        ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+    }
+
+    fn sign(key: &ed25519_dalek::SigningKey, version: &str, filename: &str, size: u64, sha: &str) -> String {
+        use ed25519_dalek::Signer;
+        let signature = key.sign(&signing_payload(version, filename, size, sha));
+        base64::engine::general_purpose::STANDARD.encode(signature.to_bytes())
+    }
+
+    #[test]
+    fn the_signing_payload_matches_the_release_signer() {
+        assert_eq!(
+            signing_payload("5.3.3", "Peebify-Launcher-Lite-Setup-5.3.3.exe", 1234, "c2hh"),
+            b"peebify-release-v1\n5.3.3\nPeebify-Launcher-Lite-Setup-5.3.3.exe\n1234\nc2hh".to_vec()
+        );
+    }
+
+    #[test]
+    fn a_good_signature_passes_and_a_tampered_field_fails() {
+        let key = test_key(7);
+        let keys = [key.verifying_key()];
+        let name = "Peebify-Launcher-Lite-Setup-5.1.2.exe";
+        let sig = sign(&key, "5.2.1", name, 1234, "c2hh");
+        let verify = |version: &str, filename: &str, size: u64, sha: &str| {
+            verify_with_keys(&keys, version, filename, size, sha, Some(&sig))
+        };
+        assert!(verify("5.2.1", name, 1234, "c2hh").is_ok());
+        assert!(verify("5.1.2", name, 1234, "c2hh").is_err(), "the tag's version is what is signed");
+        assert!(verify("5.2.1", "Peebify-Launcher-Lite-Setup-5.2.1.exe", 1234, "c2hh").is_err());
+        assert!(verify("5.2.1", name, 1235, "c2hh").is_err());
+        assert!(verify("5.2.1", name, 1234, "c2hi").is_err());
+        let stranger = sign(&test_key(9), "5.2.1", name, 1234, "c2hh");
+        assert!(verify_with_keys(&keys, "5.2.1", name, 1234, "c2hh", Some(&stranger)).is_err());
+        assert!(verify_with_keys(&[], "5.2.1", name, 1234, "c2hh", Some(&sig)).is_err(), "no key fails closed");
+    }
+
+    #[test]
+    fn a_missing_or_malformed_signature_is_refused() {
+        let keys = [test_key(7).verifying_key()];
+        let check = |sig: Option<&str>| verify_with_keys(&keys, "5.3.3", "setup.exe", 1, "c2hh", sig);
+        assert!(check(None).unwrap_err().contains("not signed"));
+        assert!(check(Some(" \n")).unwrap_err().contains("not signed"));
+        assert!(check(Some("not base64!")).unwrap_err().contains("malformed"));
+        let short = base64::engine::general_purpose::STANDARD.encode([0u8; 63]);
+        assert!(check(Some(&short)).unwrap_err().contains("wrong length"));
+    }
+
+    #[test]
+    fn the_compiled_release_key_decodes() {
+        assert_eq!(trusted_release_keys().len(), RELEASE_PUBLIC_KEYS.len());
+        assert!(!RELEASE_PUBLIC_KEYS.is_empty());
+    }
+
+    #[test]
+    fn only_https_github_hosts_are_reached() {
+        for good in [
+            "https://api.github.com/repos/Peebify-Launcher/peebify-launcher-lite/releases/latest",
+            "https://github.com/Peebify-Launcher/peebify-launcher-lite/releases/download/v5.3.3/x.exe",
+            "https://objects.githubusercontent.com/github-production-release-asset/x",
+            "https://release-assets.githubusercontent.com/x",
+            "https://GitHub.com:443/x",
+        ] {
+            assert!(allowed(good), "{good}");
+        }
+        for bad in [
+            "http://github.com/x",
+            "https://github.com.evil.com/x",
+            "https://evilgithubusercontent.com/x",
+            "https://githubusercontent.com.evil.com/x",
+            "https://github.com:8443/x",
+            "https://user@github.com/x",
+            "https://gist.github.io/x",
+            "file:///C:/x.exe",
+            "not a url",
+        ] {
+            assert!(!allowed(bad), "{bad}");
+        }
+        assert!(is_release_page("https://github.com/Peebify-Launcher/peebify-launcher-lite/releases/tag/v5.3.3"));
+        assert!(!is_release_page("https://objects.githubusercontent.com/x"));
+    }
+
+    fn headers(pairs: &[(&'static str, &str)]) -> reqwest::header::HeaderMap {
+        let mut map = reqwest::header::HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(*name, value.parse().unwrap());
+        }
+        map
+    }
+
+    #[test]
+    fn a_rate_limit_backs_off_until_github_says() {
+        let now = 1_700_000_000_000;
+        let spent = headers(&[("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", "1700000600")]);
+        assert_eq!(backoff_until(403, &spent, now), Some(1_700_000_600_000));
+        assert_eq!(backoff_until(429, &headers(&[("retry-after", "30")]), now), Some(now + 30_000));
+        assert_eq!(backoff_until(403, &headers(&[("retry-after", "90")]), now), Some(now + 90_000));
+        assert_eq!(backoff_until(429, &headers(&[]), now), Some(now + DEFAULT_BACKOFF_MS));
+        assert_eq!(
+            backoff_until(403, &headers(&[("x-ratelimit-remaining", "12")]), now),
+            None,
+            "a plain 403 is no limit"
+        );
+        assert_eq!(backoff_until(200, &spent, now), None);
+        let past = headers(&[("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", "1")]);
+        assert_eq!(backoff_until(403, &past, now), Some(now + 1000));
+        assert_eq!(backoff_until(429, &headers(&[("retry-after", "99999999")]), now), Some(now + MAX_BACKOFF_MS));
+
+        assert_eq!(next_wait(now, 0), CHECK_INTERVAL);
+        assert_eq!(next_wait(now, now + 600_000), Duration::from_millis(601_000));
+        assert_eq!(next_wait(now, now + MAX_BACKOFF_MS), CHECK_INTERVAL);
+    }
+
+    #[test]
+    fn only_a_signed_check_failure_reads_as_refused() {
+        assert_eq!(CheckError::Limited(String::new()).user_facing(), RATE_LIMITED);
+        assert_eq!(CheckError::Refused(String::new()).user_facing(), REFUSED);
+        assert_eq!(CheckError::from("x".to_string()).user_facing(), CHECK_FAILED);
+    }
+
+    #[test]
+    fn setup_gets_the_update_switches() {
+        let text = |headless| -> Vec<String> {
+            let args = setup_args(42, Path::new(r"D:\Peebify"), headless);
+            args.iter().map(|a| a.to_string_lossy().into_owned()).collect()
+        };
+        assert_eq!(text(false), ["/UPDATE", "--pid", "42", "--install-dir", r"D:\Peebify"]);
+        assert_eq!(text(true).last().map(String::as_str), Some("/S"), "a hidden boot launch updates without a window");
+    }
+
+    #[test]
+    fn a_ready_record_round_trips_and_a_mismatched_hash_fails_its_check() {
+        let key = test_key(7);
+        let name = "Peebify-Launcher-Lite-Setup-5.3.3.exe";
+        let signature = sign(&key, "5.3.3", name, 1, "c2hh");
+        let ready = Ready { release: release("5.3.3"), sha512_base64: "c2hh".into(), signature };
+        let parsed: Ready = serde_json::from_slice(&serde_json::to_vec(&ready).unwrap()).unwrap();
+        assert_eq!(parsed, ready);
+        assert!(verify_ready(&ready).is_err(), "signed by a test key, not the release key");
+    }
+}

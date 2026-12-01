@@ -136,7 +136,7 @@ pub(crate) fn wake() -> bool {
 
 // Tells whether any window wants frames, a scroll is easing or an animated picture is playing.
 fn wanted(ui: &mut Ui) -> bool {
-    !ui.slot::<Pacer>().counts.is_empty() || !scroll::moving().is_empty() || image::rolling()
+    !ui.slot::<Pacer>().counts.is_empty() || !scroll::moving().is_empty() || image::film::rolling()
 }
 
 // Counts one more or one fewer part of a window that wants frames, and starts or rests the pacer to match.
@@ -185,7 +185,7 @@ fn framed(ui: &mut Ui, line: &Line) {
 // Returns the due time of the next picture frame when only pictures move, or nothing otherwise.
 fn deadline(ui: &mut Ui) -> Option<Instant> {
     let counted = !ui.slot::<Pacer>().counts.is_empty();
-    pictures_only(counted, !scroll::moving().is_empty(), image::rolling(), image::due())
+    pictures_only(counted, !scroll::moving().is_empty(), image::film::rolling(), image::film::due())
 }
 
 // Returns the due time only when pictures are the sole thing moving.
@@ -202,7 +202,7 @@ pub fn step(ui: &mut Ui) -> bool {
     for window in scrolled {
         flush::scrolled(ui, now, window);
     }
-    image::roll(ui, now);
+    image::film::roll(ui, now);
     wanted(ui)
 }
 
@@ -234,19 +234,22 @@ fn quit(_: &mut Ui) {
 }
 
 // ------------ Tests ------------
-// The counts, then a real pacer thread whose frame wait only sleeps: one post per waiting job, sleeping and waking.
-// It wakes for a moving scroll, sleeps once it settles, ends when asked, and holds back for a due picture frame.
 
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::time::Instant;
 
-    use super::*;
+    use crate::Rect;
     use crate::look::Content;
     use crate::scroll::{Axis, Bar, ScrollLook};
     use crate::thread::seat;
-    use crate::Rect;
+
+    use super::*;
+
+    // ------------ Frame Pacer Tests ------------
+    // The counts, then a real pacer thread whose frame wait only sleeps: one post per waiting job, sleeping and waking.
+    // It wakes for a moving scroll, sleeps once it settles, ends when asked, and holds back for a due picture frame.
 
     pub(crate) fn awake() {
         hold(Some(Arc::new(Line::default())));

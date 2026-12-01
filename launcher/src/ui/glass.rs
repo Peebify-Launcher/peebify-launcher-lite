@@ -3,13 +3,17 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use windows::core::{Error, IInspectable, Interface, Result, GUID, HSTRING, PCWSTR};
 use windows::Foundation::{IPropertyValue, PropertyValue};
 use windows::Graphics::Effects::{
     IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectSource_Impl, IGraphicsEffect_Impl,
+};
+use windows::UI::Composition::{
+    CompositionColorBrush, CompositionEffectBrush, CompositionEffectFactory, CompositionEffectSourceParameter,
+    CompositionPropertySet, CompositionRoundedRectangleGeometry, CompositionSpriteShape, CompositionStretch,
+    CompositionSurfaceBrush, Compositor, ContainerVisual, ICompositionSurface, ShapeVisual, SpriteVisual, Visual,
 };
 use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_BORDER_MODE_HARD, D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED};
@@ -22,22 +26,17 @@ use windows::Win32::System::WinRT::Graphics::Direct2D::{
     IGraphicsEffectD2D1Interop, IGraphicsEffectD2D1Interop_Impl, GRAPHICS_EFFECT_PROPERTY_MAPPING,
     GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
 };
-use windows::UI::Composition::{
-    CompositionColorBrush, CompositionEffectBrush, CompositionEffectFactory, CompositionEffectSourceParameter,
-    CompositionPropertySet, CompositionRoundedRectangleGeometry, CompositionSpriteShape, CompositionStretch,
-    CompositionSurfaceBrush, Compositor, ContainerVisual, ICompositionSurface, ShapeVisual, SpriteVisual, Visual,
-};
+use windows::core::{Error, IInspectable, Interface, Result, GUID, HSTRING, PCWSTR};
 use windows_collections::IIterable;
 use windows_core::implement;
 use windows_numerics::{Vector2, Vector3};
 
 use crate::compose::{self, Compose, Rim};
-use crate::devices;
 use crate::look::{Border, BoxLook, Content, Corners, Shadow};
 use crate::scene::{NodeId, Property};
 use crate::spring::Motion;
 use crate::text::Drawn;
-use crate::{Color, Rect};
+use crate::{devices, Color, Rect};
 
 pub(crate) const BLUR_AMOUNT: &str = "Blur.BlurAmount";
 const SATURATION: &str = "Saturate.Saturation";
@@ -563,11 +562,13 @@ pub(crate) fn discard(c: &mut Compose, id: NodeId) {
 }
 
 // ------------ Tests ------------
-// The glass rule, its compositor expressions, the effect descriptions and one pixel on a software device.
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------ Glass Tests ------------
+    // The glass rule, its compositor expressions, the effect descriptions and one pixel on a software device.
 
     fn look(blur: f32, saturate: f32, brightness: f32) -> GlassLook {
         GlassLook {

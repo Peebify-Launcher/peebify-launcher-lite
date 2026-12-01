@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["launcher", "installer", "helpers", "helpers/recorder", "launcher/src/transfer", "launcher/src/ui", "xtask"]
+members = ["launcher", "launcher/src/ui", "launcher/src/transfer", "installer", "helpers", "helpers/recorder", "xtask"]
 
 [profile.release]
 panic = "abort"

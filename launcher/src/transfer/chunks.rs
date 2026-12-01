@@ -1,21 +1,29 @@
-// ------------ Chunk Transfers ------------
-// Fetches small whole bodies such as Sophon chunks and hands each one to a sink that decodes and writes it, off the connection.
+// ------------ Chunk, Package And Range Fetches ------------
+// The fetches that are not a file list: small whole bodies such as Sophon chunks handed to a sink, one package of
+// unknown size written to a file, and byte ranges of a remote archive read on demand.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use parking_lot::Mutex;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 
 use crate::files::{is_host_outage, JobHooks, CANCELLED};
 use crate::fsx::{self, FailureKind};
 use crate::ledger::{Ledger, Sealed};
 use crate::net;
-use crate::retry::{is_protocol_error, pushes_back, NetWait};
-use crate::runtime::TransferRuntime;
+use crate::net::{is_protocol_error, next_attempt, pushes_back, NetWait};
+use crate::part::PartIdentity;
+use crate::runtime::{Slot, TransferRuntime};
+
+// ------------ Chunk Transfers ------------
+// Fetches small whole bodies such as Sophon chunks and hands each one to a sink that decodes and writes it, off the connection.
 
 const MEMORY_BUDGET_MIB: u32 = 256;
 const MAX_REFETCHES: u32 = 3;
@@ -382,5 +390,320 @@ impl Chunks {
         }
         drop(slots);
         Ok(body.freeze())
+    }
+}
+
+// ------------ Package Downloads ------------
+// One body of unknown size written to a file, for mods and mod tools, on the shared connections, speed limit and retry rules.
+
+const POLL: Duration = Duration::from_millis(250);
+const WRITE_BUFFER: usize = 1 << 20;
+
+pub type Refusal<'a> = &'a (dyn Fn(u64, u64) -> Option<String> + Sync);
+
+// Downloads one body to a file with retries and resume, returning the bytes written.
+pub async fn download_stream<F: FnMut(u64, u64)>(
+    rt: &Arc<TransferRuntime>,
+    hooks: &dyn JobHooks,
+    url: &str,
+    dest: &Path,
+    refusal: Refusal<'_>,
+    on_progress: &mut F,
+) -> Result<u64, String> {
+    let net_wait = NetWait::default();
+    let mut attempt = 0u32;
+    let mut resume: Option<(u64, String)> = None;
+    loop {
+        let epoch = hooks.gate().transfer_epoch();
+        match fetch_once(rt, hooks, url, dest, refusal, &mut resume, on_progress).await {
+            Ok(written) => return Ok(written),
+            Err(Failure::Final(e)) => return Err(e),
+            Err(Failure::Again(e)) => next_attempt(rt, hooks, &net_wait, url, e, epoch, &mut attempt).await?,
+        }
+    }
+}
+
+enum Failure {
+    Final(String),
+    Again(String),
+}
+
+// Makes one attempt at the body, resuming where the last one stopped when the server allows it.
+async fn fetch_once<F: FnMut(u64, u64)>(
+    rt: &Arc<TransferRuntime>,
+    hooks: &dyn JobHooks,
+    url: &str,
+    dest: &Path,
+    refusal: Refusal<'_>,
+    resume: &mut Option<(u64, String)>,
+    on_progress: &mut F,
+) -> Result<u64, Failure> {
+    let again = Failure::Again;
+    let host = net::url_host(url);
+    let slots = loop {
+        tokio::select! {
+            slots = rt.connection(&host) => break slots,
+            _ = tokio::time::sleep(POLL) => {
+                if hooks.gate().is_cancelled() {
+                    return Err(Failure::Final(CANCELLED.to_string()));
+                }
+            }
+        }
+    };
+    let mut request = rt.client_for(&host).get(url);
+    if let Some((from, validator)) = resume.as_ref() {
+        request = request
+            .header(reqwest::header::RANGE, format!("bytes={from}-"))
+            .header(reqwest::header::IF_RANGE, validator.as_str());
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|e| again(format!("Request error: {}", net::describe(&e))))?;
+    net::note_protocol(url, response.version());
+    let status = response.status().as_u16();
+    let from = match (status, resume.as_ref()) {
+        (206, Some((from, _))) => {
+            let starts = response
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.trim_start().starts_with(&format!("bytes {from}-")));
+            if !starts {
+                *resume = None;
+                return Err(again(format!("Stream error: unexpected Content-Range for {url}")));
+            }
+            *from
+        }
+        (200, _) => 0,
+        _ => return Err(again(format!("HTTP Error: {status} for URL {url}"))),
+    };
+    let announced = response.content_length().map_or(0, |len| from + len);
+    if let Some(refused) = refusal(0, announced) {
+        return Err(Failure::Final(refused));
+    }
+    let validator = PartIdentity::default()
+        .with_validators(response.headers())
+        .if_range()
+        .map(str::to_string);
+
+    let file = if from > 0 {
+        tokio::fs::OpenOptions::new().append(true).open(dest).await
+    } else {
+        tokio::fs::File::create(dest).await
+    }
+    .map_err(|e| Failure::Final(fsx::fmt_io(&format!("Could not create {}", dest.display()), &e)))?;
+    let mut file = tokio::io::BufWriter::with_capacity(WRITE_BUFFER, file);
+    let mut written = from;
+    let mut stream = response.bytes_stream();
+    let stall = rt.config.stall_timeout;
+    let mut idle = Duration::ZERO;
+    let outcome: Result<(), Failure> = loop {
+        if hooks.gate().is_cancelled() {
+            break Err(Failure::Final(CANCELLED.to_string()));
+        }
+        let wait = POLL.min(stall.saturating_sub(idle)).max(Duration::from_millis(1));
+        let chunk = match tokio::time::timeout(wait, stream.next()).await {
+            Err(_) => {
+                idle += wait;
+                if idle >= stall {
+                    break Err(again("Download stalled. The connection went idle.".to_string()));
+                }
+                continue;
+            }
+            Ok(None) => break Ok(()),
+            Ok(Some(Err(e))) => break Err(again(format!("Stream error: {}", net::describe(&e)))),
+            Ok(Some(Ok(chunk))) => chunk,
+        };
+        idle = Duration::ZERO;
+        if let Some(refused) = refusal(written + chunk.len() as u64, announced) {
+            break Err(Failure::Final(refused));
+        }
+        rt.limiter.consume(chunk.len() as u64).await;
+        if let Err(e) = file.write_all(&chunk).await {
+            break Err(Failure::Final(fsx::fmt_io("Write error", &e)));
+        }
+        written += chunk.len() as u64;
+        on_progress(written, announced);
+    };
+    drop(stream);
+    drop(slots);
+    let flushed = file.flush().await;
+    match outcome {
+        Ok(()) => {
+            flushed.map_err(|e| Failure::Final(fsx::fmt_io("Write error", &e)))?;
+            if announced > 0 && written < announced {
+                *resume = validator.map(|v| (written, v));
+                return Err(again(format!(
+                    "Stream error: the connection closed after {written} of {announced} bytes"
+                )));
+            }
+            Ok(written)
+        }
+        Err(Failure::Again(e)) => {
+            *resume = match (flushed, validator) {
+                (Ok(()), Some(v)) if written > 0 => Some((written, v)),
+                _ => None,
+            };
+            Err(Failure::Again(e))
+        }
+        Err(final_error) => Err(final_error),
+    }
+}
+
+// ------------ Remote Ranges ------------
+// Byte ranges of a remote archive fetched on demand, for readers that seek through it on the server, on the shared connections and speed limit.
+
+pub const RANGE_IGNORED: &str = "CDN ignored the Range request (returned 200)";
+
+pub struct RangeReader {
+    rt: Arc<TransferRuntime>,
+    net_wait: NetWait,
+}
+
+pub struct RangeBody {
+    stream: Pin<Box<dyn Stream<Item = reqwest::Result<bytes::Bytes>> + Send>>,
+    _slots: (Slot, Slot),
+    rt: Arc<TransferRuntime>,
+    cancelled: Arc<AtomicBool>,
+    left: u64,
+}
+
+impl RangeBody {
+    // Returns how many bytes of the range have not arrived yet.
+    pub fn left(&self) -> u64 {
+        self.left
+    }
+
+    // Returns the next piece of the range under the speed limit, or none at the end, failing on a stall.
+    pub async fn next(&mut self) -> Result<Option<bytes::Bytes>, String> {
+        if self.left == 0 {
+            return Ok(None);
+        }
+        let stall = self.rt.config.stall_timeout;
+        let mut idle = Duration::ZERO;
+        loop {
+            if self.cancelled.load(Ordering::SeqCst) {
+                return Err(CANCELLED.to_string());
+            }
+            let wait = POLL.min(stall.saturating_sub(idle)).max(Duration::from_millis(1));
+            match tokio::time::timeout(wait, self.stream.next()).await {
+                Err(_) => {
+                    idle += wait;
+                    if idle >= stall {
+                        return Err("Download stalled. The connection went idle.".to_string());
+                    }
+                }
+                Ok(None) => {
+                    return Err(format!(
+                        "Stream error: the connection closed with {} bytes of the range left",
+                        self.left
+                    ))
+                }
+                Ok(Some(Err(e))) => return Err(format!("Stream error: {}", net::describe(&e))),
+                Ok(Some(Ok(chunk))) => {
+                    if chunk.len() as u64 > self.left {
+                        return Err("Stream error: the server sent more than the range".to_string());
+                    }
+                    self.rt.limiter.consume(chunk.len() as u64).await;
+                    self.left -= chunk.len() as u64;
+                    return Ok(Some(chunk));
+                }
+            }
+        }
+    }
+}
+
+impl RangeReader {
+    // Creates a range reader on the shared runtime with its own outage tracking.
+    pub fn new(rt: Arc<TransferRuntime>) -> Self {
+        Self {
+            rt,
+            net_wait: NetWait::default(),
+        }
+    }
+
+    // Opens a range as a stream, retrying failures but giving up at once when the server ignores ranges.
+    pub async fn open(&self, hooks: &dyn JobHooks, url: &str, start: u64, end: u64) -> Result<RangeBody, String> {
+        let mut attempt = 0u32;
+        loop {
+            let epoch = hooks.gate().transfer_epoch();
+            match self.open_once(hooks, url, start, end).await {
+                Ok(body) => {
+                    self.net_wait.clear(url);
+                    return Ok(body);
+                }
+                Err(e) if e == RANGE_IGNORED => return Err(e),
+                Err(e) => next_attempt(&self.rt, hooks, &self.net_wait, url, e, epoch, &mut attempt).await?,
+            }
+        }
+    }
+
+    // Fetches a whole range into memory, retrying failures but not a server that ignores ranges.
+    pub async fn fetch(&self, hooks: &dyn JobHooks, url: &str, start: u64, end: u64) -> Result<bytes::Bytes, String> {
+        let mut attempt = 0u32;
+        loop {
+            let epoch = hooks.gate().transfer_epoch();
+            let read = async {
+                let mut body = self.open_once(hooks, url, start, end).await?;
+                let mut out = bytes::BytesMut::with_capacity((end - start) as usize);
+                while let Some(piece) = body.next().await? {
+                    out.extend_from_slice(&piece);
+                }
+                Ok::<_, String>(out.freeze())
+            };
+            match read.await {
+                Ok(bytes) => {
+                    self.net_wait.clear(url);
+                    return Ok(bytes);
+                }
+                Err(e) if e == RANGE_IGNORED => return Err(e),
+                Err(e) => next_attempt(&self.rt, hooks, &self.net_wait, url, e, epoch, &mut attempt).await?,
+            }
+        }
+    }
+
+    // Takes a connection slot and sends one range request, checking the server answered with that range.
+    async fn open_once(&self, hooks: &dyn JobHooks, url: &str, start: u64, end: u64) -> Result<RangeBody, String> {
+        let host = net::url_host(url);
+        let slots = loop {
+            tokio::select! {
+                slots = self.rt.connection(&host) => break slots,
+                _ = tokio::time::sleep(POLL) => {
+                    if hooks.gate().is_cancelled() {
+                        return Err(CANCELLED.to_string());
+                    }
+                }
+            }
+        };
+        let response = self
+            .rt
+            .client_for(&host)
+            .get(url)
+            .header(reqwest::header::RANGE, format!("bytes={start}-{}", end - 1))
+            .send()
+            .await
+            .map_err(|e| format!("Request error: {}", net::describe(&e)))?;
+        net::note_protocol(url, response.version());
+        match response.status().as_u16() {
+            206 => {}
+            200 => return Err(RANGE_IGNORED.to_string()),
+            status => return Err(format!("HTTP Error: {status} for URL {url}")),
+        }
+        let starts_right = response
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .is_none_or(|v| v.trim_start().starts_with(&format!("bytes {start}-")));
+        if !starts_right {
+            return Err(format!("Stream error: unexpected Content-Range for {url}"));
+        }
+        Ok(RangeBody {
+            stream: Box::pin(response.bytes_stream()),
+            _slots: slots,
+            rt: Arc::clone(&self.rt),
+            cancelled: Arc::clone(hooks.gate().flag()),
+            left: end - start,
+        })
     }
 }

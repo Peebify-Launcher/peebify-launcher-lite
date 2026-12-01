@@ -243,7 +243,6 @@ fn holds(outer: &Rect, inner: &Rect) -> bool {
 }
 
 // ------------ Tests ------------
-// Holes from a recorded scene, the answers both window kinds open with, and real windows never shown.
 
 #[cfg(test)]
 mod tests {
@@ -251,19 +250,23 @@ mod tests {
 
     use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, GetWindowLongPtrW, GetWindowRect, SendMessageW, GWL_EXSTYLE, GWL_STYLE, HTBOTTOMRIGHT,
-        HTCAPTION, HTCLIENT, HTLEFT, HTTOP, MA_NOACTIVATE, MINMAXINFO, WM_GETMINMAXINFO, WM_MOUSEACTIVATE,
-        WM_NCHITTEST, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+        GetClientRect, GetWindowLongPtrW, GetWindowRect, SendMessageW, GWL_EXSTYLE, GWL_STYLE, HTBOTTOMRIGHT, HTCAPTION,
+        HTCLIENT, HTLEFT, HTTOP, MA_NOACTIVATE, MINMAXINFO, WM_GETMINMAXINFO, WM_MOUSEACTIVATE, WM_NCHITTEST,
+        WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
     };
 
-    use super::*;
     use crate::event::Input;
     use crate::flush::tests::scene;
     use crate::look::{Content, Dim, Edges, Position, Style};
     use crate::scene::Property;
     use crate::stage::Stage;
     use crate::thread::seat;
+
+    use super::*;
+
+    // ------------ Frames Tests ------------
+    // Holes from a recorded scene, the answers both window kinds open with, and real windows never shown.
 
     const STRIP: Rect = Rect { x: 60.0, y: 0.0, w: 1062.0, h: 32.0 };
 

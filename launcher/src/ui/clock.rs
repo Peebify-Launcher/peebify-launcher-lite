@@ -2,8 +2,8 @@
 // The kit's one "now": the real clock, or, once a driver holds it, a held clock that moves only when the driver
 // moves it. Delays, frames, motion and the views' turn all read it, so a held run steps them together.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 static HELD: AtomicBool = AtomicBool::new(false);
@@ -41,11 +41,13 @@ pub fn elapsed() -> Duration {
 }
 
 // ------------ Tests ------------
-// The real clock runs on its own; a held clock stands still until it is moved, and then by exactly that much.
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------ Clock Tests ------------
+    // The real clock runs on its own; a held clock stands still until it is moved, and then by exactly that much.
 
     #[test]
     fn a_held_clock_moves_only_when_moved() {

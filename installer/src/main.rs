@@ -5,9 +5,297 @@
 // the launcher from a temp copy of itself, /UPDATE and /STAGE install and prepare launcher updates, inspect checks a build.
 
 mod consts;
-mod ilog;
+
+// ------------ Setup Log ------------
+// Setup's own installer.log in the launcher's logs folder, written by install and uninstall alike.
+// Each start trims it to the last few runs so it never grows without bound, and every line also goes to stderr.
+mod ilog {
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    static LOG_FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
+    const RUN_MARKER: &str = "---- peebify-installer start";
+    const KEEP_PREVIOUS_RUNS: usize = 9;
+    const MAX_KEPT_BYTES: usize = 256 * 1024;
+
+    // Returns the byte offset of every line that marks the start of a setup run.
+    fn run_starts(text: &str) -> Vec<usize> {
+        let mut starts = Vec::new();
+        let mut at = 0;
+        for line in text.split_inclusive('\n') {
+            if line.contains(RUN_MARKER) {
+                starts.push(at);
+            }
+            at += line.len();
+        }
+        starts
+    }
+
+    // Returns the tail of the log holding the last few runs, cut back to whole runs under the size cap.
+    fn recent_runs(text: &str) -> &str {
+        let starts = run_starts(text);
+        let mut from = starts
+            .len()
+            .checked_sub(KEEP_PREVIOUS_RUNS)
+            .map_or(0, |first| starts[first]);
+        if text.len() - from > MAX_KEPT_BYTES {
+            let limit = text.len() - MAX_KEPT_BYTES;
+            from = starts
+                .iter()
+                .copied()
+                .find(|start| *start >= limit)
+                .unwrap_or(text.len());
+        }
+        &text[from..]
+    }
+
+    // Rewrites the log file with only its recent runs, leaving it alone when nothing needs cutting.
+    fn trim(path: &std::path::Path) {
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let kept = recent_runs(&text);
+        if kept.len() < text.len() {
+            let _ = std::fs::write(path, kept.as_bytes());
+        }
+    }
+
+    // Opens the setup log for appending after trimming it, doing nothing when there is no data folder.
+    pub fn init() {
+        let Some(dir) = crate::consts::user_data_dir().map(|d| d.join("logs")) else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("installer.log");
+        let _ = std::fs::remove_file(dir.join("installer.log.1"));
+        trim(&path);
+
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            *LOG_FILE.lock().unwrap() = Some(file);
+        }
+    }
+
+    // Writes one timestamped line to stderr and to the setup log when it is open.
+    pub fn log(msg: &str) {
+        let line = format!(
+            "[{}] {}\n",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
+            msg
+        );
+        eprint!("{line}");
+        if let Ok(mut guard) = LOG_FILE.lock() {
+            if let Some(f) = guard.as_mut() {
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+    }
+
+    macro_rules! ilog {
+        ($($arg:tt)*) => {
+            $crate::ilog::log(&format!($($arg)*))
+        };
+    }
+    pub(crate) use ilog;
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn runs(count: usize) -> String {
+            (0..count)
+                .map(|i| format!("[t] {RUN_MARKER}: run {i}\n[t] work {i}\n[t] ---- peebify-installer exit: 0\n"))
+                .collect()
+        }
+
+        #[test]
+        fn only_the_last_runs_are_kept() {
+            let text = runs(30);
+            let kept = recent_runs(&text);
+            assert_eq!(run_starts(kept).len(), KEEP_PREVIOUS_RUNS);
+            assert!(kept.starts_with(&format!("[t] {RUN_MARKER}: run 21\n")));
+            assert!(kept.ends_with("run 29\n[t] work 29\n[t] ---- peebify-installer exit: 0\n"));
+        }
+
+        #[test]
+        fn a_short_log_is_left_alone() {
+            let text = format!("[t] stray line\n{}", runs(3));
+            assert_eq!(recent_runs(&text), text);
+        }
+
+        #[test]
+        fn huge_runs_are_cut_back_to_whole_runs_under_the_cap() {
+            let filler = "x".repeat(200 * 1024);
+            let text: String = (0..3)
+                .map(|i| format!("{RUN_MARKER}: run {i}\n{filler}\n"))
+                .collect();
+            let kept = recent_runs(&text);
+            assert!(kept.len() <= MAX_KEPT_BYTES);
+            assert!(kept.starts_with(&format!("{RUN_MARKER}: run 2\n")));
+        }
+    }
+}
 mod install;
-mod msg;
+
+// ------------ Engine Messages ------------
+// How the install and uninstall work, which runs on its own thread, talks to the window: progress, warnings,
+// finished, failed or cancelled, plus the cancel flag. Progress is logged too so silent runs leave a trail.
+mod msg {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    pub const INDETERMINATE: f32 = -1.0;
+
+    #[derive(Debug, Clone)]
+    pub enum EngineEvent {
+        Status { phase: String, percent: f32 },
+        Warning(String),
+        Committed,
+        Finished,
+        Cancelled,
+        Failed(String),
+    }
+
+    #[derive(Debug)]
+    pub enum EngineError {
+        Failed(String),
+        Cancelled,
+    }
+
+    impl From<String> for EngineError {
+        // Turns a plain error message into a failed engine result.
+        fn from(message: String) -> Self {
+            EngineError::Failed(message)
+        }
+    }
+
+    impl std::fmt::Display for EngineError {
+        // Writes the failure message, or the word cancelled for a cancelled run.
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                EngineError::Failed(m) => f.write_str(m),
+                EngineError::Cancelled => f.write_str("cancelled"),
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct Cancel(Arc<AtomicBool>);
+
+    impl Cancel {
+        // Asks the running install or uninstall to stop at its next check.
+        pub fn cancel(&self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+
+        // Tells whether the user has asked the running work to stop.
+        pub fn is_cancelled(&self) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
+
+        // Returns a cancelled error once a stop was asked for, so work can bail out with a question mark.
+        pub fn check(&self) -> Result<(), EngineError> {
+            if self.is_cancelled() {
+                Err(EngineError::Cancelled)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    pub type EventSink = std::sync::mpsc::Sender<EngineEvent>;
+
+    static LAST_LOGGED: Mutex<Option<(String, i32)>> = Mutex::new(None);
+
+    // Returns the phase name without the detail after its colon, so repeated phases compare equal.
+    pub(crate) fn phase_key(phase: &str) -> &str {
+        phase.split(": ").next().unwrap_or(phase)
+    }
+
+    // Puts a percentage into a ten percent bucket, with its own buckets for unknown and complete.
+    fn progress_bucket(percent: f32) -> i32 {
+        if percent < 0.0 {
+            -1
+        } else if percent >= 100.0 {
+            10
+        } else {
+            (percent / 10.0).floor() as i32
+        }
+    }
+
+    // Tells whether a progress report is worth logging, once per phase and ten percent step.
+    fn should_log(last: &mut Option<(String, i32)>, phase: &str, percent: f32) -> bool {
+        let entry = (phase_key(phase).to_string(), progress_bucket(percent));
+        if last.as_ref() == Some(&entry) {
+            return false;
+        }
+        *last = Some(entry);
+        true
+    }
+
+    // Sends a progress report to the window and logs it when it moved on enough to matter.
+    pub fn status(sink: &EventSink, phase: &str, percent: f32) {
+        let log_it = LAST_LOGGED
+            .lock()
+            .map(|mut last| should_log(&mut last, phase, percent))
+            .unwrap_or(true);
+        if log_it {
+            if percent < 0.0 {
+                crate::ilog::ilog!("[  ..  ] {phase}");
+            } else {
+                crate::ilog::ilog!("[{percent:>5.1}%] {phase}");
+            }
+        }
+        let _ = sink.send(EngineEvent::Status {
+            phase: phase.to_string(),
+            percent,
+        });
+    }
+
+    // Logs and reports that the new files are in place and the install can no longer roll back.
+    pub fn committed(sink: &EventSink) {
+        crate::ilog::ilog!("install: committed");
+        let _ = sink.send(EngineEvent::Committed);
+    }
+
+    // Logs a warning and passes it to the window to show at the end.
+    pub fn warn(sink: &EventSink, text: String) {
+        crate::ilog::ilog!("WARN: {text}");
+        let _ = sink.send(EngineEvent::Warning(text));
+    }
+
+    // Returns a sink that quietly drains events, for runs with no window, which still get logged.
+    pub fn log_sink() -> EventSink {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || while rx.recv().is_ok() {});
+        tx
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn progress_ticks_log_once_per_phase_and_ten_percent() {
+            let mut last = None;
+            assert!(should_log(&mut last, "Verifying installer\u{2026}", 0.5));
+            assert!(!should_log(&mut last, "Verifying installer\u{2026}", 3.0));
+            assert!(!should_log(&mut last, "Verifying installer\u{2026}", 4.0));
+            assert!(should_log(&mut last, "Copying files\u{2026}", 10.0));
+            assert!(!should_log(&mut last, "Copying files\u{2026}", 19.9));
+            assert!(should_log(&mut last, "Copying files\u{2026}", 20.0));
+            assert!(should_log(&mut last, "Copying files\u{2026}", 60.0));
+            assert!(!should_log(&mut last, "Copying files\u{2026}", 60.0));
+            assert!(should_log(&mut last, "Done", 100.0));
+            assert!(!should_log(&mut last, "Done", 100.0));
+        }
+    }
+}
 mod paths;
 mod payload;
 mod prereqs;

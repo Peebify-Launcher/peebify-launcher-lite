@@ -2,7 +2,6 @@
 // Plain Unicode text to and from the Windows clipboard, opened by the window that asks so the text it sets has an
 // owner, and a field's cut, copy and paste with the menu that offers them.
 
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, POINT};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
@@ -14,6 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, TrackPopupMenu, MF_GRAYED, MF_SEPARATOR, MF_STRING,
     TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN,
 };
+use windows::core::PCWSTR;
 
 use crate::event::Key;
 use crate::field::{self, Editor, Rules};
@@ -225,12 +225,14 @@ fn popup(hwnd: isize, items: &[(u32, String, bool)]) -> u32 {
 }
 
 // ------------ Tests ------------
-// The text read from a clipboard block ends at its first zero. The real clipboard is the owner's, so no test
-// touches it.
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------ Clipboard Tests ------------
+    // The text read from a clipboard block ends at its first zero. The real clipboard is the owner's, so no test
+    // touches it.
 
     #[test]
     fn clipboard_text_ends_at_its_first_zero_or_its_block() {

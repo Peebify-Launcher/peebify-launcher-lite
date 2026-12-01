@@ -9,14 +9,11 @@ use std::time::{Duration, Instant};
 use peebify_helpers::shaders;
 use peebify_helpers::shaders::nvapi::{self, Limit};
 use serde_json::Value;
-
-use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
-};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
 use windows::core::Interface;
 
 use crate::backend::system::host::{self, App};
-use crate::backend::system::process_utils::{run_elevated_helper, HelperOutcome};
+use crate::backend::system::process::{run_elevated_helper, HelperOutcome};
 use crate::backend::{arg_str, err_response, ok_response};
 
 const NVIDIA: u32 = 0x10de;
@@ -616,9 +613,13 @@ pub async fn set_cleanup(_app: &App, args: &[Value]) -> Result<Value, String> {
     }
 }
 
+// ------------ Tests ------------
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------ GPU Tests ------------
 
     fn card(luid: u64, device: u32, memory: usize, driver: &str) -> Gpu {
         Gpu {

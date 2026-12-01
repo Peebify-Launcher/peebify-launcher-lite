@@ -1,5 +1,5 @@
 // ------------ DNA Wallpaper ------------
-// Rebuilds Duet Night Abyss's wallpapers from the official launcher's 5x20 sprite sheet of looping frames: the still
+// Rebuilds Duet Night Abyss's wallpapers from the official launcher's 5x24 sprite sheet of looping frames: the still
 // (first frame) for this launcher and the website, the video beside the sheet for the admin Assets page. Needs ffmpeg.
 
 use std::path::{Path, PathBuf};
@@ -7,7 +7,7 @@ use std::process::Command;
 
 const TAG: &str = "dna-wallpaper";
 const COLUMNS: u32 = 5;
-const ROWS: u32 = 20;
+const ROWS: u32 = 24;
 const FPS: u32 = 24;
 const ANIMATED: &str = "wallpaper_dna_animated.mp4";
 const STILL: &str = "wallpaper_dna_noneanimated.webp";

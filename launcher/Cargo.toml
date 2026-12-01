@@ -1,6 +1,6 @@
 [package]
 name = "peebify-launcher"
-version = "5.3.2"
+version = "5.3.5"
 description = "Peebify Launcher (native Windows UI, Rust backend)"
 authors = ["Peebify"]
 license = "GPL-3.0-only"
@@ -78,6 +78,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Memory",
     "Win32_System_DataExchange",
     "Win32_System_JobObjects",
+    "Win32_System_Pipes",
     "Win32_System_Com",
     "Win32_UI_Shell",
     "Win32_Security",
@@ -109,6 +110,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Performance",
     "Win32_Security",
     "Win32_System_LibraryLoader",
+    "Win32_UI_Shell",
     "Graphics",
     "Graphics_Capture",
     "Graphics_DirectX",

@@ -139,7 +139,7 @@
       "gameDownloads": "Game downloads",
       "launcherUpdates": "Updates",
       "privacy": "Privacy",
-      "notifications": "Notifications"
+      "notificationsAndDiscord": "Notifications and Discord"
     },
     "options": {
       "toTray": "To tray"
@@ -180,6 +180,17 @@
       "osNotifications": {
         "title": "System notifications",
         "description": "Show Windows notifications for finished downloads and launch failures while the launcher is in the background."
+      },
+      "discordPresence": {
+        "title": "Discord rich presence",
+        "description": "Show the game you're playing, and your total time in it, on your Discord profile."
+      },
+      "discordAccount": {
+        "title": "Discord account",
+        "description": "This only matters if you're running Discord, and an additional client such as Discord Canary.",
+        "options": {
+          "firstAvailable": "First available"
+        }
       },
       "hideNewsPanel": {
         "title": "Show news panel",
@@ -414,6 +425,7 @@
       },
       "title": "Unlock the frame rate",
       "description": "{game} caps at 60. Unlocking it needs admin permissions on game start.",
+      "settingDescription": "Sets {game}'s own frame rate option to {fps} before each launch.",
       "nextLaunch": "Takes effect the next time you start {game}.",
       "capTitle": "Frame rate cap",
       "capDescription": "Unlocks the 60 fps ceiling.",
@@ -569,6 +581,18 @@
       "description": "Force a specific Graphics API (DX11/DX12) onto a game.",
       "ariaLabel": "DirectX version"
     },
+    "region": {
+      "title": "Region",
+      "description": "The version of the game the sidebar shows. Each keeps its own install."
+    },
+    "serverRegion": {
+      "title": "Server",
+      "description": "The server Peebify downloads the game from. Pick it before installing.",
+      "locked": "The game is installed from this server. Uninstall it to switch.",
+      "asia": "Asia",
+      "jp": "Japan",
+      "kr": "Korea"
+    },
     "resourceQuality": {
       "title": "Resource quality",
       "pending": "{installed} is installed. Apply now downloads the {quality} files and removes the {installed} ones.",
@@ -610,6 +634,39 @@
       "change": "Change…",
       "choose": "Choose…",
       "clear": "Clear"
+    },
+    "advanced": {
+      "title": "Advanced",
+      "summary": "Environment variables, commands and priority.",
+      "summaryWindow": "Environment variables, commands, priority and window size.",
+      "env": {
+        "title": "Environment variables",
+        "description": "KEY=VALUE pairs the game starts with, separated by spaces.",
+        "placeholder": "e.g. DXVK_HUD=1"
+      },
+      "before": {
+        "title": "Before launch",
+        "description": "Runs first, for up to a minute. %install_dir% and %game_exe% stand for the game's folder and program.",
+        "placeholder": "e.g. \"C:\\Tools\\start.bat\""
+      },
+      "after": {
+        "title": "After the game closes",
+        "description": "Runs once the game has exited.",
+        "placeholder": "e.g. \"C:\\Tools\\stop.bat\""
+      },
+      "priority": {
+        "title": "High priority",
+        "description": "Gives the game more CPU time than other apps while it runs."
+      },
+      "size": {
+        "title": "Window size",
+        "description": "Starts the game in a window of this size.",
+        "placeholder": "e.g. 1920x1080"
+      },
+      "borderless": {
+        "title": "Borderless window",
+        "description": "Starts the game in a window without a frame."
+      }
     },
     "uninstall": {
       "discardTitle": "Discard download",
@@ -956,7 +1013,9 @@
       "loaderRejected": "The mod loader would not take that shortcut.",
       "everythingElse": "Everything else",
       "everythingElseDescription": "Open the full launcher settings in the window behind the game.",
-      "openLauncher": "Open launcher"
+      "openLauncher": "Open launcher",
+      "discordPresence": "Discord rich presence",
+      "discordPresenceDescription": "Shows the game you are playing, and your total time in it, via Peebify Launcher."
     },
     "hotkeys": {
       "open": "Open the overlay",
@@ -1008,7 +1067,12 @@
       "qualityHint": "The quality that gets installed.",
       "qualityPending": "{installed} is installed. Apply to switch to {quality}.",
       "qualitySteam": "Steam always starts the game at {quality}.",
-      "apply": "Apply"
+      "apply": "Apply",
+      "addToSteam": "Add to Steam",
+      "steamAdded": "Added to Steam",
+      "steamAddedText": "{game} shows in your Steam library next time Steam starts.",
+      "steamAlready": "Already in Steam",
+      "steamAlreadyText": "{game} is already in your Steam library."
     },
     "news": {
       "title": "News & Notices",
@@ -1020,7 +1084,6 @@
       "showBanner": "Show banner {n}"
     },
     "playtimeTracker": {
-      "heading": "Playtime · {game}",
       "thisMonth": "This month",
       "avgSession": "Avg. session",
       "lastPlayed": "Last played",
@@ -1035,6 +1098,10 @@
       },
       "updateTo": "Update to {version}",
       "finishSwitch": "Finish switching to {quality}",
+      "predownload": "Pre-download",
+      "predownloadTip": "Download {version} ahead of its release",
+      "predownloadDone": "Pre-downloaded",
+      "predownloaded": "{version} is on disk and installs quickly on its release day",
       "updateFromTo": "Update from {current} to {latest}",
       "startNow": "Start now",
       "startNowPauses": "Start now, pauses {game}",
@@ -1246,6 +1313,7 @@
       "progress": "{done} of {total}",
       "timeLeft": "{eta} left",
       "resumesAutomatically": "Resumes automatically",
+      "parkedOffline": "Parked until the network is back",
       "waitingFor": "Waiting for {game}",
       "downloadAnyway": "Download anyway",
       "resumesAfterGame": "Resumes when the game closes"
@@ -1281,6 +1349,7 @@
       "done": {
         "install": "installed",
         "update": "updated",
+        "predownload": "pre-downloaded",
         "repair": "repaired",
         "cleanup": "cleaned up",
         "move": "moved",
@@ -1289,6 +1358,7 @@
       "cancelled": {
         "install": "install cancelled",
         "update": "update cancelled",
+        "predownload": "pre-download cancelled",
         "repair": "repair cancelled",
         "cleanup": "clean-up cancelled",
         "move": "move cancelled",
@@ -1297,6 +1367,7 @@
       "error": {
         "install": "install failed",
         "update": "update failed",
+        "predownload": "pre-download failed",
         "repair": "repair failed",
         "cleanup": "clean-up failed",
         "move": "move failed",
@@ -1349,6 +1420,7 @@
       "stepLocateText": "Pick the installed folder so Peebify can launch and update it."
     },
     "locateInstall": "Locate install",
+    "region": "Region",
     "folder": {
       "label": "Install folder",
       "resolving": "Resolving default location…",
@@ -1398,6 +1470,7 @@
     "kindBadge": {
       "install": "Install",
       "update": "Update",
+      "predownload": "Pre-download",
       "repair": "Repair",
       "cleanup": "Clean up",
       "move": "Move",
@@ -1503,6 +1576,7 @@
       "title": {
         "install": "{game} installed",
         "update": "{game} updated",
+        "predownload": "{game} pre-downloaded",
         "repair": "{game} repaired",
         "cleanup": "{game} cleaned up",
         "move": "{game} moved",
@@ -1512,6 +1586,7 @@
       "text": {
         "install": "The install finished successfully.",
         "update": "The update finished successfully.",
+        "predownload": "The next version is ready for its release day.",
         "repair": "The repair finished successfully.",
         "cleanup": "Nothing to clean up. {game}'s files are tidy.",
         "move": "The game files are in their new folder.",
@@ -1524,6 +1599,7 @@
       "title": {
         "install": "{game} install failed",
         "update": "{game} update failed",
+        "predownload": "{game} pre-download failed",
         "repair": "{game} repair failed",
         "cleanup": "{game} clean-up failed",
         "move": "{game} move failed",
@@ -1605,6 +1681,7 @@
       "loadEarlierSessions": "Load earlier sessions failed",
       "removeSession": "Remove session failed",
       "download": "Download failed",
+      "predownload": "Pre-download failed",
       "pause": "Pause failed",
       "resume": "Resume failed",
       "prioritizeDownload": "Prioritize download failed",
@@ -1620,6 +1697,7 @@
       "install": "Install failed",
       "resumeInstall": "Resume install failed",
       "openGameFolder": "Open game folder failed",
+      "addToSteam": "Add to Steam failed",
       "openScreenshotsFolder": "Open screenshots folder failed",
       "showInFolder": "Show in folder failed",
       "copy": "Copy failed",
@@ -1668,6 +1746,17 @@
         "title": "Full repair for {game}",
         "message": "This hashes every installed game file and re-downloads any that are missing or corrupted. It is far more thorough than a quick repair, and can take a while.",
         "confirm": "Full repair"
+      },
+      "cleanUp": {
+        "title": "Clean up {game}",
+        "checking": "Looking for files to remove.",
+        "message_one": "This file of {size} is left over from older versions and will be deleted.",
+        "message_other": "These {count} files, {size} in all, are left over from older versions and will be deleted.",
+        "more": "and {count} more"
+      },
+      "tooOld": {
+        "title": "Download {game} again",
+        "message": "This version is too old to patch, so the whole game is downloaded again ({size})."
       },
       "repairing": {
         "title": "Repairing {game}",
@@ -1812,6 +1901,16 @@
   },
   "games": {
     "other": "Other",
+    "regions": {
+      "global": "Global",
+      "installed": "{region} · Installed",
+      "cn": "Mainland China",
+      "sea": "Southeast Asia",
+      "jp": "Japan",
+      "kr": "Korea",
+      "tw": "Taiwan, Hong Kong and Macau",
+      "haoplay": "Haoplay"
+    },
     "reorderHint": "Press Alt with the up or down arrow to move this game",
     "notes": {
       "steamOnly": "{game} is only distributed on PC through Steam. Install it there first, then point Peebify at the folder. Peebify launches it through Steam, so the overlay and playtime tracking keep working.",
@@ -2301,5 +2400,14 @@
     "tryAgain": "Try again",
     "checkNow": "Check now",
     "whatsNew": "What's new"
+  },
+  "discord": {
+    "scan": "Look for running Discord clients",
+    "firstAvailable": "First available",
+    "firstAvailableHint": "Whichever client answers",
+    "signedIn": "Signed in",
+    "chosenAccount": "Chosen account",
+    "notRunning": "Not running",
+    "noneFound": "No signed-in Discord client answered. Start Discord, then check again."
   }
 }

@@ -3,8 +3,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -430,10 +430,15 @@ fn write_back(file: &std::fs::File) -> std::io::Result<()> {
     file.sync_data()
 }
 
+// ------------ Tests ------------
+
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::sync::atomic::AtomicBool;
+
+    use super::*;
+
+    // ------------ Durability Ledger Tests ------------
 
     struct Growing {
         path: PathBuf,

@@ -1,6 +1,6 @@
-// ------------ Arknights: Endfield ------------
-// Arknights: Endfield from the Gryphline API: its version, split zip packs, news and install preview.
-// Installs unpack the packs, while updates and repairs read single files out of them. Also fetches the launch parent.
+// ------------ Hypergryph ------------
+// Arknights: Endfield, and the China builds of it and Arknights, from the Gryphline and Hypergryph launcher APIs: their
+// version, split zip packs, news and install preview. Installs unpack the packs; updates and repairs read single files.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -9,15 +9,18 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use serde_json::{json, Value};
 
-use crate::backend::downloads::engine::{archive_space, JobKind, Preview};
+use crate::backend::downloads::engine::{archive_space, JobKind};
+use crate::backend::downloads::install::Preview;
 use crate::backend::downloads::manifest::{
     origin_of, Before, Container, Cx, Entry, Hash, Leftover, Leftovers, Manifest, Pack, Policy, Publisher,
 };
+use crate::backend::downloads::members;
 use crate::backend::downloads::validator::{self, Record, RecordEntry, Triage};
-use crate::backend::library::game_manager::local_game_version_at;
-use crate::backend::library::game_profiles::{self, required_str};
+use crate::backend::library::game_profiles::{self, required_endpoint, required_str};
+use crate::backend::library::launch::local_game_version_at;
+use crate::backend::library::news;
 use crate::backend::system::fs_util::{manifest_key, safe_join, same_version};
-use crate::backend::{downloads::members, library::news, system::{host, http}};
+use crate::backend::system::{host, http};
 
 // ------------ Endfield Feed ------------
 // Finds the latest Endfield version and its download packs, and pulls the launcher news. The packs it returns are
@@ -37,8 +40,8 @@ struct HgApiConfig {
 fn api_config(profile: &Value) -> Result<HgApiConfig, String> {
     let field = |key: &str| required_str(profile, key).map(str::to_string);
     Ok(HgApiConfig {
-        api_url: field("hgApiUrl")?,
-        web_api_url: field("hgWebApiUrl")?,
+        api_url: required_endpoint(profile, "hgApiUrl")?,
+        web_api_url: required_endpoint(profile, "hgWebApiUrl")?,
         appcode: field("hgAppCode")?,
         channel: field("hgChannel")?,
         sub_channel: field("hgSubChannel")?,
@@ -174,7 +177,7 @@ pub async fn get_latest_game(profile: &Value) -> Result<Value, String> {
     latest_game_from_response(&response)
 }
 
-// Turns the API's packs into download entries named after their URL file names.
+// Turns the API's packs into download entries named after their URL file names, without any signed query.
 pub fn packs_as_entries(packs: &Value) -> Vec<Entry> {
     let empty: Vec<Value> = Vec::new();
     packs
@@ -183,7 +186,7 @@ pub fn packs_as_entries(packs: &Value) -> Vec<Entry> {
         .iter()
         .map(|pack| {
             let url = pack_str(pack, "url");
-            let dest = std::path::Path::new(url)
+            let dest = std::path::Path::new(url.split('?').next().unwrap_or(url))
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
@@ -309,6 +312,16 @@ async fn latest_packs(profile: &Value) -> Result<(String, Vec<Entry>), String> {
     }
 }
 
+// Tells whether a pack link carries a signed key that runs out after a while.
+fn signed(url: &str) -> bool {
+    url.split_once('?').is_some_and(|(_, query)| query.contains("auth_key="))
+}
+
+// Tells whether the pack links run out, so a job asks the API for fresh ones when the server refuses them.
+fn links_expire(parts: &[Entry]) -> bool {
+    parts.iter().any(|part| signed(part.url()))
+}
+
 // Returns the packs as one archive in URL order.
 fn archive_of(parts: &[Entry]) -> Arc<[Pack]> {
     let mut packs: Vec<Pack> = parts.iter().map(|p| Pack { url: p.url().into(), size: p.size }).collect();
@@ -324,6 +337,7 @@ fn from_record(record: &Record, latest: Option<(String, Vec<Entry>)>) -> Manifes
     };
     Manifest {
         version: record.version.clone(),
+        expiring: packs.iter().any(|pack| signed(&pack.url)),
         entries: record.entries().into_iter().map(|file| file.member_of(&packs)).collect(),
         mirrors: packs
             .first()
@@ -343,11 +357,7 @@ impl Publisher for Hypergryph {
             let name = game_profiles::display_name(cx.profile);
             let record = validator::recorded(cx.dir).await;
             if cx.purpose != JobKind::Install && !record.is_empty() {
-                let latest = match cx.purpose {
-                    JobKind::Repair => latest_packs(cx.profile).await.ok(),
-                    _ => None,
-                };
-                return Ok(from_record(&record, latest));
+                return Ok(from_record(&record, latest_packs(cx.profile).await.ok()));
             }
             let (version, parts) = latest_packs(cx.profile).await.map_err(|e| match cx.purpose {
                 JobKind::Install => e,
@@ -361,17 +371,19 @@ impl Publisher for Hypergryph {
                 parts.len(),
                 parts.iter().map(|p| p.size).sum::<u64>() as f64 / 1_073_741_824.0
             );
-            let (packs, mirrors) = (archive_of(&parts), origin_of(&parts));
+            let (packs, mirrors, expiring) = (archive_of(&parts), origin_of(&parts), links_expire(&parts));
             if cx.purpose != JobKind::Install {
                 let entries = members::listing(&packs, &cx.job).await?;
-                return Ok(Manifest { version, entries, mirrors, ..Default::default() });
+                return Ok(Manifest { version, entries, mirrors, expiring, ..Default::default() });
             }
             if !crate::backend::downloads::extract::needs_unpack(cx.dir, &version) {
                 return Ok(Manifest { version, mirrors, ..Default::default() });
             }
             let updating = !record.is_empty() && !same_version(&record.version, &version);
             let listed = match (members::listing(&packs, &cx.job).await, updating) {
-                (Ok(entries), true) => return Ok(Manifest { version, entries, mirrors, ..Default::default() }),
+                (Ok(entries), true) => {
+                    return Ok(Manifest { version, entries, mirrors, expiring, ..Default::default() });
+                }
                 (Ok(entries), false) => entries,
                 (Err(e), true) if !members::is_structural_failure(&e) => return Err(e),
                 (Err(e), _) => {
@@ -379,7 +391,8 @@ impl Publisher for Hypergryph {
                     Vec::new()
                 }
             };
-            Ok(Manifest { version, containers: vec![Container { parts, ..Default::default() }], mirrors, listed, ..Default::default() })
+            let containers = vec![Container { parts, ..Default::default() }];
+            Ok(Manifest { version, containers, mirrors, listed, expiring, ..Default::default() })
         })
     }
 
@@ -495,7 +508,7 @@ pub(super) async fn preview(profile: &Value) -> Result<Preview, String> {
 
 // ------------ Launch Parent ------------
 // Endfield only starts as the child of GRYPHLINK's signed launcher exe. That one file is read out of the official
-// GRYPHLINK package the first time and kept in Peebify's data folder; the launch shim starts it suspended as the parent.
+// launcher package the first time and kept in Peebify's data folder, one copy per entry; the shim starts it suspended.
 
 const LAUNCH_PARENT_DIR: &str = "gryphlink";
 const LAUNCH_PARENT_RECHECK: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
@@ -534,6 +547,14 @@ async fn latest_launcher_package(profile: &Value) -> Result<Pack, String> {
     launcher_package_from_response(&response)
 }
 
+// Returns the folder an entry keeps its launch parent in, a regional entry's apart from its base game's.
+fn launch_parent_dir(profile: &Value) -> String {
+    match (game_profiles::profile_id(profile), game_profiles::base_id(profile)) {
+        (id, base) if id != base => format!("{LAUNCH_PARENT_DIR}-{id}"),
+        _ => LAUNCH_PARENT_DIR.to_string(),
+    }
+}
+
 // Tells whether the launch parent's package was checked within the last week.
 fn checked_recently(source: &Path) -> bool {
     std::fs::metadata(source)
@@ -549,7 +570,7 @@ pub(in crate::backend) async fn launch_parent(
     profile: &Value,
     name: &str,
 ) -> Result<PathBuf, String> {
-    let dir = user_data.join(LAUNCH_PARENT_DIR);
+    let dir = user_data.join(launch_parent_dir(profile));
     let path = dir.join(name);
     let source = dir.join(format!("{name}.source"));
     let kept = path.is_file();
@@ -594,11 +615,16 @@ pub(in crate::backend) async fn launch_parent(
     }
 }
 
+// ------------ Tests ------------
+
 #[cfg(test)]
 mod tests {
     use crate::backend::downloads::manifest::Source;
     use crate::backend::system::fs_util::TempDir;
+
     use super::*;
+
+    // ------------ Hypergryph Tests ------------
 
     fn latest(packs: Value) -> Value {
         json!({
@@ -628,6 +654,25 @@ mod tests {
         assert_eq!(parts[0].hash.expected(), "0123456789abcdef0123456789abcdef");
         assert_eq!(parts[1].size, 50);
         assert!(!parts[0].live, "a pack is staged, not written into the game");
+    }
+
+    #[test]
+    fn a_signed_pack_is_named_without_its_key_and_marks_the_links_as_expiring() {
+        let url = "https://beyond.hycdn.cn/6LL0KJuqHBVz33WK/1.7/update/1/1/Windows/1.7.2_78WBZZcd67UWVkuT/packs/\
+                   Beyond_Release_v1d7-Rel-cn-11793826-1_prod_obt_official.zip.001?auth_key=1795986598-10f3-0-af91";
+        let parts = packs_as_entries(&json!([pack(url, "bac353198db654c9791254fcc9076c08", json!("1073741824"))]));
+        assert_eq!(&*parts[0].path, "Beyond_Release_v1d7-Rel-cn-11793826-1_prod_obt_official.zip.001");
+        assert_eq!(parts[0].url(), url, "the key stays on the link itself");
+        assert!(links_expire(&parts));
+        let plain = packs_as_entries(&json!([pack("https://ak.hycdn.cn/a.zip.001", "abc", json!(1))]));
+        assert!(!links_expire(&plain));
+    }
+
+    #[test]
+    fn a_regional_entry_keeps_its_own_launch_parent() {
+        let profile = crate::backend::library::game_profiles::profile;
+        assert_eq!(launch_parent_dir(profile("endfield")), "gryphlink");
+        assert_eq!(launch_parent_dir(profile("endfield-cn")), "gryphlink-endfield-cn");
     }
 
     #[test]
@@ -703,7 +748,6 @@ mod tests {
         );
         assert!(out.get("social_media_list").is_none());
     }
-
 
     fn member(path: &str, data: &[u8], packs: &Arc<[Pack]>) -> Entry {
         Entry::new(path, data.len() as u64, Hash::Crc32(crc32fast::hash(data)), "").member_of(packs)
