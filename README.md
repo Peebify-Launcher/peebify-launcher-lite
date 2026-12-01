@@ -1,6 +1,6 @@
 <div align="center">
 
-<img width="960" height="540" alt="image" src="https://github.com/user-attachments/assets/1bb1601d-38e8-4a58-b191-35adcdd57a9c" />
+<img width="960" height="540" alt="image" src="https://github.com/user-attachments/assets/8336fb41-a4f3-4ab5-8397-ea97f511bbe4" />
 
 # Peebify Launcher Lite
 
