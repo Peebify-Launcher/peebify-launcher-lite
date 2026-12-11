@@ -6,7 +6,6 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -23,10 +22,12 @@ use peebify_helpers::shaders::helper_log::{
 };
 use peebify_helpers::shaders::pack::{version_label, SESSION_LAYERS, SESSION_OTHER_GPU};
 use peebify_helpers::shaders::session::{
-    Session, SessionView, CREATES_NAME, DLL_NAME, EXIT_ALREADY_RECORDING, EXIT_ANTI_CHEAT, EXIT_BAD_ARGUMENTS,
-    EXIT_FAILED, EXIT_FOREIGN_SECTION, EXIT_NO_SECTION, EXIT_OK, EXIT_STOPPED, EXIT_UNCHECKED, SKIP_BEFORE_RECORDER,
-    SKIP_QUEUE_FULL, SKIP_REASONS, SKIP_UNREADABLE, SKIP_UNSUPPORTED, STAGE_HOOKED, STAGE_NONE, STATUS_ATTACHED,
-    STATUS_FAILED, STATUS_IDLE, STATUS_INJECTING, STATUS_RECORDING, STATUS_STOPPED, STOP_EVENT,
+    section_name, sweep_vk_copies, unregister_vk_layers, Session, SessionView, CREATES_NAME, DLL_NAME,
+    EXIT_ALREADY_RECORDING, EXIT_ANTI_CHEAT, EXIT_BAD_ARGUMENTS, EXIT_FAILED, EXIT_FOREIGN_SECTION, EXIT_KEPT_OUT,
+    EXIT_LAUNCHER_GONE, EXIT_NO_SECTION, EXIT_OK, EXIT_STOPPED, EXIT_UNCHECKED, SKIP_BEFORE_RECORDER, SKIP_QUEUE_FULL,
+    SKIP_REASONS, SKIP_UNREADABLE, SKIP_UNSUPPORTED, STAGE_HOOKED, STAGE_NONE, STATUS_ATTACHED, STATUS_FAILED,
+    STATUS_IDLE, STATUS_INJECTING, STATUS_RECORDING, STATUS_STOPPED, STOP_EVENT, TRAVERSAL_ACTIVE, TRAVERSAL_STOP_EVENT,
+    VK_RECORD_ENV, VK_RECORD_GAME_ENV,
 };
 use peebify_helpers::shaders::{MarkerWalk, Walked, MARKER_WAIT};
 use serde_json::{json, Value};
@@ -53,6 +54,9 @@ pub(super) const RECORD_SETTLE: Duration = Duration::from_millis(1500);
 pub fn record_block(app: &App, game_id: &str) -> Option<&'static str> {
     let state = app.backend();
     let profile = game_profiles::profile(game_id);
+    if kept_out_by_game(profile) {
+        return Some("protected");
+    }
     block_of(
         game_profiles::shader_profile(profile).is_some(),
         &cache::profile_api(app, game_id, profile),
@@ -61,11 +65,16 @@ pub fn record_block(app: &App, game_id: &str) -> Option<&'static str> {
     )
 }
 
-// Picks the block reason: not DirectX, a card that cannot record, or blocked by the server.
+// Tells whether the game's own protection keeps the recorder's hook out, as its profile says.
+fn kept_out_by_game(profile: &Value) -> bool {
+    game_profiles::shader_profile(profile).is_some_and(|shaders| !shaders.recorder)
+}
+
+// Picks the block reason: an API it can't record, a card that cannot record it, or blocked by the server.
 fn block_of(shaders: bool, api: &str, caps: Option<Caps>, allowed: bool) -> Option<&'static str> {
-    if !shaders || !cache::is_directx(api) {
+    if !shaders || !cache::can_compile(api) {
         Some("notDirectX")
-    } else if !caps.is_some_and(|caps| caps.record) {
+    } else if !caps.is_some_and(|caps| caps.record && (api != "vulkan" || caps.vulkan)) {
         Some("gpu")
     } else if !allowed {
         Some("blocked")
@@ -76,7 +85,7 @@ fn block_of(shaders: bool, api: &str, caps: Option<Caps>, allowed: bool) -> Opti
 
 // Tells whether the user turned recording on for the game.
 pub(super) fn opted_in(app: &App, game_id: &str) -> bool {
-    app.backend().config.get(&format!("games.{game_id}.shaderRecord")) == Value::Bool(true)
+    app.backend().config.get(&opt_in_key(game_id)) == Value::Bool(true)
 }
 
 // Tells whether the game is opted in and nothing blocks recording it.
@@ -119,12 +128,12 @@ fn saves_layouts(caps: Caps) -> bool {
     caps.record && caps.vs_needs_layouts
 }
 
-// Gives the API the recorder watches, Direct3D 12 for dx12 games and Direct3D 11 for the rest.
+// Gives the API the recorder watches: Direct3D 12 or Vulkan for games that use it, Direct3D 11 for the rest.
 fn recorder_api(api: &str) -> &'static str {
-    if api == "dx12" {
-        "dx12"
-    } else {
-        "dx11"
+    match api {
+        "dx12" => "dx12",
+        "vulkan" => "vulkan",
+        _ => "dx11",
     }
 }
 
@@ -136,9 +145,193 @@ fn window_args(profile: &Value) -> Vec<String> {
     }
 }
 
+// ------------ The Vulkan Layer ------------
+// The recorder helper registers Peebify's implicit layer while it runs. The launch sets the layer's variable for the
+// game alone, only once the game's folder passed the anti-cheat check and the helper said the layer is registered.
+const LAYER_WAIT: Duration = Duration::from_secs(10);
+const LAYER_STEP: Duration = Duration::from_millis(100);
+
+// Removes the layer registrations and copies no running helper holds, the machine's only when Peebify runs elevated.
+pub(super) fn unregister_layers() {
+    for machine in [false, true].into_iter().filter(|machine| !*machine || is_elevated()) {
+        match unregister_vk_layers(machine) {
+            Ok(0) => {}
+            Ok(count) => log::info!("shaders: removed {count} registration(s) of the recorder's Vulkan layer"),
+            Err(code) => log::warn!("shaders: the recorder's Vulkan layer registrations couldn't be checked ({code})"),
+        }
+    }
+    if is_elevated() {
+        match sweep_vk_copies(false) {
+            0 => {}
+            count => log::info!("shaders: removed {count} copy folder(s) of the recorder's Vulkan layer"),
+        }
+    }
+}
+
+// Tells whether a recorder helper that is still running holds this game's Vulkan layer registration.
+fn layer_live(session: &Session) -> bool {
+    let helper = session.vk_layer_helper.load(Ordering::Acquire);
+    session.is_valid() && alive_since(helper, 0)
+}
+
+// Waits for the helper just started to register the Vulkan layer, and tells whether it did before it ended.
+fn layer_ready(game_id: &str, running: &mut Running) -> bool {
+    let helper = running.id();
+    let started = Instant::now();
+    while started.elapsed() < LAYER_WAIT {
+        if open_existing(game_id).is_some_and(|view| view.shared().layer_registered_by(helper)) {
+            return true;
+        }
+        if running.wait(LAYER_STEP).is_some() {
+            return false;
+        }
+    }
+    false
+}
+
+// Returns what a launch sets for the game alone so it loads the recorder's layer and finds its game's section.
+pub fn launch_env(game_id: &str, layer_armed: bool) -> Vec<(String, String)> {
+    match layer_armed {
+        true => vec![
+            (VK_RECORD_ENV.to_string(), "1".to_string()),
+            (VK_RECORD_GAME_ENV.to_string(), game_id.to_string()),
+        ],
+        false => Vec::new(),
+    }
+}
+
+// Turns the folder check made before a Vulkan launch into a go-ahead, or the code and reason that keep it out.
+fn launch_verdict(check: &Check) -> Result<(), (u32, &'static str)> {
+    match check {
+        Check::Clear => Ok(()),
+        Check::Added(_) => Err((NEW_ANTI_CHEAT, NEW_ANTI_CHEAT_REASON)),
+        Check::Unchecked => Err((UNCHECKED, UNCHECKED_REASON)),
+        Check::Lost => Err((LOST, LOST_REASON)),
+    }
+}
+
+// Walks a Vulkan game's folder and compares it with the accepted anti-cheats, turning recording off on a new one.
+fn checked_before_launch(app: &App, game_id: &str, dir: &Path, root: &Path) -> Result<(), (u32, &'static str)> {
+    let check = check_dirs(game_id, dir, root, MARKER_WAIT);
+    if let Check::Added(added) = &check {
+        revoke(app, game_id, &added.join(", "));
+    }
+    launch_verdict(&check)
+}
+
+// ------------ The Traversal Fix ------------
+// A per-game switch for Direct3D 12 games on cards with more than 8 GB: the recorder's helper and DLL carry it, and the
+// DLL places small resources in pooled heaps. It shares the recorder's consent, anti-cheat check and verdict file.
+const TRAVERSAL_LEAST_MEMORY: usize = 8 << 30;
+pub(in crate::backend) const TRAVERSAL_TURNED_OFF: &str = "the traversal fix was turned off for it";
+const TRAVERSAL_BLOCKED: &str = "peebify.net no longer allows the traversal fix for it";
+
+// Returns why the traversal fix can't run for a game on this PC right now, or none when it can.
+pub fn traversal_block(app: &App, game_id: &str) -> Option<&'static str> {
+    let state = app.backend();
+    let profile = game_profiles::profile(game_id);
+    let dx12 = game_profiles::shader_profile(profile).is_some() && cache::profile_api(app, game_id, profile) == "dx12";
+    if dx12 && kept_out_by_game(profile) {
+        return Some("protected");
+    }
+    let memory = state.shaders.gpu().filter(|gpu| gpu.caps().record).map(|gpu| gpu.memory);
+    traversal_block_of(dx12, memory, state.policy.traversal_fix(game_id))
+}
+
+// Picks the block reason: not a Direct3D 12 game, no card with more than 8 GB, or blocked by the server.
+fn traversal_block_of(dx12: bool, memory: Option<usize>, allowed: bool) -> Option<&'static str> {
+    if !dx12 {
+        Some("notDx12")
+    } else if !memory.is_some_and(|memory| memory > TRAVERSAL_LEAST_MEMORY) {
+        Some("gpu")
+    } else if !allowed {
+        Some("blocked")
+    } else {
+        None
+    }
+}
+
+// Tells whether the user turned the traversal fix on for the game.
+pub(super) fn traversal_opted_in(app: &App, game_id: &str) -> bool {
+    app.backend().config.get(&traversal_key(game_id)) == Value::Bool(true)
+}
+
+// Tells whether the game is opted in to the traversal fix and nothing blocks it.
+pub fn traversal_enabled(app: &App, game_id: &str) -> bool {
+    traversal_opted_in(app, game_id) && traversal_block(app, game_id).is_none()
+}
+
+// Returns the config key that holds the game's traversal fix opt-in.
+fn traversal_key(game_id: &str) -> String {
+    format!("games.{game_id}.shaderTraversal")
+}
+
+// Gives why the traversal fix must stop: turned off, or blocked by the server.
+fn traversal_refusal(opted_in: bool, allowed: bool) -> Option<&'static str> {
+    if !opted_in {
+        Some(TRAVERSAL_TURNED_OFF)
+    } else if !allowed {
+        Some(TRAVERSAL_BLOCKED)
+    } else {
+        None
+    }
+}
+
+// Checks the game's traversal fix opt-in and policy now, giving why the fix must stop.
+fn traversal_refusal_now(app: &App, game_id: &str) -> Option<&'static str> {
+    traversal_refusal(traversal_opted_in(app, game_id), app.backend().policy.traversal_fix(game_id))
+}
+
+// Turns what a session's traversal fix reached into the run kept for the page: active, and how many it placed.
+fn traversal_run(session: &Session) -> status::TraversalRun {
+    let (stage, placed) = session.traversal();
+    status::TraversalRun { active: stage == TRAVERSAL_ACTIVE || placed > 0, placed }
+}
+
+// Reads how the traversal fix went in the game's session that just closed, from the held session or its shared memory.
+fn traversal_report(game_id: &str, dir: &Path) -> Option<status::TraversalRun> {
+    let mut holds = HOLDS.lock();
+    if let Some(held) = holds.get_mut(game_id).filter(|held| held.dir == dir && held.traverses) {
+        held.adopt_view(game_id);
+        let shared = held.view.as_ref().map(SessionView::shared);
+        let run = shared.filter(|s| s.is_valid() && s.traverses() && belongs(s, dir)).map(traversal_run);
+        if !held.records && held.exit.lock().is_some() {
+            holds.remove(game_id);
+        } else if !held.records {
+            held.reported = true;
+        }
+        return Some(run.unwrap_or_default());
+    }
+    drop(holds);
+    let view = session_view(game_id)?;
+    let session = view.shared();
+    let ours = session.traverses() && records_into(session.path().as_deref(), dir, final_recording);
+    let ours = ours && session.is_valid();
+    ours.then(|| traversal_run(session))
+}
+
+// Saves how the traversal fix went in the game's session that just closed and tells the page.
+pub(super) fn traversal_after_session(app: &App, game_id: &str) {
+    let dir = status::game_dir(app, game_id);
+    let Some(run) = traversal_report(game_id, &dir) else {
+        return;
+    };
+    let how = if run.active { "was active" } else { "did not take effect" };
+    log::info!("shaders: the traversal fix {how} in {game_id}'s last session and placed {} resources", run.placed);
+    let (app, game_id) = (app.clone(), game_id.to_string());
+    host::spawn_blocking(move || {
+        if let Err(e) = status::update_state(&dir, |state| state.traversal = Some(run)) {
+            log::warn!("shaders: how the traversal fix went in {game_id} could not be saved: {e}");
+        }
+        if let Some(state) = app.try_backend() {
+            state.shaders.emit_idle(&game_id);
+        }
+    });
+}
+
 // ------------ The Saved Recorder Verdict ------------
-// The server's two recorder switches, saved so a blocked game stays blocked before the first policy fetch and offline;
-// an unreadable file means blocked, and only a launcher that never saved one starts with the recorder allowed.
+// The server's recorder and traversal fix switches, saved so a blocked game stays blocked before the first policy fetch
+// and offline; an unreadable file blocks both, and only a launcher that never saved one starts with them allowed.
 const VERDICT_FILE: &str = "recorder-verdict.json";
 
 struct Kept {
@@ -155,28 +348,48 @@ enum Saved {
     Malformed,
 }
 
-// Builds the saved verdict from the recorder switch and the blocked game list.
-fn verdict_json(allowed: bool, blocked: Vec<&str>) -> Value {
-    json!({ "features": { "shaderRecorder": allowed }, "shaders": { "recorderBlocked": blocked } })
+type Switch<'a> = (bool, Vec<&'a str>);
+
+// Builds the saved verdict from the recorder and traversal fix switches, each with its blocked game list.
+fn verdict_json(recorder: Switch, traversal: Switch) -> Value {
+    json!({
+        "features": { "shaderRecorder": recorder.0, "traversalFix": traversal.0 },
+        "shaders": { "recorderBlocked": recorder.1, "traversalBlocked": traversal.1 },
+    })
 }
 
-// Takes the recorder switches out of a policy, allowing recording when they are missing.
-fn verdict_of(policy: &Value) -> Value {
-    let allowed = policy.pointer("/features/shaderRecorder").and_then(Value::as_bool).unwrap_or(true);
-    let blocked = policy
-        .pointer("/shaders/recorderBlocked")
+// Takes one switch and its blocked list out of a policy, allowing it when they are missing.
+fn switch_of<'a>(policy: &'a Value, feature: &str, blocked: &str) -> Switch<'a> {
+    let allowed = policy.pointer(&format!("/features/{feature}")).and_then(Value::as_bool).unwrap_or(true);
+    let ids = policy
+        .pointer(&format!("/shaders/{blocked}"))
         .and_then(Value::as_array)
         .map(|ids| ids.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    verdict_json(allowed, blocked)
+    (allowed, ids)
 }
 
-// Reads a saved verdict back, or none when any part is missing or malformed.
+// Takes the recorder and traversal fix switches out of a policy, allowing each when it is missing.
+fn verdict_of(policy: &Value) -> Value {
+    verdict_json(
+        switch_of(policy, "shaderRecorder", "recorderBlocked"),
+        switch_of(policy, "traversalFix", "traversalBlocked"),
+    )
+}
+
+// Reads one saved switch and its blocked list back, or none when either is missing or malformed.
+fn saved_switch<'a>(value: &'a Value, feature: &str, blocked: &str) -> Option<Switch<'a>> {
+    let allowed = value.pointer(&format!("/features/{feature}"))?.as_bool()?;
+    let blocked = value.pointer(&format!("/shaders/{blocked}"))?.as_array()?;
+    Some((allowed, blocked.iter().map(Value::as_str).collect::<Option<Vec<&str>>>()?))
+}
+
+// Reads a saved verdict back, or none when any part is malformed; one saved before the traversal fix allows it.
 fn parse_verdict(value: &Value) -> Option<Value> {
-    let allowed = value.pointer("/features/shaderRecorder")?.as_bool()?;
-    let blocked = value.pointer("/shaders/recorderBlocked")?.as_array()?;
-    let ids: Option<Vec<&str>> = blocked.iter().map(Value::as_str).collect();
-    Some(verdict_json(allowed, ids?))
+    let recorder = saved_switch(value, "shaderRecorder", "recorderBlocked")?;
+    let older = ["/features/traversalFix", "/shaders/traversalBlocked"].iter().all(|at| value.pointer(at).is_none());
+    let traversal = if older { (true, Vec::new()) } else { saved_switch(value, "traversalFix", "traversalBlocked")? };
+    Some(verdict_json(recorder, traversal))
 }
 
 // Reads the saved verdict file as missing, a verdict or malformed.
@@ -197,7 +410,10 @@ pub fn seed_verdict(policy: &Policy, user_data: &Path) {
     let mut kept = VERDICT.lock();
     match read_verdict(&path) {
         Saved::Missing => {
-            log::info!("shaders: no recorder verdict was saved yet, so the recorder is allowed until the policy loads");
+            log::info!(
+                "shaders: no recorder verdict was saved yet, so the recorder and the traversal fix are allowed until \
+                 the policy loads"
+            );
             *kept = Kept { source: "default", saved: None };
         }
         Saved::Verdict(verdict) => {
@@ -206,8 +422,11 @@ pub fn seed_verdict(policy: &Policy, user_data: &Path) {
             *kept = Kept { source: "saved", saved: Some((path, verdict)) };
         }
         Saved::Malformed => {
-            log::warn!("shaders: {} can't be read, so the recorder stays off until the policy loads", path.display());
-            policy.adopt(verdict_json(false, Vec::new()));
+            log::warn!(
+                "shaders: {} can't be read, so the recorder and the traversal fix stay off until the policy loads",
+                path.display()
+            );
+            policy.adopt(verdict_json((false, Vec::new()), (false, Vec::new())));
             *kept = Kept { source: "unreadable saved", saved: None };
         }
     }
@@ -231,24 +450,30 @@ pub fn save_verdict(user_data: &Path, policy: &Value) {
     }
 }
 
-// Logs whether the current verdict allows recording an opted-in game, and where it came from.
+// Logs whether the current verdict allows recording and the traversal fix for an opted-in game, and its source.
 fn log_verdict(app: &App, game_id: &str) {
-    if !opted_in(app, game_id) {
-        return;
+    let policy = &app.backend().policy;
+    let says = |allowed| if allowed { "allows" } else { "blocks" };
+    if opted_in(app, game_id) {
+        let verdict = says(policy.shader_recorder(game_id));
+        log::info!("shaders: the {} recorder verdict {verdict} recording {game_id}", VERDICT.lock().source);
     }
-    let verdict = if app.backend().policy.shader_recorder(game_id) { "allows" } else { "blocks" };
-    log::info!("shaders: the {} recorder verdict {verdict} recording {game_id}", VERDICT.lock().source);
+    if traversal_opted_in(app, game_id) {
+        let verdict = says(policy.traversal_fix(game_id));
+        log::info!("shaders: the {} recorder verdict {verdict} the traversal fix in {game_id}", VERDICT.lock().source);
+    }
 }
 
 // ------------ Stopping A Recording ------------
 // Every opt-out or block raises the game's stop signal and writes the stop to shared memory where it may; a hooked
-// recorder stays, saving nothing. Opt-in, policy and card are checked every 2 minutes.
+// recorder stays, saving nothing. The traversal fix has its own signal and stop. Both are checked every 2 minutes.
 pub(in crate::backend) const TURNED_OFF: &str = "recording was turned off for it";
 const BLOCKED: &str = "peebify.net no longer allows recording it";
 const NO_CARD: &str = "this graphics card can no longer record it";
 const MODS_ON: &str = "mods are on for this launch";
 const UNCHECKED_REASON: &str = "its folder could not be checked for anti-cheat files";
-pub(super) const NEW_ANTI_CHEAT_REASON: &str = "anti-cheat files appeared in its folder since recording was turned on";
+const LOST_REASON: &str = "the anti-cheat files accepted for it are missing or damaged";
+pub(super) const NEW_ANTI_CHEAT_REASON: &str = "anti-cheat files appeared in its folder since it was turned on";
 
 static STOPS: LazyLock<Mutex<HashMap<String, Signal>>> = LazyLock::new(Default::default);
 
@@ -257,21 +482,42 @@ fn stop_signal_name(game_id: &str) -> String {
     format!("{STOP_EVENT}.{game_id}")
 }
 
-// Runs an action on the game's stop signal, making it first, and tells whether it exists.
-fn with_stop_signal(game_id: &str, act: impl FnOnce(&Signal)) -> bool {
+// Gives the name of the game's traversal fix stop signal.
+fn traversal_signal_name(game_id: &str) -> String {
+    format!("{TRAVERSAL_STOP_EVENT}.{game_id}")
+}
+
+// Runs an action on the named stop signal, making it first, and tells whether it exists.
+fn with_signal(name: &str, act: impl FnOnce(&Signal)) -> bool {
     let mut stops = STOPS.lock();
-    let signal = match stops.entry(game_id.to_string()) {
+    let signal = match stops.entry(name.to_string()) {
         Entry::Occupied(made) => made.into_mut(),
-        Entry::Vacant(slot) => match Signal::manual(&stop_signal_name(game_id)) {
+        Entry::Vacant(slot) => match Signal::manual(name) {
             Ok(signal) => slot.insert(signal),
             Err(code) => {
-                log::warn!("shaders: the stop signal for {game_id}'s recorder could not be made (error {code})");
+                log::warn!("shaders: the stop signal {name} could not be made (error {code})");
                 return false;
             }
         },
     };
     act(signal);
     true
+}
+
+// Runs an action on the game's recorder stop signal, making it first, and tells whether it exists.
+fn with_stop_signal(game_id: &str, act: impl FnOnce(&Signal)) -> bool {
+    with_signal(&stop_signal_name(game_id), act)
+}
+
+// Runs an action on the game's traversal fix stop signal, making it first, and tells whether it exists.
+fn with_traversal_signal(game_id: &str, act: impl FnOnce(&Signal)) -> bool {
+    with_signal(&traversal_signal_name(game_id), act)
+}
+
+// Raises both of the game's stop signals so its helper ends whatever it carries, and tells whether both were raised.
+fn end_helper(game_id: &str) -> bool {
+    let recording = with_stop_signal(game_id, Signal::raise);
+    with_traversal_signal(game_id, Signal::raise) && recording
 }
 
 // Writes a stop request to shared memory when it is ours and records this game.
@@ -284,39 +530,80 @@ fn write_stop(view: &SessionView, dir: &Path) -> bool {
     ours
 }
 
+// Writes a traversal fix stop request to shared memory when it is ours and carries the fix for this game.
+fn write_traversal_stop(view: &SessionView, dir: &Path) -> bool {
+    let session = view.shared();
+    let ours = !view.read_only && recording_into(session, dir) && session.traverses();
+    if ours {
+        session.request_traversal_stop();
+    }
+    ours
+}
+
+// Words how a stop reached the helper: through its signal, shared memory, both or neither.
+fn stop_how(raised: bool, wrote: bool) -> &'static str {
+    match (raised, wrote) {
+        (true, true) => "its stop signal is raised and the stop is in shared memory",
+        (true, false) => "its stop signal is raised",
+        (false, true) => "the stop is in shared memory",
+        (false, false) => "its helper can't be reached",
+    }
+}
+
 // Stops recording a game through its stop signal and shared memory, logging why and how.
 pub fn stop(app: &App, game_id: &str, reason: &str) {
     let wrote = {
         let mut holds = HOLDS.lock();
         match holds.get_mut(game_id) {
-            Some(held) if held.stopped || !held.live() => return,
+            Some(held) if !held.records || held.stopped || !held.live() => return,
             Some(held) => {
                 held.stopped = true;
                 held.view.as_ref().is_some_and(|view| write_stop(view, &held.dir))
             }
             None => {
                 let dir = status::game_dir(app, game_id);
-                let Some(view) = open_existing().filter(|view| recording_into(view.shared(), &dir)) else {
+                let Some(view) = open_existing(game_id).filter(|view| recording_into(view.shared(), &dir)) else {
                     return;
                 };
                 write_stop(&view, &dir)
             }
         }
     };
-    let raised = with_stop_signal(game_id, Signal::raise);
-    let how = match (raised, wrote) {
-        (true, true) => "its stop signal is raised and the stop is in shared memory",
-        (true, false) => "its stop signal is raised",
-        (false, true) => "the stop is in shared memory",
-        (false, false) => "its recorder can't be reached",
-    };
+    let how = stop_how(with_stop_signal(game_id, Signal::raise), wrote);
     log::info!(
         "shaders: recording {game_id} stops because {reason}: {how}. Anything already hooked stays in the game until it \
          closes but records nothing more"
     );
 }
 
-// Calls off the recorder for a game that did not start, raising its stop signal.
+// Stops the traversal fix in a game through its own stop signal and shared memory, logging why and how.
+pub fn stop_traversal(app: &App, game_id: &str, reason: &str) {
+    let wrote = {
+        let mut holds = HOLDS.lock();
+        match holds.get_mut(game_id) {
+            Some(held) if !held.traverses || held.traversal_stopped || !held.live() => return,
+            Some(held) => {
+                held.traversal_stopped = true;
+                held.view.as_ref().is_some_and(|view| write_traversal_stop(view, &held.dir))
+            }
+            None => {
+                let dir = status::game_dir(app, game_id);
+                let carries = |view: &SessionView| recording_into(view.shared(), &dir) && view.shared().traverses();
+                let Some(view) = open_existing(game_id).filter(carries) else {
+                    return;
+                };
+                write_traversal_stop(&view, &dir)
+            }
+        }
+    };
+    let how = stop_how(with_traversal_signal(game_id, Signal::raise), wrote);
+    log::info!(
+        "shaders: the traversal fix in {game_id} stops because {reason}: {how}. What it already placed stays until the \
+         game frees it, and nothing new is placed"
+    );
+}
+
+// Calls off the helper for a game that did not start, raising its stop signals.
 pub fn cancel(game_id: &str) {
     let Some(held) = HOLDS.lock().remove(game_id) else {
         return;
@@ -324,12 +611,24 @@ pub fn cancel(game_id: &str) {
     if !called_off(&held.exit) {
         return;
     }
-    let unsignalled = if with_stop_signal(game_id, Signal::raise) {
+    let unsignalled = if end_helper(game_id) {
         ""
     } else {
-        ", though its stop signal can't be raised, so a helper running as administrator waits until it gives up"
+        ", though its stop signals can't be raised, so a helper running as administrator waits until it gives up"
     };
     log::info!("shaders: {game_id} did not start, so its recorder is called off{unsignalled}");
+}
+
+// Stops each helper still waiting for a game that hasn't started as Peebify quits; one already in its game stays.
+pub fn quit(app: &App) {
+    let waiting: Vec<String> =
+        HOLDS.lock().iter().filter(|(_, held)| held.waiting()).map(|(id, _)| id.clone()).collect();
+    let game = &app.backend().game;
+    for game_id in waiting.into_iter().filter(|id| !game.is_game_running_id(id)) {
+        if end_helper(&game_id) {
+            log::info!("shaders: Peebify is quitting before {game_id} started, so its recorder helper is stopped");
+        }
+    }
 }
 
 // Marks a helper as cancelled unless it already ended, and tells whether it did.
@@ -342,17 +641,27 @@ fn called_off(exit: &Mutex<Option<u32>>) -> bool {
     true
 }
 
-// Stops recording every live game the new policy no longer allows.
+// Stops recording and the traversal fix in every live game the new policy no longer allows them in.
 pub fn policy_changed(app: &App) {
     let state = app.backend();
     for game_id in revoked(live_games(), &state.policy) {
         stop(app, &game_id, BLOCKED);
     }
+    for game_id in traversal_games().into_iter().filter(|id| !state.policy.traversal_fix(id)) {
+        stop_traversal(app, &game_id, TRAVERSAL_BLOCKED);
+    }
 }
 
 // Lists the games whose recording is live and not stopped.
 fn live_games() -> Vec<String> {
-    HOLDS.lock().iter().filter(|(_, held)| !held.stopped && held.live()).map(|(id, _)| id.clone()).collect()
+    let recording = |held: &Hold| held.records && !held.stopped && held.live();
+    HOLDS.lock().iter().filter(|(_, held)| recording(held)).map(|(id, _)| id.clone()).collect()
+}
+
+// Lists the games whose traversal fix is live and not stopped.
+fn traversal_games() -> Vec<String> {
+    let placing = |held: &Hold| held.traverses && !held.traversal_stopped && held.live();
+    HOLDS.lock().iter().filter(|(_, held)| placing(held)).map(|(id, _)| id.clone()).collect()
 }
 
 // Keeps the games the policy no longer lets the recorder record.
@@ -386,23 +695,30 @@ fn refusal_now(app: &App, game_id: &str, with_card: bool, started: Option<Vendor
     refusal(opted_in(app, game_id), state.policy.shader_recorder(game_id), card, started)
 }
 
-// Tells whether this helper's session is still held, live and not stopped.
-fn watched(game_id: &str, exit: &Arc<Mutex<Option<u32>>>) -> bool {
-    HOLDS.lock().get(game_id).is_some_and(|held| Arc::ptr_eq(&held.exit, exit) && !held.stopped && held.live())
+// Tells which jobs of this helper's held, live session still go on: recording, and the traversal fix.
+fn watched(game_id: &str, exit: &Arc<Mutex<Option<u32>>>) -> (bool, bool) {
+    let holds = HOLDS.lock();
+    match holds.get(game_id).filter(|held| Arc::ptr_eq(&held.exit, exit) && held.live()) {
+        Some(held) => held.carries(),
+        None => (false, false),
+    }
 }
 
-// Checks every two minutes while the recording is live and stops it once it may no longer go on.
+// Checks every two minutes while the session is live and stops each job once it may no longer go on.
 fn recheck_while_live(app: &App, game_id: &str, exit: &Arc<Mutex<Option<u32>>>, started: Option<Vendor>) {
     let (app, game_id, exit) = (app.clone(), game_id.to_string(), Arc::clone(exit));
     host::spawn(async move {
         loop {
             tokio::time::sleep(RECHECK_EVERY).await;
-            if !watched(&game_id, &exit) {
+            let (recording, traversal) = watched(&game_id, &exit);
+            if !recording && !traversal {
                 return;
             }
-            if let Some(reason) = refusal_now(&app, &game_id, true, started) {
+            if let Some(reason) = recording.then(|| refusal_now(&app, &game_id, true, started)).flatten() {
                 stop(&app, &game_id, reason);
-                return;
+            }
+            if let Some(reason) = traversal.then(|| traversal_refusal_now(&app, &game_id)).flatten() {
+                stop_traversal(&app, &game_id, reason);
             }
         }
     });
@@ -421,33 +737,49 @@ fn leftover<'a>(session: &Session, games: impl IntoIterator<Item = (&'a str, Pat
     games.into_iter().find(|(_, dir)| records_into(path.as_deref(), dir, final_recording))
 }
 
-// Takes over a recording left running by an earlier launcher, stopping it if it may no longer record.
+// Takes over each recording left running by an earlier launcher, stopping any that may no longer record.
 pub fn adopt_leftover(app: &App) {
-    let Some(view) = open_existing() else {
+    for game_id in game_profiles::shader_game_ids() {
+        adopt_leftover_of(app, game_id);
+    }
+}
+
+// Takes over the game's recording left running by an earlier launcher, stopping it if it may no longer record.
+fn adopt_leftover_of(app: &App, game_id: &str) {
+    let Some(view) = open_existing(game_id) else {
         return;
     };
-    let games = game_profiles::shader_game_ids().map(|id| (id, status::game_dir(app, id)));
-    let Some((game_id, dir)) = leftover(view.shared(), games) else {
+    let dir = status::game_dir(app, game_id);
+    if leftover(view.shared(), [(game_id, dir.clone())]).is_none() {
         let session = view.shared();
         match session.path().filter(|_| session.is_valid() && game_alive(session)) {
-            Some(path) => log::info!("shaders: a recorder left by an earlier Peebify records into {path}, which is none of this launcher's games, so it is left alone"),
-            None => log::debug!("shaders: the recorder's shared memory is still open, but no game is being recorded"),
+            Some(path) => log::info!("shaders: {game_id}'s recorder left by an earlier Peebify records into {path}, which isn't its folder now, so it is left alone"),
+            None => log::debug!("shaders: {game_id}'s recorder shared memory is still open, but it records nothing now"),
         }
         return;
-    };
+    }
     let (pid, _) = view.shared().game();
+    let (records, traverses) = (view.shared().records(), view.shared().traverses());
     log::info!("shaders: {game_id}'s recorder (game pid {pid}) was left running by an earlier Peebify, so its session is taken over");
     let elevated = view.read_only;
     let held = Hold::new(&dir, Some(view), elevated, Some(LEFT_RUNNING), Baseline::unknown());
+    let held = held.carrying(records, traverses);
     let exit = Arc::clone(&held.exit);
     HOLDS.lock().insert(game_id.to_string(), held);
-    app.backend().shaders.inner.lock().recording.insert(game_id.to_string());
-    match refusal_now(app, game_id, false, None) {
-        Some(reason) => stop(app, game_id, reason),
-        None => {
-            log::info!("shaders: {game_id} may still be recorded, so its recording goes on and is checked again every two minutes");
-            recheck_while_live(app, game_id, &exit, None);
-        }
+    if records {
+        app.backend().shaders.inner.lock().recording.insert(game_id.to_string());
+    }
+    let refused = records.then(|| refusal_now(app, game_id, false, None)).flatten();
+    if let Some(reason) = refused {
+        stop(app, game_id, reason);
+    }
+    let refused_traversal = traverses.then(|| traversal_refusal_now(app, game_id)).flatten();
+    if let Some(reason) = refused_traversal {
+        stop_traversal(app, game_id, reason);
+    }
+    if (records && refused.is_none()) || (traverses && refused_traversal.is_none()) {
+        log::info!("shaders: {game_id}'s helper may go on, so it does and is checked again every two minutes");
+        recheck_while_live(app, game_id, &exit, None);
     }
 }
 
@@ -475,8 +807,8 @@ fn session_flags(modded: bool, vendor: Option<Vendor>) -> u8 {
     layers | other
 }
 
-// Marks the recording's start with version and flags and tells whether mods or layers are in.
-fn mark_session(app: &App, game_id: &str, dir: &Path, root: &Path, profile: &Value) -> std::io::Result<bool> {
+// Lists the folders of the game's client and launch executables, where a proxy DLL or ReShade would sit.
+fn exe_dirs(root: &Path, profile: &Value) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = compile::client_exe(root, profile)
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
         .into_iter()
@@ -486,7 +818,12 @@ fn mark_session(app: &App, game_id: &str, dir: &Path, root: &Path, profile: &Val
             dirs.push(launch.to_path_buf());
         }
     }
-    let modded = mods::active_for(app, game_id, profile) || layers_beside(&dirs);
+    dirs
+}
+
+// Marks the recording's start with version and flags and tells whether mods or layers are in.
+fn mark_session(app: &App, game_id: &str, dir: &Path, root: &Path, profile: &Value) -> std::io::Result<bool> {
+    let modded = mods::active_for(app, game_id, profile) || layers_beside(&exe_dirs(root, profile));
     if modded {
         log::info!("shaders: {game_id} starts with mods or a graphics layer, so what is recorded this time stays on this PC");
     }
@@ -505,7 +842,7 @@ fn mark_session(app: &App, game_id: &str, dir: &Path, root: &Path, profile: &Val
 // ------------ Live Status ------------
 // A live total is the recording's count at launch plus this session's entries, the game alive while its pid keeps its
 // creation time; the phase runs from waiting to attaching, attached, recording, full, failed or stopped.
-static ADOPTED: Mutex<Option<(PathBuf, u32, usize)>> = Mutex::new(None);
+static ADOPTED: LazyLock<Mutex<HashMap<PathBuf, (u32, usize)>>> = LazyLock::new(Default::default);
 
 // Tells whether the recorded game is still running, matched by pid and creation time.
 fn game_alive(session: &Session) -> bool {
@@ -564,33 +901,33 @@ fn waiting_value(total: usize) -> Value {
     json!({ "phase": "waiting", "hooked": false, "total": total, "newShaders": 0 })
 }
 
-// Returns the shader count before a taken-over session, worked out once per game process.
+// Returns the shader count before a taken-over session, worked out once per game process and kept per game.
 fn adopted_baseline(dir: &Path, pid: u32, new: usize, shaders: impl FnOnce() -> usize) -> usize {
     let mut kept = ADOPTED.lock();
-    match kept.as_ref() {
-        Some((at, id, before)) if at == dir && *id == pid => *before,
+    match kept.get(dir) {
+        Some((id, before)) if *id == pid => *before,
         _ => {
             let before = shaders().saturating_sub(new);
-            *kept = Some((dir.to_path_buf(), pid, before));
+            kept.insert(dir.to_path_buf(), (pid, before));
             before
         }
     }
 }
 
-// Opens the recorder's shared memory read-only, or none.
-pub fn session_view() -> Option<SessionView> {
-    SessionView::open_read().ok()
+// Opens the game's recorder shared memory read-only, or none.
+pub fn session_view(game_id: &str) -> Option<SessionView> {
+    SessionView::open_read_named(&section_name(game_id)?).ok()
 }
 
 // Returns the game's live recorder status, or waiting while its helper starts, else null.
 pub fn live_status(dir: &Path, opened_view: Option<&SessionView>) -> Value {
     let mut holds = HOLDS.lock();
-    let held = holds.values_mut().find(|h| h.dir == dir);
-    let unreported = held.as_ref().is_some_and(|h| !h.reported);
-    let starting = held.as_ref().is_some_and(|h| h.starting());
+    let held = holds.iter_mut().find(|(_, h)| h.dir == dir);
+    let unreported = held.as_ref().is_some_and(|(_, h)| !h.reported);
+    let starting = held.as_ref().is_some_and(|(_, h)| h.starting());
     let (held_view, before) = match held {
-        Some(held) => {
-            held.adopt_view();
+        Some((game_id, held)) => {
+            held.adopt_view(game_id);
             (held.view.as_ref(), held.baseline.shaders)
         }
         None => (None, None),
@@ -620,10 +957,11 @@ fn recorded_shaders(dir: &Path) -> usize {
     library::Library::pack_shaders(dir, library::RECORDING_FILE)
 }
 
-// Builds the live status from a session recording this game, or null when it is not.
+// Builds the live status from a session recording this game, or null when it does not record or not this game.
 fn session_status(session: &Session, dir: &Path, show_kept_failure: bool, before: Option<usize>) -> Value {
     let own_failure = show_kept_failure && session.status.load(Ordering::Acquire) == STATUS_FAILED;
-    if !session.is_valid() || (!own_failure && !records_into(session.path().as_deref(), dir, final_recording)) {
+    let ours = own_failure || records_into(session.path().as_deref(), dir, final_recording);
+    if !session.is_valid() || !session.records() || !ours {
         return Value::Null;
     }
     let shaders = || recorded_shaders(dir);
@@ -633,8 +971,8 @@ fn session_status(session: &Session, dir: &Path, show_kept_failure: bool, before
 }
 
 // ------------ The Report ------------
-// A held session reads its own shared memory, or the one its helper finished; a session another game's helper took over
-// is not read. The report itself is built below.
+// A held session reads its game's own shared memory, or the one its helper finished; a session recording into another
+// folder is not read. The report itself is built below.
 
 // Tells whether a session records this game, counting one with no path yet as its own.
 fn belongs(session: &Session, dir: &Path) -> bool {
@@ -642,10 +980,10 @@ fn belongs(session: &Session, dir: &Path) -> bool {
 }
 
 // Builds the report of the game's last session and forgets the held session once its helper ended.
-pub fn session_report(dir: &Path) -> Value {
+pub fn session_report(game_id: &str, dir: &Path) -> Value {
     let mut holds = HOLDS.lock();
     if let Some((game_id, held)) = holds.iter_mut().find(|(_, h)| h.dir == dir) {
-        held.adopt_view();
+        held.adopt_view(game_id);
         let shared = held.view.as_ref().map(SessionView::shared);
         let snapshot = shared.filter(|s| s.is_valid() && belongs(s, dir)).map(snapshot);
         let exit = *held.exit.lock();
@@ -659,7 +997,7 @@ pub fn session_report(dir: &Path) -> Value {
         return report;
     }
     drop(holds);
-    let session = SessionView::open_read().ok();
+    let session = session_view(game_id);
     let snapshot = session
         .as_ref()
         .filter(|v| {
@@ -676,7 +1014,8 @@ pub(super) fn report_after_session(app: &App, game_id: &str) {
         tokio::time::sleep(RECORD_SETTLE).await;
         let dir = status::game_dir(&app, &id);
         let read = dir.clone();
-        let Ok(report) = host::spawn_blocking(move || session_report(&read)).await else {
+        let reported = id.clone();
+        let Ok(report) = host::spawn_blocking(move || session_report(&reported, &read)).await else {
             return;
         };
         let api = recorder_api(&cache::profile_api(&app, &id, game_profiles::profile(&id)));
@@ -718,8 +1057,8 @@ pub fn delete_recording(dir: &Path) {
 }
 
 // ------------ The Sessions The Launcher Holds ------------
-// One per game, so launching another game never drops this one's. A session goes once its own helper has exited and its
-// report has been read. A game left out because another game was being recorded keeps a session that says so.
+// One per game, each with its own shared memory, so games record side by side. A session goes once its own helper has
+// exited and its report has been read. A game kept out of a launch keeps a session that says why.
 
 struct Hold {
     dir: PathBuf,
@@ -729,6 +1068,9 @@ struct Hold {
     stopped: bool,
     exit: Arc<Mutex<Option<u32>>>,
     baseline: Baseline,
+    records: bool,
+    traverses: bool,
+    traversal_stopped: bool,
 }
 
 impl Hold {
@@ -741,12 +1083,30 @@ impl Hold {
         baseline: Baseline,
     ) -> Self {
         let exit = Arc::new(Mutex::new(exit));
-        Hold { dir: dir.to_path_buf(), view, elevated, reported: false, stopped: false, exit, baseline }
+        let (records, traverses, traversal_stopped) = (true, false, false);
+        let dir = dir.to_path_buf();
+        let (reported, stopped) = (false, false);
+        Hold { dir, view, elevated, reported, stopped, exit, baseline, records, traverses, traversal_stopped }
+    }
+
+    // Sets which jobs the session's helper carries: recording, the traversal fix or both.
+    fn carrying(self, records: bool, traverses: bool) -> Self {
+        Hold { records, traverses, ..self }
+    }
+
+    // Tells which of the helper's jobs still go on: recording, and the traversal fix.
+    fn carries(&self) -> (bool, bool) {
+        (self.records && !self.stopped, self.traverses && !self.traversal_stopped)
+    }
+
+    // Tells whether every job the helper carries was stopped.
+    fn all_stopped(&self) -> bool {
+        self.carries() == (false, false)
     }
 
     // Tells whether the held session belongs to another folder, was stopped or its helper ended.
     fn is_stale(&self, dir: &Path) -> bool {
-        self.dir != dir || self.stopped || self.exit.lock().is_some()
+        self.dir != dir || self.all_stopped() || self.exit.lock().is_some()
     }
 
     // Tells whether the session's helper still runs or its game is still being recorded.
@@ -754,9 +1114,15 @@ impl Hold {
         self.exit.lock().is_none() || self.view.as_ref().is_some_and(|view| recording_into(view.shared(), &self.dir))
     }
 
-    // Tells whether the session is still starting, unreported, unstopped and with its helper running.
+    // Tells whether the recording is still starting, unreported, unstopped and with its helper running.
     fn starting(&self) -> bool {
-        !self.reported && !self.stopped && self.exit.lock().is_none()
+        self.records && !self.reported && !self.stopped && self.exit.lock().is_none()
+    }
+
+    // Tells whether the session's helper still runs, with a job not stopped and no game of its own running yet.
+    fn waiting(&self) -> bool {
+        let in_game = self.view.as_ref().is_some_and(|view| game_alive(view.shared()));
+        !self.all_stopped() && self.exit.lock().is_none() && !in_game
     }
 
     // Tells whether a stopped session's recorder is still loaded in the game.
@@ -764,12 +1130,12 @@ impl Hold {
         self.stopped && self.view.as_ref().is_some_and(|view| recorder_loaded(view.shared(), &self.dir))
     }
 
-    // Opens the shared memory an elevated helper made, once it records this game.
-    fn adopt_view(&mut self) {
+    // Opens the game's shared memory an elevated helper made, once it records this game.
+    fn adopt_view(&mut self, game_id: &str) {
         if self.view.is_some() || !self.elevated {
             return;
         }
-        let Ok(view) = SessionView::open_read() else {
+        let Some(view) = session_view(game_id) else {
             return;
         };
         if recording_into(view.shared(), &self.dir) {
@@ -807,6 +1173,14 @@ impl Running {
         }
     }
 
+    // Returns the helper's process id.
+    fn id(&self) -> u32 {
+        match self {
+            Running::Elevated(handle) => handle.id(),
+            Running::Plain(child) => child.id(),
+        }
+    }
+
     // Ends a plain helper and tells whether it could, which an elevated one cannot.
     fn end(&mut self) -> bool {
         match self {
@@ -820,7 +1194,7 @@ impl Running {
     }
 }
 
-// Starts the recorder helper, elevated through a prompt or hidden and tied to the launcher.
+// Starts the recorder helper, elevated through a prompt or hidden; it ends with the launcher only while it waits.
 fn start_helper(
     helper: &Path,
     args: &[String],
@@ -838,15 +1212,14 @@ fn start_helper(
         .stderr(Stdio::null())
         .creation_flags(process::CREATE_NO_WINDOW)
         .spawn()
-        .inspect(|child| process::bind_to_launcher(child.as_raw_handle()))
         .map(Running::Plain)
         .map_err(|error| process::SpawnError { declined: false, message: error.to_string() })
 }
 
 // Lets the held session with this exit slot pick up the helper's shared memory.
 fn adopt_held_view(exit: &Arc<Mutex<Option<u32>>>) {
-    if let Some(held) = HOLDS.lock().values_mut().find(|h| Arc::ptr_eq(&h.exit, exit)) {
-        held.adopt_view();
+    if let Some((game_id, held)) = HOLDS.lock().iter_mut().find(|(_, h)| Arc::ptr_eq(&h.exit, exit)) {
+        held.adopt_view(game_id);
     }
 }
 
@@ -855,21 +1228,22 @@ fn release_reported(exit: &Arc<Mutex<Option<u32>>>) {
     HOLDS.lock().retain(|_, held| !(Arc::ptr_eq(&held.exit, exit) && held.reported));
 }
 
-// Turns the helper's anti-cheat and unchecked exits into the report's own codes.
+// Turns the helper's anti-cheat, unchecked and kept-out exits into the report's own codes.
 fn kept_out_by_helper(code: u32) -> u32 {
     match code {
         EXIT_ANTI_CHEAT => NEW_ANTI_CHEAT,
         EXIT_UNCHECKED => UNCHECKED,
+        EXIT_KEPT_OUT => KEPT_OUT,
         code => code,
     }
 }
 
-// Watches the helper for up to a day, noting its exit and revoking the game on anti-cheat.
+// Watches the helper for up to a day, noting its exit and turning the game off on anti-cheat or a kept-out hook.
 fn watch_helper(
     game_id: String,
     mut running: Running,
     exit: Arc<Mutex<Option<u32>>>,
-    anti_cheat: impl FnOnce(),
+    turned_off: impl FnOnce(u32),
 ) {
     let started = Instant::now();
     while started.elapsed() < HELPER_WATCH_LIMIT {
@@ -886,12 +1260,12 @@ fn watch_helper(
             match code {
                 0 => log::info!("shaders: the recorder helper for {game_id} finished after {seconds}s"),
                 EXIT_STOPPED => log::info!("shaders: the recorder helper for {game_id} ended after {seconds}s: {}", explain_exit(code)),
-                EXIT_ANTI_CHEAT => {
+                EXIT_ANTI_CHEAT | EXIT_KEPT_OUT => {
                     log::warn!(
                         "shaders: the recorder helper for {game_id} ended after {seconds}s: {}",
                         explain_exit(code)
                     );
-                    anti_cheat();
+                    turned_off(code);
                 }
                 _ => log::warn!("shaders: the recorder helper for {game_id} stopped after {seconds}s: {}", explain_exit(code)),
             }
@@ -908,17 +1282,18 @@ fn release_stale(game_id: &str, dir: &Path) {
     }
 }
 
-// Returns the exit slot of a reported helper still waiting for this game to start again.
-fn lingering(game_id: &str, dir: &Path) -> Option<Arc<Mutex<Option<u32>>>> {
-    HOLDS.lock().get(game_id).filter(|h| h.reported && !h.is_stale(dir)).map(|h| Arc::clone(&h.exit))
+// Returns the exit slot of a running helper this launch can't take on: waiting for a restart, or carrying other jobs.
+fn lingering(game_id: &str, dir: &Path, wanted: (bool, bool)) -> Option<Arc<Mutex<Option<u32>>>> {
+    let other = |h: &Hold| h.reported || h.carries() != wanted;
+    HOLDS.lock().get(game_id).filter(|h| !h.is_stale(dir) && other(h)).map(|h| Arc::clone(&h.exit))
 }
 
-// Ends a lingering helper before a new launch and tells whether the way is clear.
-fn end_lingering(game_id: &str, dir: &Path) -> bool {
-    let Some(exit) = lingering(game_id, dir) else {
+// Ends a lingering helper before a launch wanting recording, the traversal fix or both, telling if the way is clear.
+fn end_lingering(game_id: &str, dir: &Path, wanted: (bool, bool)) -> bool {
+    let Some(exit) = lingering(game_id, dir, wanted) else {
         return true;
     };
-    if !with_stop_signal(game_id, Signal::raise) {
+    if !end_helper(game_id) {
         return false;
     }
     let started = Instant::now();
@@ -929,7 +1304,10 @@ fn end_lingering(game_id: &str, dir: &Path) -> bool {
         std::thread::sleep(LINGER_END_STEP);
     }
     release_stale(game_id, dir);
-    log::info!("shaders: {game_id}'s last recorder helper was only waiting in case the game started itself again, so it was ended and a new one starts for this launch");
+    log::info!(
+        "shaders: {game_id}'s last recorder helper was only waiting in case the game started itself again, or carried \
+         other jobs, so it was ended and a new one starts for this launch"
+    );
     true
 }
 
@@ -944,12 +1322,10 @@ fn continue_session(game_id: &str, dir: &Path) -> bool {
     true
 }
 
-// Creates the recorder's shared memory for a plain helper, resetting a stale one.
-fn open_session(elevated: bool) -> Option<SessionView> {
-    if elevated {
-        return None;
-    }
-    match SessionView::create_for_user() {
+// Creates the game's recorder shared memory for a plain helper, resetting a stale one.
+fn open_session(game_id: &str, elevated: bool) -> Option<SessionView> {
+    let name = section_name(game_id).filter(|_| !elevated)?;
+    match SessionView::create_for_user_named(&name) {
         Ok(view) => {
             let session = view.shared();
             if !view.created && !(session.is_valid() && game_alive(session)) {
@@ -964,112 +1340,155 @@ fn open_session(elevated: bool) -> Option<SessionView> {
     }
 }
 
-// Opens the recorder's shared memory if it exists, read-only when writing is refused.
-fn open_existing() -> Option<SessionView> {
-    SessionView::open().or_else(|_| SessionView::open_read()).ok()
-}
-
-// Returns the path another live game is being recorded into, or none.
-fn elsewhere(session: &Session, dir: &Path) -> Option<String> {
-    let path = session.path()?;
-    let theirs = !records_into(Some(&path), dir, final_recording);
-    (session.is_valid() && game_alive(session) && theirs).then_some(path)
+// Opens the game's recorder shared memory if it exists, read-only when writing is refused.
+fn open_existing(game_id: &str) -> Option<SessionView> {
+    let name = section_name(game_id)?;
+    SessionView::open_named(&name).or_else(|_| SessionView::open_read_named(&name)).ok()
 }
 
 // Returns the anti-cheat files accepted for the game, or why it is kept out this launch.
 fn kept_out(game_id: &str, dir: &Path, root: &Path, modded: bool) -> Result<BTreeSet<String>, (u32, &'static str)> {
     if modded {
-        log::info!("shaders: mods are on for this launch of {game_id}, so it isn't recorded and no mod shader reaches its recording");
+        log::info!("shaders: mods are on for this launch of {game_id}, so no helper starts and nothing is recorded");
         return Err((MODDED, MODS_ON));
     }
-    accepted(game_id, dir, root).ok_or_else(|| {
-        log::info!("shaders: {game_id} isn't recorded this time, because its folder could not be checked for anti-cheat files");
-        (UNCHECKED, UNCHECKED_REASON)
+    accepted(game_id, dir, root).map_err(|unaccepted| match unaccepted {
+        Unaccepted::Lost => (LOST, LOST_REASON),
+        Unaccepted::Unchecked => {
+            log::info!("shaders: {game_id}'s folder could not be checked for anti-cheat files, so no helper starts");
+            (UNCHECKED, UNCHECKED_REASON)
+        }
     })
 }
 
-// Returns a running game whose stopped recorder is still loaded in it, other than this one.
-fn left_in_other_game(app: &App, game_id: &str) -> Option<String> {
-    let left: Vec<String> = HOLDS
-        .lock()
-        .iter()
-        .filter(|(id, held)| id.as_str() != game_id && held.left_in_game())
-        .map(|(id, _)| id.clone())
-        .collect();
-    let game = &app.backend().game;
-    left.into_iter().find(|id| game.is_game_active_id(id))
+// Notes that the traversal fix was wanted but kept out of this launch, so the page shows no older session's count.
+fn traversal_kept_out(dir: &Path, traverse: bool) {
+    if traverse {
+        let _ = status::update_state(dir, |state| state.traversal = Some(status::TraversalRun::default()));
+    }
 }
 
-// Gets the recorder ready for a game launch without blocking the caller.
-pub async fn prepare(app: &App, game_id: &str, dir: &Path, root: &Path, modded: bool) {
+// Gets the recorder ready for a game launch, and tells whether the launch should hand the game the layer's variable.
+pub async fn prepare(app: &App, game_id: &str, dir: &Path, root: &Path, modded: bool, carries_env: bool) -> bool {
     let (app, game_id, dir, root) = (app.clone(), game_id.to_string(), dir.to_path_buf(), root.to_path_buf());
-    let _ = host::spawn_blocking(move || prepare_now(&app, &game_id, &dir, &root, modded)).await;
+    host::spawn_blocking(move || prepare_now(&app, &game_id, &dir, &root, modded, carries_env)).await.unwrap_or(false)
 }
 
-// Starts the recorder helper for a launch, or holds a session saying why it was kept out.
-fn prepare_now(app: &App, game_id: &str, dir: &Path, root: &Path, modded: bool) {
+// Starts the helper that records, runs the traversal fix or both for a launch, telling if a Vulkan layer is armed.
+fn prepare_now(app: &App, game_id: &str, dir: &Path, root: &Path, modded: bool, carries_env: bool) -> bool {
     release_stale(game_id, dir);
     log_verdict(app, game_id);
-    if !enabled(app, game_id) {
-        return;
-    }
-    let accepted = match kept_out(game_id, dir, root, modded) {
-        Ok(accepted) => accepted,
-        Err((code, reason)) => {
-            stop(app, game_id, reason);
-            HOLDS.lock().insert(game_id.to_string(), Hold::new(dir, None, false, Some(code), Baseline::now(dir)));
-            return;
-        }
-    };
-    if !end_lingering(game_id, dir) {
-        log::warn!("shaders: {game_id}'s last recorder helper did not end in time, so this launch isn't recorded");
-        return;
+    let (record, traverse) = (enabled(app, game_id), traversal_enabled(app, game_id));
+    if !record && !traverse {
+        return false;
     }
     let profile = game_profiles::profile(game_id);
+    let api = recorder_api(&cache::profile_api(app, game_id, profile));
+    let vulkan = api == "vulkan";
+    if vulkan && !carries_env && !modded {
+        log::info!(
+            "shaders: {game_id} starts through Steam, a custom launcher or the FPS unlocker this time, which can't hand \
+             the recorder's Vulkan layer to the game alone, so it isn't recorded"
+        );
+        return false;
+    }
+    let layers = traverse && layers_beside(&exe_dirs(root, profile));
+    if layers {
+        log::info!("shaders: a proxy DLL or ReShade sits beside {game_id}, so the traversal fix stays off this launch");
+        traversal_kept_out(dir, traverse);
+    }
+    let traverse = traverse && !layers;
+    if !record && !traverse {
+        return false;
+    }
+    let accepted = kept_out(game_id, dir, root, modded).and_then(|accepted| match vulkan {
+        true => checked_before_launch(app, game_id, dir, root).map(|()| accepted),
+        false => Ok(accepted),
+    });
+    let accepted = match accepted {
+        Ok(accepted) => accepted,
+        Err((LOST, reason)) => {
+            stop(app, game_id, reason);
+            stop_traversal(app, game_id, reason);
+            traversal_kept_out(dir, traverse);
+            lost_consent(app, game_id, dir);
+            return false;
+        }
+        Err((code, reason)) => {
+            stop(app, game_id, reason);
+            stop_traversal(app, game_id, reason);
+            traversal_kept_out(dir, traverse);
+            if record {
+                HOLDS.lock().insert(game_id.to_string(), Hold::new(dir, None, false, Some(code), Baseline::now(dir)));
+            }
+            return false;
+        }
+    };
+    if !end_lingering(game_id, dir, (record, traverse)) {
+        log::warn!("shaders: {game_id}'s last recorder helper did not end in time, so none starts for this launch");
+        traversal_kept_out(dir, traverse);
+        return false;
+    }
     let (Some(helper), Some(dll)) = (fs_util::resource(HELPER), fs_util::resource(DLL_NAME)) else {
         log::warn!("shaders: the recorder is missing from this install (antivirus may have removed it), so {game_id} isn't recorded");
-        HOLDS.lock().insert(game_id.to_string(), Hold::new(dir, None, false, Some(MISSING), Baseline::now(dir)));
-        return;
+        traversal_kept_out(dir, traverse);
+        if record {
+            HOLDS.lock().insert(game_id.to_string(), Hold::new(dir, None, false, Some(MISSING), Baseline::now(dir)));
+        }
+        return false;
     };
-    if let Some(other) = SessionView::open_read().ok().and_then(|view| elsewhere(view.shared(), dir)) {
-        log::info!("shaders: another game is being recorded into {other}, so {game_id} isn't recorded this time and no helper starts");
-        HOLDS.lock().insert(game_id.to_string(), Hold::new(dir, None, false, Some(BUSY), Baseline::now(dir)));
-        return;
+    let dll_sum = match process::hook_dll_sha256(&helper.with_file_name(DLL_NAME)) {
+        Ok(sum) => sum,
+        Err(e) => {
+            log::warn!("shaders: the recorder's DLL can't be checked ({e}), so {game_id} isn't recorded");
+            traversal_kept_out(dir, traverse);
+            if record {
+                let hold = Hold::new(dir, None, false, Some(MISSING), Baseline::now(dir));
+                HOLDS.lock().insert(game_id.to_string(), hold);
+            }
+            return false;
+        }
+    };
+    let marked = record.then(|| mark_session(app, game_id, dir, root, profile));
+    if record {
+        offer_reach(app, dir);
     }
-    if let Some(other) = left_in_other_game(app, game_id) {
-        log::info!("shaders: {other}'s stopped recorder is still in its game, so {game_id} isn't recorded this time and no helper starts");
-        HOLDS.lock().insert(game_id.to_string(), Hold::new(dir, None, false, Some(BUSY), Baseline::now(dir)));
-        return;
-    }
-    let marked = mark_session(app, game_id, dir, root, profile);
-    offer_reach(app, dir);
     if continue_session(game_id, dir) {
         match marked {
-            Ok(_) => log::info!("shaders: the recorder helper for {game_id} is still running, so it will attach to this launch"),
-            Err(e) => {
+            Some(Err(e)) => {
                 UNMARKED.lock().insert(game_id.to_string());
                 log::warn!("shaders: could not mark the start of {game_id}'s recording ({e}) while its recorder helper still waits to attach, so nothing of {game_id} is shared until Peebify starts again");
             }
+            _ => log::info!("shaders: the recorder helper for {game_id} is still running, so it will attach to this launch"),
         }
-        return;
+        return vulkan && open_existing(game_id).is_some_and(|view| layer_live(view.shared()));
     }
     let layered = match marked {
-        Ok(layered) => layered,
-        Err(e) => {
-            log::warn!("shaders: could not mark the start of {game_id}'s recording ({e}), so it isn't recorded this time");
-            return;
+        Some(Ok(layered)) => layered,
+        Some(Err(e)) => {
+            log::warn!("shaders: could not mark the start of {game_id}'s recording ({e}), so no helper starts");
+            traversal_kept_out(dir, traverse);
+            return false;
         }
+        None => false,
     };
     let _ = std::fs::create_dir_all(dir);
     log::info!("shaders: recorder helper {}, dll {}", describe_file(&helper), describe_file(&dll));
     if !with_stop_signal(game_id, Signal::reset) {
         log::warn!("shaders: {game_id}'s recorder can only be stopped through shared memory");
     }
+    if !with_traversal_signal(game_id, Signal::reset) && traverse {
+        log::warn!("shaders: {game_id}'s traversal fix can only be stopped through shared memory");
+    }
     let out = final_recording(&recording_path(dir));
     if out != recording_path(dir) {
         log::info!("shaders: {game_id}'s recorder is given {}, the final path of its recording", out.display());
     }
     let mut args = vec![
+        "--game".to_string(),
+        game_id.to_string(),
+        "--launcher-pid".to_string(),
+        std::process::id().to_string(),
         "--attach".to_string(),
         game_profiles::client_process_name(profile).to_string(),
         "--root".to_string(),
@@ -1077,20 +1496,23 @@ fn prepare_now(app: &App, game_id: &str, dir: &Path, root: &Path, modded: bool) 
         "--out".to_string(),
         out.to_string_lossy().to_string(),
         "--api".to_string(),
-        recorder_api(&cache::profile_api(app, game_id, profile)).to_string(),
+        api.to_string(),
         "--limit-mb".to_string(),
         status::record_limit_mb(app).to_string(),
         "--stop-event".to_string(),
         stop_signal_name(game_id),
         "--accepted".to_string(),
         accepted.into_iter().collect::<Vec<_>>().join(","),
+        "--dll-sha256".to_string(),
+        dll_sum,
     ];
     args.extend(window_args(profile));
+    args.extend(job_args(game_id, record, traverse));
     let card = app.backend().shaders.gpu();
-    if card.as_ref().is_some_and(|gpu| saves_layouts(gpu.caps())) {
+    if record && card.as_ref().is_some_and(|gpu| saves_layouts(gpu.caps())) {
         args.push("--layouts".to_string());
     }
-    if !layered && card.as_ref().is_some_and(d3dscache::on_d3dscache) {
+    if record && !layered && card.as_ref().is_some_and(d3dscache::on_d3dscache) {
         args.push("--reuse".to_string());
     }
     if let Some(profile) = std::env::var("USERPROFILE").ok().filter(|profile| !profile.trim().is_empty()) {
@@ -1099,40 +1521,78 @@ fn prepare_now(app: &App, game_id: &str, dir: &Path, root: &Path, modded: bool) 
     drop(HOLDS.lock().remove(game_id));
     let elevate = needs_admin(profile);
     let elevated = helper_elevated(profile);
-    let held = Hold::new(dir, open_session(elevated), elevated, None, Baseline::now(dir));
+    let held = Hold::new(dir, open_session(game_id, elevated), elevated, None, Baseline::now(dir));
+    let held = held.carrying(record, traverse);
     let exit = Arc::clone(&held.exit);
     HOLDS.lock().insert(game_id.to_string(), held);
     recheck_while_live(app, game_id, &exit, card.map(|gpu| gpu.vendor));
-    let (app, game_id, fallback) = (app.clone(), game_id.to_string(), dir.to_path_buf());
-    host::spawn_blocking(move || {
-        if *exit.lock() == Some(CANCELLED) {
-            log::info!("shaders: {game_id} did not start, so its recorder helper isn't started");
-            return;
+    let workdir = helper.parent().unwrap_or(dir).to_path_buf();
+    let start = HelperStart { helper, args, workdir, elevate, vulkan };
+    if vulkan {
+        return start_and_watch(app.clone(), game_id.to_string(), start, exit);
+    }
+    let (app, game_id) = (app.clone(), game_id.to_string());
+    host::spawn_blocking(move || start_and_watch(app, game_id, start, exit));
+    false
+}
+
+// Gives the helper's arguments for its jobs: no recording when only the fix is wanted, and the fix with its own stop.
+fn job_args(game_id: &str, record: bool, traverse: bool) -> Vec<String> {
+    let mut args = Vec::new();
+    if !record {
+        args.push("--no-record".to_string());
+    }
+    if traverse {
+        args.extend(["--traversal".to_string(), "--traversal-stop-event".to_string(), traversal_signal_name(game_id)]);
+    }
+    args
+}
+
+struct HelperStart {
+    helper: PathBuf,
+    args: Vec<String>,
+    workdir: PathBuf,
+    elevate: bool,
+    vulkan: bool,
+}
+
+// Starts the recorder helper and the thread that watches it, and tells whether it registered the Vulkan layer in time.
+fn start_and_watch(app: App, game_id: String, start: HelperStart, exit: Arc<Mutex<Option<u32>>>) -> bool {
+    if *exit.lock() == Some(CANCELLED) {
+        log::info!("shaders: {game_id} did not start, so its recorder helper isn't started");
+        return false;
+    }
+    let mut running = match start_helper(&start.helper, &start.args, &start.workdir, start.elevate) {
+        Ok(running) => running,
+        Err(error) if error.declined => {
+            log::info!("shaders: the recorder's permission prompt for {game_id} was declined");
+            *exit.lock() = Some(DECLINED);
+            return false;
         }
-        let workdir = helper.parent().unwrap_or(&fallback).to_path_buf();
-        match start_helper(&helper, &args, &workdir, elevate) {
-            Ok(running) => {
-                log::info!(
-                    "shaders: the recorder helper started for {game_id}{}",
-                    if elevate { " (as administrator)" } else { "" }
-                );
-                let name = format!("shader-recorder-{game_id}");
-                let revoked = game_id.clone();
-                let anti_cheat = move || revoke(&app, &revoked, "named in recorder-helper.log");
-                let _ = std::thread::Builder::new()
-                    .name(name)
-                    .spawn(move || watch_helper(game_id, running, exit, anti_cheat));
-            }
-            Err(error) if error.declined => {
-                log::info!("shaders: the recorder's permission prompt for {game_id} was declined");
-                *exit.lock() = Some(DECLINED);
-            }
-            Err(error) => {
-                log::warn!("shaders: could not start the recorder for {game_id}: {}", error.message);
-                *exit.lock() = Some(NOT_STARTED);
-            }
+        Err(error) => {
+            log::warn!("shaders: could not start the recorder for {game_id}: {}", error.message);
+            *exit.lock() = Some(NOT_STARTED);
+            return false;
         }
-    });
+    };
+    let how = if start.elevate { " (as administrator)" } else { "" };
+    log::info!("shaders: the recorder helper started for {game_id}{how}");
+    let layer_armed = start.vulkan && layer_ready(&game_id, &mut running);
+    if start.vulkan && !layer_armed {
+        log::warn!(
+            "shaders: {game_id}'s recorder helper didn't register the Vulkan layer in time, so it is stopped and this \
+             launch isn't recorded"
+        );
+        with_stop_signal(&game_id, Signal::raise);
+    }
+    let name = format!("shader-recorder-{game_id}");
+    let revoked = game_id.clone();
+    let turned_off = move |code| match code {
+        EXIT_ANTI_CHEAT => revoke(&app, &revoked, "named in recorder-helper.log"),
+        _ => shut_out(&app, &revoked),
+    };
+    let _ = std::thread::Builder::new().name(name).spawn(move || watch_helper(game_id, running, exit, turned_off));
+    layer_armed
 }
 
 // ------------ Shader Recorder Report ------------
@@ -1143,13 +1603,14 @@ const LOG_READ_LIMIT: u64 = 256 * 1024;
 const SHORTEST_JUDGED_SECS: f64 = 30.0;
 pub(super) const DECLINED: u32 = 0xFFFF_FFF0;
 pub(super) const NOT_STARTED: u32 = 0xFFFF_FFF1;
-pub(super) const BUSY: u32 = 0xFFFF_FFF2;
 pub(super) const LEFT_RUNNING: u32 = 0xFFFF_FFF3;
 pub(super) const CANCELLED: u32 = 0xFFFF_FFF4;
 pub(super) const MODDED: u32 = 0xFFFF_FFF5;
 pub(super) const NEW_ANTI_CHEAT: u32 = 0xFFFF_FFF6;
 pub(super) const UNCHECKED: u32 = 0xFFFF_FFF7;
 pub(super) const MISSING: u32 = 0xFFFF_FFF8;
+pub(super) const LOST: u32 = 0xFFFF_FFF9;
+pub(super) const KEPT_OUT: u32 = 0xFFFF_FFFA;
 
 #[derive(Clone, Copy)]
 pub(super) struct Baseline {
@@ -1202,10 +1663,12 @@ pub(super) fn explain_exit(code: u32) -> String {
         EXIT_ALREADY_RECORDING => "another recorder was already recording".to_string(),
         EXIT_FOREIGN_SECTION => "it would not use shared memory that another program had made".to_string(),
         EXIT_STOPPED => "Peebify stopped the recording".to_string(),
+        EXIT_LAUNCHER_GONE => "Peebify ended before the game started, so it ended too".to_string(),
         EXIT_ANTI_CHEAT => "it found anti-cheat files that weren't accepted, so it stayed out of the game".to_string(),
         EXIT_UNCHECKED => {
             "it could not check the game's folder for anti-cheat files, so it stayed out of the game".to_string()
         }
+        EXIT_KEPT_OUT => "the game kept the recorder's hook out, so recording is turned off for it".to_string(),
         CANCELLED => "the game did not start, so Peebify called it off".to_string(),
         0xC000_0135 => "a library it needs is missing".to_string(),
         0xC000_007B => "it is not a valid program for this Windows".to_string(),
@@ -1288,11 +1751,11 @@ fn exit_sentence(code: u32) -> Option<String> {
         EXIT_OK | EXIT_STOPPED | LEFT_RUNNING | CANCELLED => None,
         DECLINED => Some("The Windows permission prompt for the recorder was declined.".to_string()),
         NOT_STARTED => Some("Windows could not start the recorder.".to_string()),
-        BUSY => Some("Peebify was recording another game at the time.".to_string()),
         MODDED => Some("Mods were on, so the recorder stayed out of the game.".to_string()),
         NEW_ANTI_CHEAT => Some("New anti-cheat files appeared in the game's folder, so recording was turned off.".to_string()),
         UNCHECKED => Some("The game's folder could not be checked for anti-cheat files.".to_string()),
         MISSING => Some("The recorder's files are missing from Peebify's folder, so it couldn't go into the game.".to_string()),
+        KEPT_OUT => Some("The game answered but never ran the recorder's code, so it keeps the recorder out.".to_string()),
         other => Some(format!("The recorder helper stopped: {}.", explain_exit(other))),
     }
 }
@@ -1300,11 +1763,11 @@ fn exit_sentence(code: u32) -> Option<String> {
 // Returns the report state for an exit where the recorder deliberately stayed out of the game.
 fn left_out(code: u32) -> Option<&'static str> {
     match code {
-        BUSY => Some("busy"),
         MODDED => Some("modded"),
         NEW_ANTI_CHEAT => Some("anti-cheat"),
         UNCHECKED => Some("unchecked"),
         MISSING => Some("missing"),
+        KEPT_OUT => Some("kept-out"),
         _ => None,
     }
 }
@@ -1478,6 +1941,20 @@ enum Check {
     Clear,
     Added(Vec<String>),
     Unchecked,
+    Lost,
+}
+
+#[derive(Debug, PartialEq)]
+enum Markers {
+    Accepted(BTreeSet<String>),
+    Pending,
+    Lost,
+}
+
+#[derive(Debug, PartialEq)]
+enum Unaccepted {
+    Unchecked,
+    Lost,
 }
 
 // ------------ The Whole Walk ------------
@@ -1493,24 +1970,51 @@ fn walk(root: &Path, wait: Duration) -> Option<BTreeSet<String>> {
 }
 
 // ------------ What Was Accepted ------------
-// Beside the shader state: the anti-cheats found at the opt-in. An older file's stamp is left unread. Without a saved
-// file the install as it is now counts as accepted.
+// Beside the shader state: the anti-cheats found at the opt-in, or a pending note owing that walk to the next launch.
+// An older file's stamp is left unread. A missing or damaged file accepts nothing: recording turns off and asks again.
 
-// Reads the anti-cheats accepted for the game, or nothing when no snapshot is saved.
-fn read_accepted(dir: &Path) -> Option<BTreeSet<String>> {
-    let value: Value = serde_json::from_slice(&std::fs::read(dir.join(MARKERS_FILE)).ok()?).ok()?;
-    value.get("accepted")?.as_array()?.iter().map(|id| id.as_str().map(str::to_string)).collect()
+// Reads the markers file as JSON, or nothing when it is missing or unreadable.
+fn read_markers(dir: &Path) -> Option<Value> {
+    serde_json::from_slice(&std::fs::read(dir.join(MARKERS_FILE)).ok()?).ok()
 }
 
-// Saves the anti-cheats accepted for the game, logging a warning when it cannot.
-fn save_accepted(dir: &Path, ids: &BTreeSet<String>) {
-    let value = json!({ "accepted": ids });
+// Reads what the markers file says, taking a missing, unreadable or malformed file as lost.
+fn read_saved(dir: &Path) -> Markers {
+    let Some(value) = read_markers(dir) else {
+        return Markers::Lost;
+    };
+    if value.get("pending") == Some(&Value::Bool(true)) {
+        return Markers::Pending;
+    }
+    let ids = value.get("accepted").and_then(Value::as_array).and_then(|ids| {
+        ids.iter().map(|id| id.as_str().map(str::to_string)).collect::<Option<BTreeSet<String>>>()
+    });
+    ids.map_or(Markers::Lost, Markers::Accepted)
+}
+
+// Saves the markers file, logging a warning when it cannot.
+fn save_markers(dir: &Path, value: &Value) {
     let saved = std::fs::create_dir_all(dir)
         .map_err(|e| e.to_string())
         .and_then(|()| fs_util::write_atomic(&dir.join(MARKERS_FILE), value.to_string().as_bytes()));
     if let Err(e) = saved {
         log::warn!("shaders: could not save the anti-cheat files accepted for recording: {e}");
     }
+}
+
+// Saves the anti-cheats accepted for the game.
+fn save_accepted(dir: &Path, ids: &BTreeSet<String>) {
+    save_markers(dir, &json!({ "accepted": ids }));
+}
+
+// Saves a note that the next launch walks the install and accepts what it finds.
+fn save_pending(dir: &Path) {
+    save_markers(dir, &json!({ "pending": true }));
+}
+
+// Tells whether recording was turned off because the accepted anti-cheats were lost, so the row asks again.
+pub(super) fn asks_again(dir: &Path) -> bool {
+    read_markers(dir).is_some_and(|value| value.get("again") == Some(&Value::Bool(true)))
 }
 
 // Returns the anti-cheat names joined for the log, or none when there are none.
@@ -1528,7 +2032,7 @@ fn accept_found(game_id: &str, dir: &Path, found: &BTreeSet<String>) {
     save_accepted(dir, found);
 }
 
-// Saves the anti-cheats found when recording is turned on, or drops the snapshot so a launch checks again.
+// Saves the anti-cheats found when recording is turned on, or a pending note so a launch checks again.
 fn accept_dirs(game_id: &str, dir: &Path, root: &Path, wait: Duration) {
     match walk(root, wait) {
         Some(ids) => {
@@ -1537,14 +2041,18 @@ fn accept_dirs(game_id: &str, dir: &Path, root: &Path, wait: Duration) {
         }
         None => {
             log::warn!("shaders: {game_id}'s folder could not be checked for anti-cheat files, so it is checked again at launch");
-            let _ = std::fs::remove_file(dir.join(MARKERS_FILE));
+            save_pending(dir);
         }
     }
 }
 
-// Tells whether anti-cheats appeared in the install that were not accepted, saving a first snapshot.
+// Tells whether anti-cheats appeared in the install that were not accepted, taking the snapshot a pending note owes.
 fn check_dirs(game_id: &str, dir: &Path, root: &Path, wait: Duration) -> Check {
-    let accepted = read_accepted(dir);
+    let accepted = match read_saved(dir) {
+        Markers::Lost => return Check::Lost,
+        Markers::Pending => None,
+        Markers::Accepted(ids) => Some(ids),
+    };
     let Some(found) = walk(root, wait) else {
         log::warn!("shaders: {game_id}'s folder could not be checked for anti-cheat files");
         return Check::Unchecked;
@@ -1561,27 +2069,94 @@ fn check_dirs(game_id: &str, dir: &Path, root: &Path, wait: Duration) -> Check {
     }
 }
 
-// Returns the accepted anti-cheats, walking the install to take a first snapshot when none is saved.
-fn accepted_dirs(game_id: &str, dir: &Path, root: &Path, wait: Duration) -> Option<BTreeSet<String>> {
-    if let Some(ids) = read_accepted(dir) {
-        return Some(ids);
+// Returns the accepted anti-cheats, walking the install when a pending note owes the snapshot.
+fn accepted_dirs(game_id: &str, dir: &Path, root: &Path, wait: Duration) -> Result<BTreeSet<String>, Unaccepted> {
+    match read_saved(dir) {
+        Markers::Accepted(ids) => return Ok(ids),
+        Markers::Lost => return Err(Unaccepted::Lost),
+        Markers::Pending => {}
     }
     let Some(found) = walk(root, wait) else {
         log::warn!("shaders: {game_id}'s folder could not be checked for anti-cheat files");
-        return None;
+        return Err(Unaccepted::Unchecked);
     };
     accept_found(game_id, dir, &found);
-    Some(found)
+    Ok(found)
 }
 
-// Returns the anti-cheats accepted for the game to hand to the recorder helper, or nothing if unchecked.
-pub(super) fn accepted(game_id: &str, dir: &Path, root: &Path) -> Option<BTreeSet<String>> {
+// Returns the anti-cheats accepted for the game to hand to the recorder helper, or why there are none.
+fn accepted(game_id: &str, dir: &Path, root: &Path) -> Result<BTreeSet<String>, Unaccepted> {
     accepted_dirs(game_id, dir, root, MARKER_WAIT)
 }
 
+// Turns recording and the traversal fix off for a game whose accepted anti-cheats were lost, so its row asks again.
+fn ask_again(app: &App, game_id: &str, dir: &Path) {
+    save_markers(dir, &json!({ "again": true }));
+    turn_off(app, game_id);
+    log::warn!(
+        "shaders: the anti-cheat files accepted for recording {game_id} are missing or damaged, so recording and the \
+         traversal fix are turned off until they are turned on again"
+    );
+}
+
+// Turns recording and the fix off for a game whose accepted anti-cheats were lost, asking again where it recorded.
+fn lost_consent(app: &App, game_id: &str, dir: &Path) {
+    if opted_in(app, game_id) {
+        return ask_again(app, game_id, dir);
+    }
+    turn_off(app, game_id);
+    log::warn!(
+        "shaders: the anti-cheat files accepted for {game_id}'s traversal fix are missing or damaged, so it is turned \
+         off until it is turned on again"
+    );
+}
+
+// Turns recording and the traversal fix off for the game in the config and tells the settings page.
+fn turn_off(app: &App, game_id: &str) {
+    let key = opt_in_key(game_id);
+    config::set_config_value(app, &key, Value::Bool(false));
+    let _ = app.emit("settings-changed", json!({ "key": key, "value": false }));
+    let key = traversal_key(game_id);
+    if drop_switch(&app.backend().config, &key) {
+        let _ = app.emit("settings-changed", json!({ "key": key, "value": false }));
+    }
+}
+
+// Returns the config key that holds the game's recording opt-in.
+fn opt_in_key(game_id: &str) -> String {
+    format!("games.{game_id}.shaderRecord")
+}
+
+// Turns a switch off in the config and tells whether it was on.
+fn drop_switch(config: &Arc<config::LauncherConfig>, key: &str) -> bool {
+    let was_on = config.get(key) == Value::Bool(true);
+    if was_on {
+        config.set(key, Value::Bool(false));
+    }
+    was_on
+}
+
+// Turns the recording opt-in off in the config and tells whether it was on.
+fn drop_opt_in(config: &Arc<config::LauncherConfig>, game_id: &str) -> bool {
+    drop_switch(config, &opt_in_key(game_id))
+}
+
+// Turns recording and the traversal fix off for an uninstalled game, so a reinstall asks again.
+pub fn forget_opt_in(app: &App, game_id: &str) {
+    let config = &app.backend().config;
+    if drop_opt_in(config, game_id) {
+        let _ = app.emit("settings-changed", json!({ "key": opt_in_key(game_id), "value": false }));
+        log::info!("shaders: {game_id} was uninstalled, so recording it is turned off until it is turned on again");
+    }
+    if drop_switch(config, &traversal_key(game_id)) {
+        let _ = app.emit("settings-changed", json!({ "key": traversal_key(game_id), "value": false }));
+        log::info!("shaders: {game_id} was uninstalled, so its traversal fix is off until it is turned on again");
+    }
+}
+
 // ------------ When The Launcher Checks ------------
-// Turning recording on takes the snapshot, which a launch hands to the recorder helper; an update or repair by Peebify
-// checks again, so a new anti-cheat turns recording off at once. Turning it off asks the person to say yes again.
+// Turning recording or the traversal fix on takes the snapshot, which a launch hands to the helper; an update or repair
+// by Peebify checks again, so a new anti-cheat turns both off at once. Turning one off asks for a yes again.
 
 // Returns the game's install folder when the game has shaders, or nothing.
 async fn install_root(app: &App, game_id: &str) -> Option<PathBuf> {
@@ -1590,43 +2165,60 @@ async fn install_root(app: &App, game_id: &str) -> Option<PathBuf> {
     app.backend().game.resolve_install_root(game_id, profile).await
 }
 
-// Takes the anti-cheat snapshot in the background as recording is turned on for a game.
+// Notes the consent at once, then takes the anti-cheat snapshot in the background as recording or the fix is turned on.
 pub fn accept_now(app: &App, game_id: &str) {
     let (app, game_id) = (app.clone(), game_id.to_string());
     host::spawn(async move {
         let dir = status::game_dir(&app, &game_id);
+        save_pending(&dir);
         let Some(root) = install_root(&app, &game_id).await else {
-            let _ = std::fs::remove_file(dir.join(MARKERS_FILE));
             return;
         };
         let _ = host::spawn_blocking(move || accept_dirs(&game_id, &dir, &root, MARKER_WAIT)).await;
     });
 }
 
-// Checks an opted-in game after an update or repair and turns recording off if a new anti-cheat appeared.
+// Checks an opted-in game after an update or repair and turns recording and the fix off if a new anti-cheat appeared.
 pub(super) async fn after_update(app: &App, game_id: &str) {
-    if !opted_in(app, game_id) {
+    let recorded = opted_in(app, game_id);
+    if !recorded && !traversal_opted_in(app, game_id) {
         return;
     }
     let Some(root) = install_root(app, game_id).await else {
         return;
     };
     let (id, dir) = (game_id.to_string(), status::game_dir(app, game_id));
-    if let Ok(Check::Added(added)) = host::spawn_blocking(move || check_dirs(&id, &dir, &root, MARKER_WAIT)).await {
-        revoke(app, game_id, &added.join(", "));
-        stop(app, game_id, NEW_ANTI_CHEAT_REASON);
-        let _ = app.emit(RECORDED_EVENT, recorded_payload(game_id, &json!({ "status": "anti-cheat" }), None));
+    let checked = dir.clone();
+    match host::spawn_blocking(move || check_dirs(&id, &checked, &root, MARKER_WAIT)).await {
+        Ok(Check::Added(added)) => {
+            revoke(app, game_id, &added.join(", "));
+            stop(app, game_id, NEW_ANTI_CHEAT_REASON);
+            stop_traversal(app, game_id, NEW_ANTI_CHEAT_REASON);
+            if recorded {
+                let _ = app.emit(RECORDED_EVENT, recorded_payload(game_id, &json!({ "status": "anti-cheat" }), None));
+            }
+        }
+        Ok(Check::Lost) => {
+            lost_consent(app, game_id, &dir);
+            stop(app, game_id, LOST_REASON);
+            stop_traversal(app, game_id, LOST_REASON);
+        }
+        _ => {}
     }
 }
 
-// Turns recording off for the game, tells the settings page and logs which anti-cheats appeared.
+// Turns recording and the traversal fix off for a game that kept the recorder's hook out, and logs why.
+fn shut_out(app: &App, game_id: &str) {
+    turn_off(app, game_id);
+    log::warn!("shaders: {game_id} kept the recorder's hook out, so its recording and traversal fix are turned off");
+}
+
+// Turns recording and the traversal fix off for the game, tells the settings page and logs which anti-cheats appeared.
 pub(super) fn revoke(app: &App, game_id: &str, added: &str) {
-    let key = format!("games.{game_id}.shaderRecord");
-    config::set_config_value(app, &key, Value::Bool(false));
-    let _ = app.emit("settings-changed", json!({ "key": key, "value": false }));
+    turn_off(app, game_id);
     log::warn!(
-        "shaders: anti-cheat files that weren't there when recording {game_id} was turned on appeared in its folder ({added}), \
-         so recording is turned off until the warning is confirmed again"
+        "shaders: anti-cheat files that weren't there when recording {game_id} or its traversal fix was turned on \
+         appeared in its folder ({added}), so both are turned off until the warning is confirmed again"
     );
 }
 
@@ -1643,8 +2235,8 @@ pub(super) mod tests {
     use crate::backend::shaders::gpu;
 
     use super::{
-        continue_session, elsewhere, end_lingering, kept_out_by_helper, lingering, release_reported, release_stale,
-        watch_helper, Running, BUSY, DECLINED, NEW_ANTI_CHEAT, UNCHECKED, *,
+        continue_session, end_lingering, kept_out_by_helper, lingering, release_reported, release_stale, watch_helper,
+        Running, DECLINED, NEW_ANTI_CHEAT, UNCHECKED, *,
     };
 
     // ------------ Shader Recorder Tests ------------
@@ -1652,18 +2244,22 @@ pub(super) mod tests {
     // arguments, where recordings live and what deleting them frees.
 
     #[test]
-    fn the_recorder_watches_direct3d_12_only_for_games_that_use_it() {
+    fn the_recorder_watches_direct3d_12_or_vulkan_only_for_games_that_use_it() {
         assert_eq!(recorder_api("dx12"), "dx12");
+        assert_eq!(recorder_api("vulkan"), "vulkan");
         assert_eq!(recorder_api("dx11"), "dx11");
         assert_eq!(recorder_api("anything"), "dx11");
     }
 
     #[test]
-    fn the_recorder_never_attaches_to_a_game_that_does_not_run_on_directx() {
+    fn the_recorder_never_attaches_to_a_game_on_an_api_it_cannot_record() {
         let (nvidia, amd) = (Some(gpu::caps(Vendor::Nvidia)), Some(gpu::caps(Vendor::Amd)));
         assert_eq!(block_of(true, "dx11", nvidia, true), None);
         assert_eq!(block_of(true, "dx12", nvidia, true), None);
-        assert_eq!(block_of(true, "vulkan", nvidia, true), Some("notDirectX"));
+        assert_eq!(block_of(true, "vulkan", nvidia, true), None, "NVIDIA records Vulkan through the layer");
+        assert_eq!(block_of(true, "gl", nvidia, true), Some("notDirectX"));
+        assert_eq!(block_of(true, "vulkan", amd, true), Some("gpu"), "Vulkan isn't recorded on AMD yet");
+        assert_eq!(block_of(true, "vulkan", Some(gpu::caps(Vendor::Intel)), true), Some("gpu"));
         assert_eq!(block_of(true, "dx11", amd, true), None, "an AMD card records Direct3D 11 with its layouts");
         assert_eq!(block_of(true, "dx12", amd, true), None);
         assert_eq!(block_of(true, "dx12", Some(gpu::caps(Vendor::Intel)), true), None, "an Intel card records");
@@ -1675,10 +2271,32 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn the_layers_variable_is_set_only_after_a_passing_folder_check_and_a_registered_layer() {
+        let env = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let both: Vec<(String, String)> = env(&[(VK_RECORD_ENV, "1"), (VK_RECORD_GAME_ENV, "endfield-cn")]);
+        assert_eq!(launch_env("endfield-cn", true), both, "the layer also learns whose section it reads");
+        assert!(launch_env("endfield-cn", false).is_empty());
+        assert_eq!(launch_verdict(&Check::Clear), Ok(()));
+        let kept = |check: Check| launch_verdict(&check).map_err(|(code, _)| code);
+        assert_eq!(kept(Check::Added(vec!["ace".to_string()])), Err(NEW_ANTI_CHEAT));
+        assert_eq!(kept(Check::Unchecked), Err(UNCHECKED));
+        assert_eq!(kept(Check::Lost), Err(LOST));
+
+        let session: Box<Session> = Box::new(unsafe { std::mem::zeroed() });
+        session.initialize();
+        assert!(!layer_live(&session), "no helper registered the layer");
+        session.vk_layer_helper.store(std::process::id(), Ordering::Release);
+        assert!(layer_live(&session), "a running helper holds it");
+        session.vk_layer_helper.store(u32::MAX - 1, Ordering::Release);
+        assert!(!layer_live(&session), "a helper that is gone left nothing to keep");
+    }
+
+    #[test]
     fn what_keeps_a_game_from_recording_is_told_most_lasting_first() {
         let (nvidia, amd) = (Some(gpu::caps(Vendor::Nvidia)), Some(gpu::caps(Vendor::Amd)));
         let other = Some(gpu::caps(Vendor::Other));
-        assert_eq!(block_of(true, "vulkan", amd, false), Some("notDirectX"), "a game off DirectX never records");
+        assert_eq!(block_of(true, "gl", amd, false), Some("notDirectX"), "a game on another API never records");
+        assert_eq!(block_of(true, "vulkan", amd, false), Some("gpu"), "a card that can't record Vulkan");
         assert_eq!(
             block_of(true, "dx12", other, false),
             Some("gpu"),
@@ -1707,20 +2325,22 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn the_saved_verdict_keeps_only_the_two_recorder_switches_with_their_defaults_written_out() {
+    fn the_saved_verdict_keeps_only_the_recorder_and_traversal_switches_with_their_defaults_written_out() {
         let policy = json!({
-            "features": { "shaderRecorder": false, "clipRecording": false },
-            "shaders": { "recorderBlocked": ["hsr", 7], "sharing": false },
+            "features": { "shaderRecorder": false, "clipRecording": false, "traversalFix": false },
+            "shaders": { "recorderBlocked": ["hsr", 7], "sharing": false, "traversalBlocked": ["wuwa"] },
             "minimumVersion": "9.9.9"
         });
-        assert_eq!(
-            verdict_of(&policy),
-            json!({ "features": { "shaderRecorder": false }, "shaders": { "recorderBlocked": ["hsr"] } })
-        );
-        assert_eq!(
-            verdict_of(&json!({})),
-            json!({ "features": { "shaderRecorder": true }, "shaders": { "recorderBlocked": [] } })
-        );
+        let kept = json!({
+            "features": { "shaderRecorder": false, "traversalFix": false },
+            "shaders": { "recorderBlocked": ["hsr"], "traversalBlocked": ["wuwa"] },
+        });
+        assert_eq!(verdict_of(&policy), kept);
+        let open = json!({
+            "features": { "shaderRecorder": true, "traversalFix": true },
+            "shaders": { "recorderBlocked": [], "traversalBlocked": [] },
+        });
+        assert_eq!(verdict_of(&json!({})), open);
         assert_eq!(verdict_of(&json!({ "features": { "shaderRecorder": "no" } }))["features"]["shaderRecorder"], true);
     }
 
@@ -1734,8 +2354,17 @@ pub(super) mod tests {
             r#"{"features":{"shaderRecorder":true},"shaders":{"recorderBlocked":["bd2"]},"extra":1}"#,
         )
         .unwrap();
-        let kept = json!({ "features": { "shaderRecorder": true }, "shaders": { "recorderBlocked": ["bd2"] } });
-        assert_eq!(read_verdict(&path), Saved::Verdict(kept));
+        let kept = |traversal: Value, blocked: Value| {
+            json!({
+                "features": { "shaderRecorder": true, "traversalFix": traversal },
+                "shaders": { "recorderBlocked": ["bd2"], "traversalBlocked": blocked },
+            })
+        };
+        assert_eq!(read_verdict(&path), Saved::Verdict(kept(json!(true), json!([]))), "saved before the fix");
+        let both = r#"{"features":{"shaderRecorder":true,"traversalFix":false},
+            "shaders":{"recorderBlocked":["bd2"],"traversalBlocked":["nte"]}}"#;
+        std::fs::write(&path, both).unwrap();
+        assert_eq!(read_verdict(&path), Saved::Verdict(kept(json!(false), json!(["nte"]))));
         for bad in [
             "",
             "{\"features\":",
@@ -1743,6 +2372,8 @@ pub(super) mod tests {
             r#"{"features":{"shaderRecorder":true}}"#,
             r#"{"features":{"shaderRecorder":"yes"},"shaders":{"recorderBlocked":[]}}"#,
             r#"{"features":{"shaderRecorder":true},"shaders":{"recorderBlocked":[5]}}"#,
+            r#"{"features":{"shaderRecorder":true,"traversalFix":true},"shaders":{"recorderBlocked":[]}}"#,
+            r#"{"features":{"shaderRecorder":true},"shaders":{"recorderBlocked":[],"traversalBlocked":[5]}}"#,
         ] {
             std::fs::write(&path, bad).unwrap();
             assert_eq!(read_verdict(&path), Saved::Malformed, "{bad}");
@@ -1764,12 +2395,20 @@ pub(super) mod tests {
         let saved = Policy::new();
         seed_verdict(&saved, &dir);
         assert!(!saved.shader_recorder("bd2") && saved.shader_recorder("re1999"));
+        assert!(saved.traversal_fix("bd2"), "the fix has its own list");
         assert!(saved.shader_sharing(), "only the recorder switches are kept");
+
+        save_verdict(&dir, &json!({ "shaders": { "traversalBlocked": ["wuwa"] } }));
+        let traversal = Policy::new();
+        seed_verdict(&traversal, &dir);
+        assert!(!traversal.traversal_fix("wuwa") && traversal.traversal_fix("nte"));
+        assert!(traversal.shader_recorder("wuwa"), "the recorder has its own list");
 
         std::fs::write(dir.join(VERDICT_FILE), b"{\"features\": {").unwrap();
         let broken = Policy::new();
         seed_verdict(&broken, &dir);
         assert!(!broken.shader_recorder("re1999"), "a damaged verdict blocks every game");
+        assert!(!broken.traversal_fix("re1999"), "and the traversal fix everywhere");
         assert!(dir.join(VERDICT_FILE).exists(), "and keeps blocking on the next start");
 
         save_verdict(&dir, &json!({ "features": { "shaderRecorder": true } }));
@@ -2020,18 +2659,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn another_games_live_recording_keeps_this_one_from_starting_a_helper() {
-        let (here, other) = (Path::new("data").join("bd2"), Path::new("data").join("endfield"));
-        let theirs = recording(&other, own_created());
-        let path = recording_path(&other).to_string_lossy().to_string();
-        assert_eq!(elsewhere(&theirs, &here), Some(path));
-        assert_eq!(elsewhere(&theirs, &other), None, "a game's own session never refuses it");
-        assert_eq!(elsewhere(&recording(&other, own_created() + 1), &here), None, "its game is gone");
-        assert!(theirs.finish(std::process::id()));
-        assert_eq!(elsewhere(&theirs, &here), None, "its helper finished");
-    }
-
-    #[test]
     fn a_report_reads_its_own_or_a_finished_session_but_not_another_games() {
         let (here, other) = (Path::new("data").join("bd2"), Path::new("data").join("endfield"));
         assert!(belongs(&recording(&here, 5), &here));
@@ -2089,6 +2716,74 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn the_traversal_fix_is_offered_for_direct3d_12_on_a_card_with_more_than_8_gb_unless_the_server_blocks_it() {
+        let (big, eight) = (Some(12usize << 30), Some(8usize << 30));
+        assert_eq!(traversal_block_of(true, big, true), None);
+        assert_eq!(traversal_block_of(false, big, true), Some("notDx12"));
+        assert_eq!(traversal_block_of(true, eight, true), Some("gpu"), "8 GB is not more than 8 GB");
+        assert_eq!(traversal_block_of(true, None, true), Some("gpu"), "no card read, or one the recorder can't use");
+        assert_eq!(traversal_block_of(true, big, false), Some("blocked"));
+        assert_eq!(traversal_block_of(false, None, false), Some("notDx12"), "the first reason wins");
+        assert_eq!(traversal_refusal(false, true), Some(TRAVERSAL_TURNED_OFF));
+        assert_eq!(traversal_refusal(true, false), Some(TRAVERSAL_BLOCKED));
+        assert_eq!(traversal_refusal(true, true), None);
+        assert_eq!(traversal_key("wuwa-cn"), "games.wuwa-cn.shaderTraversal");
+        assert_eq!(traversal_signal_name("nte"), "Local\\Peebify.ShaderRecorder.TraversalStop.nte");
+    }
+
+    #[test]
+    fn a_helper_gets_the_traversal_arguments_only_for_the_jobs_it_carries() {
+        assert!(job_args("nte", true, false).is_empty(), "a recording alone starts as before");
+        let stop = traversal_signal_name("nte");
+        assert_eq!(job_args("nte", false, true), ["--no-record", "--traversal", "--traversal-stop-event", &stop]);
+        assert_eq!(job_args("nte", true, true), ["--traversal", "--traversal-stop-event", &stop]);
+    }
+
+    #[test]
+    fn a_held_session_stays_while_either_job_goes_on_and_one_that_only_traverses_shows_no_recording() {
+        let dir = scratch("hold-traversal");
+        let mut held = Hold::new(&dir, None, false, None, Baseline::unknown()).carrying(true, true);
+        assert_eq!(held.carries(), (true, true));
+        held.stopped = true;
+        assert!(!held.is_stale(&dir) && held.waiting(), "the traversal fix still goes on");
+        held.traversal_stopped = true;
+        assert!(held.is_stale(&dir) && !held.waiting());
+        let fix_only = Hold::new(&dir, None, false, None, Baseline::unknown()).carrying(false, true);
+        assert!(!fix_only.starting() && fix_only.waiting(), "nothing records, but its helper waits for the game");
+        HOLDS.lock().insert("traversal-hold-test".into(), fix_only);
+        assert_eq!(live_status(&dir, None), Value::Null, "the recording row shows nothing for it");
+        assert!(!live_games().contains(&"traversal-hold-test".to_string()));
+        assert!(traversal_games().contains(&"traversal-hold-test".to_string()));
+        HOLDS.lock().remove("traversal-hold-test");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_traversal_fix_reports_what_it_placed_and_a_helper_carrying_only_it_is_released_like_a_reported_one() {
+        use peebify_helpers::shaders::session::{MODE_NO_RECORD, MODE_TRAVERSAL, TRAVERSAL_HOOKED};
+        let (dir, id) = (scratch("traversal-report"), "traversal-report-test");
+        let view = SessionView::create_for_user_named(&section_name(id).unwrap()).unwrap();
+        assert!(view.shared().publish(std::process::id(), own_created(), &recording_path(&dir).to_string_lossy()));
+        view.shared().set_mode(MODE_TRAVERSAL | MODE_NO_RECORD);
+        view.shared().traversal_stage.store(TRAVERSAL_HOOKED, Ordering::Relaxed);
+        assert_eq!(session_status(view.shared(), &dir, true, None), Value::Null, "it records nothing");
+        let held = Hold::new(&dir, Some(view), false, None, Baseline::unknown()).carrying(false, true);
+        let exit = Arc::clone(&held.exit);
+        HOLDS.lock().insert(id.into(), held);
+        let idle = status::TraversalRun { active: false, placed: 0 };
+        assert_eq!(traversal_report(id, &dir), Some(idle), "hooked, but no device ever qualified");
+        assert!(HOLDS.lock()[id].reported, "a launch ends a helper left waiting for a restart");
+        if let Some(view) = HOLDS.lock()[id].view.as_ref() {
+            view.shared().traversal_stage.store(TRAVERSAL_ACTIVE, Ordering::Relaxed);
+            view.shared().placed.store(3, Ordering::Relaxed);
+        }
+        *exit.lock() = Some(0);
+        assert_eq!(traversal_report(id, &dir), Some(status::TraversalRun { active: true, placed: 3 }));
+        assert!(!HOLDS.lock().contains_key(id), "its helper is done, so nothing is kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_held_session_is_stale_when_the_folder_differs_it_was_stopped_or_the_helper_has_exited() {
         let dir = Path::new("data").join("bd2");
         let mut held = Hold::new(&dir, None, false, None, Baseline::unknown());
@@ -2107,6 +2802,7 @@ pub(super) mod tests {
     fn a_helper_that_found_new_anti_cheat_or_could_not_check_the_folder_is_reported_as_a_launch_kept_out() {
         assert_eq!(kept_out_by_helper(EXIT_ANTI_CHEAT), NEW_ANTI_CHEAT);
         assert_eq!(kept_out_by_helper(EXIT_UNCHECKED), UNCHECKED);
+        assert_eq!(kept_out_by_helper(EXIT_KEPT_OUT), KEPT_OUT);
         assert_eq!(kept_out_by_helper(EXIT_STOPPED), EXIT_STOPPED);
     }
 
@@ -2120,6 +2816,9 @@ pub(super) mod tests {
         cancel("cancel-test");
         assert!(!kept(), "nothing is left to show a recorder failure on the card");
         assert_eq!(*exit.lock(), Some(CANCELLED));
+        let raised = Signal::open_existing(&stop_signal_name("cancel-test")).is_ok_and(|signal| signal.wait(0));
+        assert!(raised, "a helper running as administrator reads the stop from the game's own signal");
+        with_stop_signal("cancel-test", Signal::reset);
 
         let finished = Hold::new(&dir, None, false, Some(DECLINED), Baseline::unknown());
         let exit = Arc::clone(&finished.exit);
@@ -2139,10 +2838,37 @@ pub(super) mod tests {
             .unwrap();
         let pid = waiting.id();
         let started = Instant::now();
-        watch_helper("cancel-test".into(), Running::Plain(waiting), Arc::new(Mutex::new(Some(CANCELLED))), || ());
+        watch_helper("cancel-test".into(), Running::Plain(waiting), Arc::new(Mutex::new(Some(CANCELLED))), |_| ());
         assert!(started.elapsed() < HELPER_WATCH_STEP, "a called-off helper is ended at once");
         assert!(!peebify_helpers::common::process::process_alive(pid));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_helper_still_waiting_for_its_game_is_stopped_when_peebify_quits() {
+        let dir = scratch("quit-waiting");
+        let mut stopped = Hold::new(&dir, None, false, None, Baseline::unknown());
+        stopped.stopped = true;
+        let waiting = Hold::new(&dir, None, false, None, Baseline::unknown());
+        assert!(waiting.waiting() && !stopped.waiting());
+        assert!(!Hold::new(&dir, None, false, Some(0), Baseline::unknown()).waiting(), "its helper already ended");
+        let session = SessionView::create_for_user_named(&section_name("quit-test").unwrap()).unwrap();
+        assert!(session.shared().publish(std::process::id(), own_created(), &recording_path(&dir).to_string_lossy()));
+        let in_game = Hold::new(&dir, Some(session), false, None, Baseline::unknown());
+        assert!(!in_game.waiting(), "its recorder is in a running game, so it stays until the game closes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_game_and_region_names_a_recorder_section_of_its_own() {
+        let mut names = HashSet::new();
+        for id in game_profiles::GAME_IDS {
+            let name = section_name(id).unwrap_or_else(|| panic!("{id} can't name a kernel object"));
+            assert_eq!(name.matches('\\').count(), 1, "only the namespace's own backslash");
+            assert!(names.insert(name), "{id} shares a section with another game");
+        }
+        assert!(game_profiles::shader_game_ids().all(|id| section_name(id).is_some()));
+        assert_eq!(section_name("genshin-cn").as_deref(), Some(r"Local\Peebify.ShaderRecorder.v3.genshin-cn"));
     }
 
     #[test]
@@ -2156,7 +2882,7 @@ pub(super) mod tests {
         release_stale("endfield", &other);
         assert!(kept("bd2") && kept("endfield"), "launching another game never drops this one's session");
 
-        session_report(&dir);
+        session_report("bd2", &dir);
         assert!(kept("bd2"), "the helper is in its restart grace, so the session stays");
         assert!(HOLDS.lock()["bd2"].reported);
         release_stale("bd2", &dir);
@@ -2169,12 +2895,9 @@ pub(super) mod tests {
         assert!(!kept("bd2") && kept("endfield"));
 
         HOLDS.lock().insert("bd2".into(), Hold::new(&dir, None, false, Some(DECLINED), Baseline::now(&dir)));
-        assert_eq!(session_report(&dir)["status"], "helper-exited");
+        assert_eq!(session_report("bd2", &dir)["status"], "helper-exited");
         assert!(!kept("bd2"), "a helper that has exited leaves nothing to keep");
 
-        HOLDS.lock().insert("bd2".into(), Hold::new(&dir, None, false, Some(BUSY), Baseline::now(&dir)));
-        assert_eq!(session_report(&dir)["status"], "busy");
-        assert!(!kept("bd2"));
         HOLDS.lock().remove("endfield");
         for dir in [dir, other] {
             let _ = std::fs::remove_dir_all(&dir);
@@ -2209,15 +2932,20 @@ pub(super) mod tests {
         let dir = scratch("lingering");
         let kept = || HOLDS.lock().contains_key("lingering-test");
         HOLDS.lock().insert("lingering-test".into(), Hold::new(&dir, None, false, None, Baseline::unknown()));
-        assert!(end_lingering("lingering-test", &dir) && kept(), "its game has not started yet, so it is continued");
+        let wanted = (true, false);
+        assert!(end_lingering("lingering-test", &dir, wanted) && kept(), "its game has not started, so it goes on");
+        assert!(lingering("lingering-test", &dir, (true, true)).is_some(), "a launch that wants the traversal fix too");
+        HOLDS.lock().get_mut("lingering-test").unwrap().stopped = true;
+        assert!(lingering("lingering-test", &dir, (false, false)).is_none(), "a stopped recording is stale");
+        HOLDS.lock().get_mut("lingering-test").unwrap().stopped = false;
 
         HOLDS.lock().get_mut("lingering-test").unwrap().reported = true;
-        let exit = lingering("lingering-test", &dir).expect("its game already closed");
+        let exit = lingering("lingering-test", &dir, wanted).expect("its game already closed");
         let helper = std::thread::spawn(move || {
             std::thread::sleep(LINGER_END_STEP * 2);
             *exit.lock() = Some(EXIT_STOPPED);
         });
-        assert!(end_lingering("lingering-test", &dir));
+        assert!(end_lingering("lingering-test", &dir, wanted));
         assert!(!kept(), "a new helper starts in its place");
         helper.join().unwrap();
         with_stop_signal("lingering-test", Signal::reset);
@@ -2396,16 +3124,6 @@ mod report_tests {
         );
         assert_eq!(report["skipped"]["beforeRecorder"], 9, "the log's count stands in for a session that is gone");
         assert!(!facts_of(&(stalled + &line(PIPELINES_AFTER_ALL_LINE))).no_pipelines, "a pipeline came after all");
-    }
-
-    #[test]
-    fn a_game_left_out_while_another_was_recorded_says_so() {
-        let report = build_report(&Facts { exit: Some(BUSY), ..facts() });
-        assert_eq!(status(&report), "busy");
-        assert_eq!(report["attached"], false);
-        assert!(report["error"].as_str().unwrap().contains("another game"));
-        let payload = recorded_payload("bd2", &report, None);
-        assert_eq!(payload["status"], "busy");
     }
 
     #[test]
@@ -2595,7 +3313,9 @@ mod report_tests {
 
     #[test]
     fn a_launch_left_out_for_mods_or_anti_cheat_says_why_and_adds_nothing() {
-        for (code, state) in [(MODDED, "modded"), (NEW_ANTI_CHEAT, "anti-cheat"), (UNCHECKED, "unchecked")] {
+        let left_out =
+            [(MODDED, "modded"), (NEW_ANTI_CHEAT, "anti-cheat"), (UNCHECKED, "unchecked"), (KEPT_OUT, "kept-out")];
+        for (code, state) in left_out {
             let report = build_report(&Facts {
                 exit: Some(code),
                 shaders_before: Some(40),
@@ -2832,7 +3552,7 @@ mod report_tests {
         }
         assert_eq!(ended("recorded", false, 6), Some(false));
         assert_eq!(ended("nothing-new", true, 0), Some(false));
-        for status in ["too-short", "busy", "modded", "anti-cheat", "unchecked", "missing"] {
+        for status in ["too-short", "modded", "anti-cheat", "unchecked", "missing"] {
             assert_eq!(ended(status, false, 0), None, "{status}");
         }
     }
@@ -2874,7 +3594,7 @@ mod markers_tests {
         let state = scratch("check-state");
         put(&root.join("HoYoKProtect.sys"), b"hoyo");
         accept_dirs("game", &state, &root, MARKER_WAIT);
-        assert_eq!(read_accepted(&state), Some(ids(&["hoyo"])));
+        assert_eq!(read_saved(&state), Markers::Accepted(ids(&["hoyo"])));
         assert!(matches!(check_dirs("game", &state, &root, MARKER_WAIT), Check::Clear));
 
         put(&root.join("ScreenShot").join("1.png"), b"png");
@@ -2887,26 +3607,91 @@ mod markers_tests {
             _ => panic!("a new anti-cheat inside folders that were already there is caught"),
         }
         assert!(matches!(check_dirs("game", &state, &root, Duration::ZERO), Check::Unchecked), "no time to walk");
-        assert_eq!(read_accepted(&state), Some(ids(&["hoyo"])), "what was accepted does not grow by itself");
-        assert_eq!(accepted_dirs("game", &state, &root, Duration::ZERO), Some(ids(&["hoyo"])), "handed to a launch");
+        assert_eq!(read_saved(&state), Markers::Accepted(ids(&["hoyo"])), "what was accepted does not grow by itself");
+        assert_eq!(accepted_dirs("game", &state, &root, Duration::ZERO), Ok(ids(&["hoyo"])), "handed to a launch");
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
-    fn without_a_saved_snapshot_the_install_as_it_is_is_accepted() {
+    fn a_vulkan_launch_is_kept_out_when_an_anti_cheat_appeared_since_the_opt_in() {
+        let root = install("vulkan-check");
+        let state = scratch("vulkan-check-state");
+        accept_dirs("game", &state, &root, MARKER_WAIT);
+        assert_eq!(launch_verdict(&check_dirs("game", &state, &root, MARKER_WAIT)), Ok(()));
+        put(&root.join("Client").join("AntiCheatExpert").join("ACE-Base64.dll"), b"ace");
+        let check = check_dirs("game", &state, &root, MARKER_WAIT);
+        assert_eq!(launch_verdict(&check).map_err(|(code, _)| code), Err(NEW_ANTI_CHEAT));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn a_pending_note_accepts_the_install_as_it_is_at_the_next_launch() {
         let root = install("first");
         let state = scratch("first-state");
         put(&root.join("NEP2.dll"), b"nep");
-        assert_eq!(accepted_dirs("game", &state, &root, MARKER_WAIT), Some(ids(&["netease"])));
-        assert_eq!(read_accepted(&state), Some(ids(&["netease"])));
-        let missing = scratch("first-missing");
-        assert_eq!(accepted_dirs("game", &missing, &root.join("gone"), MARKER_WAIT), None);
-        assert!(read_accepted(&missing).is_none(), "an unfinished walk accepts nothing");
-        std::fs::write(missing.join(MARKERS_FILE), r#"{"accepted":["hoyo"],"stamp":"0123abcd"}"#).unwrap();
-        assert_eq!(read_accepted(&missing), Some(ids(&["hoyo"])), "a file saved with a stamp still reads");
+        save_pending(&state);
+        assert_eq!(read_saved(&state), Markers::Pending);
+        assert_eq!(accepted_dirs("game", &state, &root, MARKER_WAIT), Ok(ids(&["netease"])));
+        assert_eq!(read_saved(&state), Markers::Accepted(ids(&["netease"])));
+        let unwalked = scratch("first-unwalked");
+        save_pending(&unwalked);
+        assert_eq!(accepted_dirs("game", &unwalked, &root, Duration::ZERO), Err(Unaccepted::Unchecked));
+        assert_eq!(read_saved(&unwalked), Markers::Pending, "an unfinished walk accepts nothing and still owes one");
+        std::fs::write(unwalked.join(MARKERS_FILE), r#"{"accepted":["hoyo"],"stamp":"0123abcd"}"#).unwrap();
+        assert_eq!(read_saved(&unwalked), Markers::Accepted(ids(&["hoyo"])), "a file saved with a stamp still reads");
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&state);
+        let _ = std::fs::remove_dir_all(&unwalked);
+    }
+
+    #[test]
+    fn an_opt_in_whose_walk_cannot_finish_leaves_a_pending_note_not_nothing() {
+        let root = install("unfinished");
+        let state = scratch("unfinished-state");
+        accept_dirs("game", &state, &root.join("gone"), MARKER_WAIT);
+        assert_eq!(read_saved(&state), Markers::Pending);
+        assert!(state.join(MARKERS_FILE).is_file());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn a_missing_or_damaged_file_accepts_nothing_and_keeps_the_recorder_out() {
+        let root = install("lost");
+        put(&root.join("NEP2.dll"), b"nep");
+        let missing = scratch("lost-missing");
+        assert_eq!(read_saved(&missing), Markers::Lost);
+        assert_eq!(accepted_dirs("game", &missing, &root, MARKER_WAIT), Err(Unaccepted::Lost));
+        assert!(!missing.join(MARKERS_FILE).exists(), "nothing found is accepted by itself");
+        assert_eq!(kept_out("game", &missing, &root, false).map_err(|(code, _)| code), Err(LOST));
+        assert!(matches!(check_dirs("game", &missing, &root, MARKER_WAIT), Check::Lost));
+        for damaged in ["{not json", r#"{"accepted":"hoyo"}"#, r#"{"accepted":[1]}"#, "{}", r#"{"pending":false}"#] {
+            std::fs::write(missing.join(MARKERS_FILE), damaged).unwrap();
+            assert_eq!(read_saved(&missing), Markers::Lost, "{damaged}");
+            assert_eq!(accepted_dirs("game", &missing, &root, MARKER_WAIT), Err(Unaccepted::Lost), "{damaged}");
+        }
+        assert!(!asks_again(&missing));
+        save_markers(&missing, &json!({ "again": true }));
+        assert!(asks_again(&missing));
+        assert_eq!(read_saved(&missing), Markers::Lost, "a note to ask again is no consent");
+        save_accepted(&missing, &ids(&["hoyo"]));
+        assert!(!asks_again(&missing), "turning recording on again replaces the note");
+        let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&missing);
+    }
+
+    #[test]
+    fn an_uninstall_turns_the_opt_in_off_so_a_reinstall_asks_again() {
+        let dir = scratch("uninstall-config");
+        let config = config::LauncherConfig::load(&dir);
+        config.set(&opt_in_key("wuwa"), Value::Bool(true));
+        assert!(drop_opt_in(&config, "wuwa"));
+        assert_eq!(config.get("games.wuwa.shaderRecord"), Value::Bool(false));
+        assert!(!drop_opt_in(&config, "wuwa"), "already off");
+        assert!(!drop_opt_in(&config, "genshin"), "never on");
+        assert_ne!(config.get("games.genshin.shaderRecord"), Value::Bool(true));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

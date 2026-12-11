@@ -46,6 +46,7 @@ pub mod pack;
 pub mod pe;
 pub mod rootsig;
 pub mod session;
+pub mod vulkan;
 pub mod warm_states;
 
 // ------------ Mapped Files ------------

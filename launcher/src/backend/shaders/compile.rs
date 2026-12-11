@@ -32,8 +32,8 @@ use crate::backend::shaders::plan::{
 use crate::backend::shaders::status::{
     failed_identity, failure_mark, game_dir, has_file_reader, kept_stamp, known_driver, load_failed, load_state,
     load_warmed, ray_tracing_on, record_leg, same_target, save_failed, save_warmed, scan_found, shared_on,
-    target_identity, update_state, with_ags, Counts, FailedKeys, GameState, Print, ScanRecord, Support, Unsupported,
-    CRASHED_FILE, FAILED_FILE, WARMED_FILE,
+    target_identity, update_state, with_ags, Counts, FailedKeys, GameState, Print, PsoFile, ScanRecord, Support,
+    Unsupported, CRASHED_FILE, FAILED_FILE, WARMED_FILE,
 };
 use crate::backend::shaders::warm::{
     self, add_leg, after_run, blame, crashed_for, ending, gave_up, hex, leading, measured, memory_budget_mb, order_leg,
@@ -49,6 +49,7 @@ const YIELD_CHECK_EVERY: Duration = Duration::from_secs(1);
 const FIRST_REFUSED: usize = 20;
 pub(super) const CRASHED: &str = "the shader compiler closed partway";
 const NO_DATA: &str = "the game's data folder wasn't found";
+const NO_PSO: &str = "the game hasn't made its Vulkan pipeline cache file yet, so it needs one run first";
 const RETRY: &str = "|retry";
 
 // ------------ Finding The Game ------------
@@ -210,6 +211,9 @@ impl ShaderService {
         };
         if self.held_for_card(game_id) {
             return Outcome::Stopped;
+        }
+        if without_pso(&target) {
+            return Outcome::failed(Code::NoCacheFile, NO_PSO);
         }
         let unity_game =
             game_profiles::shader_profile(game_profiles::profile(game_id)).filter(|s| s.engine == Engine::Unity);
@@ -457,6 +461,7 @@ impl ShaderService {
         let (mut slow, mut resets, mut skipped) = (Slow::default(), Vec::<i64>::new(), 0);
         let (mut written, mut packed, mut again) = (Vec::new(), Vec::new(), Vec::new());
         let order_path = work.join(ORDER_FILE);
+        let handover = handover(&target);
         let outcome = loop {
             let first = library.take();
             let ordered = first.is_none();
@@ -666,6 +671,9 @@ impl ShaderService {
             before = total - order.len();
             (isolate, again) = (suspects, order);
         };
+        if let Some(before) = handover {
+            self.hand_over(game_id, &target.dir, before).await;
+        }
         self.fold_after_compile(game_id, &target, &outcome, cancel).await;
         warm::clear_work(&target.dir);
         outcome
@@ -727,6 +735,88 @@ fn settle_partial(warmed: &mut HashSet<Key>, partial: &mut HashSet<Key>, this_ru
     }
     if done {
         warmed.extend(partial.drain());
+    }
+}
+
+// ------------ Handing Unity's Cache File To The Game ------------
+// A Vulkan compile needs the game's cache file or its own copy, and saves into the copy. That goes over the game's
+// file when new, the game closed, its file untouched since the compile began and the header one it never refused.
+struct Handover {
+    game: PathBuf,
+    stamp: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Handing {
+    Nothing,
+    Changed,
+    Refused,
+    Go,
+}
+
+// Notes the game's cache file as a Vulkan compile begins, or nothing for Direct3D or a game that has no folder for it.
+fn handover(target: &Target) -> Option<Handover> {
+    let data = unity::data_dir(&target.exe).filter(|_| target.api == "vulkan")?;
+    let game = unity::pso_cache(&data).filter(|game| game.parent().is_some_and(Path::is_dir))?;
+    Some(Handover { stamp: unity::file_stamp(&game), game })
+}
+
+// Tells whether a Vulkan compile has no Unity cache file to start from, neither the game's nor its own copy.
+fn without_pso(target: &Target) -> bool {
+    let game = unity::data_dir(&target.exe).and_then(|data| unity::pso_cache(&data));
+    let found = game.is_some_and(|game| game.is_file()) || target.dir.join(unity::PSO_PENDING).is_file();
+    target.api == "vulkan" && !found
+}
+
+// Decides whether the compile's copy goes over the game's file, from the copy's stamp and header.
+fn handing(pso: &PsoFile, copy: Option<&str>, header: Option<&str>, untouched: bool) -> Handing {
+    match () {
+        _ if copy.is_none_or(|stamp| stamp == pso.handed) => Handing::Nothing,
+        _ if !untouched => Handing::Changed,
+        _ if header.is_some_and(|header| header == pso.refused) => Handing::Refused,
+        _ => Handing::Go,
+    }
+}
+
+impl ShaderService {
+    // Copies a Vulkan compile's cache file over the game's when it may, and notes it so the game's next log is read.
+    async fn hand_over(&self, game_id: &str, dir: &Path, before: Handover) {
+        if self.exe_running_now(game_id) {
+            log::info!("shaders: {game_id} is running, so its compiled Vulkan cache waits for a later compile");
+            return;
+        }
+        let copy = dir.join(unity::PSO_PENDING);
+        let (stamp, header) = (unity::file_stamp(&copy), unity::pso_header(&copy));
+        let untouched = unity::file_stamp(&before.game) == before.stamp;
+        match handing(&load_state(dir).pso, stamp.as_deref(), header.as_deref(), untouched) {
+            Handing::Nothing => return,
+            Handing::Changed => {
+                log::info!(
+                    "shaders: {game_id} wrote its own Vulkan cache file during the compile, so the compile's copy \
+                     waits for the next one"
+                );
+                return;
+            }
+            Handing::Refused => {
+                log::warn!("shaders: {game_id} refused this Vulkan cache header before, so it isn't handed over again");
+                return;
+            }
+            Handing::Go => {}
+        }
+        let game = before.game;
+        let copied = host::spawn_blocking(move || unity::hand_over_pso(&copy, &game).map_err(|e| e.to_string())).await;
+        if let Err(e) = copied.unwrap_or_else(|e| Err(e.to_string())) {
+            log::warn!("shaders: {game_id}: couldn't hand its compiled Vulkan cache to the game: {e}");
+            return;
+        }
+        let (header, handed, at) = (header.unwrap_or_default(), stamp.unwrap_or_default(), crate::backend::now_ms());
+        let noted = update_state(dir, |state| {
+            (state.pso.delivered_ms, state.pso.header, state.pso.handed) = (Some(at), header, handed);
+        });
+        match noted {
+            Ok(_) => log::info!("shaders: {game_id}: handed its compiled Vulkan cache to the game for its next run"),
+            Err(e) => log::warn!("shaders: {game_id}: handed its compiled Vulkan cache over but couldn't note it: {e}"),
+        }
     }
 }
 
@@ -2283,5 +2373,16 @@ mod tests {
         assert_eq!(found, BTreeSet::from([I1.to_string()]));
         drop(held);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_vulkan_cache_copy_goes_to_the_game_only_when_new_untouched_and_never_refused() {
+        let pso = PsoFile { handed: "9:1".into(), refused: "aa".into(), ..PsoFile::default() };
+        assert_eq!(handing(&pso, None, None, true), Handing::Nothing, "no copy was saved");
+        assert_eq!(handing(&pso, Some("9:1"), Some("bb"), true), Handing::Nothing, "this copy was handed over");
+        assert_eq!(handing(&pso, Some("9:2"), Some("bb"), false), Handing::Changed);
+        assert_eq!(handing(&pso, Some("9:2"), Some("aa"), true), Handing::Refused);
+        assert_eq!(handing(&pso, Some("9:2"), Some("bb"), true), Handing::Go);
+        assert_eq!(handing(&PsoFile::default(), Some("9:2"), Some("bb"), true), Handing::Go, "nothing refused yet");
     }
 }

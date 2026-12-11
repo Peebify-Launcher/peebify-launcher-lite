@@ -34,7 +34,7 @@ const FADE: Timed = Timed { curve: EASE, ms: FADE_MS };
 
 // Asks the UI thread to open the readout over the game at the given rectangle.
 pub(in crate::backend) fn open(app: &App, rect: super::windows::Rect) {
-    let (host, rect) = (app.clone(), px(rect));
+    let (host, rect) = (app.clone(), strip(rect));
     host::post(move |ui| opened(ui, &host, rect));
 }
 
@@ -50,7 +50,7 @@ pub(crate) fn open_at(app: &App, rect: Px) {
 
 // Asks the UI thread to move, show, hide or raise the readout window.
 pub(in crate::backend) fn place(rect: Option<super::windows::Rect>, shown: Option<bool>, raise: bool) {
-    let rect = rect.map(px);
+    let rect = rect.map(strip);
     host::post(move |ui| placed(ui, rect, shown, raise));
 }
 
@@ -93,10 +93,14 @@ fn recording(host: &App) -> Option<(bool, u64)> {
     host.try_backend().map(|state| (state.overlay.is_recording(), state.overlay.recording_since_ms()))
 }
 
-// Converts an overlay rectangle into the UI kit's pixel rectangle.
-fn px(rect: super::windows::Rect) -> Px {
-    Px { x: rect.x, y: rect.y, w: rect.width, h: rect.height }
+// Returns the bottom strip of the game's client area the toast and badge sit in, so the rest of the game stays clear.
+fn strip(rect: super::windows::Rect) -> Px {
+    let h = rect.height.min((rect.height * STRIP_PERCENT / 100).max(STRIP_MIN));
+    Px { x: rect.x, y: rect.y + rect.height - h, w: rect.width, h }
 }
+
+const STRIP_PERCENT: i32 = 35;
+const STRIP_MIN: i32 = 320;
 
 // ------------ What Is Shown ------------
 // The toast in its one slot and the recording badge's start, kept apart from any window: an event changes them
@@ -806,6 +810,10 @@ pub(crate) enum Feedback {
     RecordFailed { error: Option<String> },
     ModsFailed,
     FpsFailed,
+    Starting,
+    ShotBusy,
+    ReplaySaved { file: Option<String>, duration_ms: f64 },
+    ReplayFailed { error: Option<String> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -842,6 +850,13 @@ pub(crate) fn decode(event: &str, payload: &Value) -> Option<Feedback> {
                 .map(str::to_string),
         },
         "overlay-record-failed" => Feedback::RecordFailed { error: field("error").map(text_of) },
+        "overlay-replay-saved" => Feedback::ReplaySaved {
+            file: file_name(field("path")),
+            duration_ms: field("durationMs").map_or(0.0, number_of),
+        },
+        "overlay-replay-failed" => Feedback::ReplayFailed { error: field("error").map(text_of) },
+        "overlay-starting" => Feedback::Starting,
+        "overlay-shot-busy" => Feedback::ShotBusy,
         "mods-load-failed" => Feedback::ModsFailed,
         "fps-unlock-status" if field("state").and_then(Value::as_str) == Some("failed") => Feedback::FpsFailed,
         _ => return None,
@@ -885,6 +900,19 @@ pub(crate) fn step(feedback: &Feedback, info_toasts: bool) -> Step {
         }
         Feedback::ModsFailed => ((t("hud.modsFailed"), Tone::Warning), None),
         Feedback::FpsFailed => ((t("hud.fpsFailed"), Tone::Warning), None),
+        Feedback::Starting => ((t("hud.overlayStarting"), Tone::Warning), None),
+        Feedback::ShotBusy => ((t("hud.screenshotBusy"), Tone::Warning), None),
+        Feedback::ReplaySaved { file, duration_ms } => {
+            let length = arg(&clock(*duration_ms));
+            let text = match file {
+                Some(name) => tv("hud.clipSaved", &[("name", arg(name)), ("length", length)]),
+                None => tv("hud.recordingSaved", &[("length", length)]),
+            };
+            ((text, Tone::Info), None)
+        }
+        Feedback::ReplayFailed { error } => {
+            ((error.clone().unwrap_or_else(|| t("hud.replayFailed")), Tone::Error), None)
+        }
     };
     Step {
         toast: Some(toast).filter(|(_, tone)| info_toasts || *tone != Tone::Info),
@@ -1951,5 +1979,16 @@ mod hud_rules_tests {
         assert_eq!((frame.w, frame.h), (48.0, 19.0));
         assert_eq!(dot.y, 6.0);
         assert_eq!(text.y, 7.5);
+    }
+
+    #[test]
+    fn the_readout_window_covers_only_the_bottom_strip_of_the_game() {
+        use crate::backend::overlay::windows::Rect;
+        let game = Rect { x: 100, y: 50, width: 1_920, height: 1_080 };
+        assert_eq!(strip(game), Px { x: 100, y: 50 + 1_080 - 378, w: 1_920, h: 378 });
+        let small = Rect { x: 0, y: 0, width: 640, height: 360 };
+        assert_eq!(strip(small), Px { x: 0, y: 40, w: 640, h: 320 });
+        let tiny = Rect { x: 0, y: 0, width: 300, height: 200 };
+        assert_eq!(strip(tiny), Px { x: 0, y: 0, w: 300, h: 200 });
     }
 }

@@ -16,7 +16,8 @@ pub mod runtime;
 mod testing;
 
 pub use crate::chunks::{
-    download_stream, fetch_chunks, ChunkError, ChunkReport, ChunkSink, ChunkSpec, RangeBody, RangeReader,
+    download_stream, download_stream_resuming, fetch_chunks, ChunkError, ChunkReport, ChunkSink, ChunkSpec, RangeBody,
+    RangeReader,
 };
 pub use crate::control::{check_cancel, wait_while_paused, Control, FileEvent, FileHooks, RunGate, GAMING_HOLD};
 pub use crate::files::{download_files, FileSpec, JobHooks, TransferReport};
@@ -839,6 +840,23 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), body);
         assert_eq!(server.requests("/tools.zip"), 2);
         assert_eq!(server.ranged_requests("/tools.zip"), 1, "the second request picks up where the cut left off");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_resuming_download_picks_up_after_the_bytes_already_on_disk() {
+        let server = TestServer::start();
+        let dir = scratch_dir("stream-resume");
+        let body = pattern(2 << 20, 52);
+        let url = server.add("/setup.exe", body.clone(), Behavior::default());
+        let hooks = mod_hooks(&dir);
+        let dest = dir.join("setup.exe");
+        std::fs::write(&dest, &body[..1 << 20]).unwrap();
+        let written =
+            crate::download_stream_resuming(&runtime(2), &hooks, &url, &dest, &|_, _| None, &mut |_, _| {}).await;
+        assert_eq!(written.unwrap(), body.len() as u64);
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        assert_eq!(server.ranged_requests("/setup.exe"), 1, "only the missing half is asked for");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

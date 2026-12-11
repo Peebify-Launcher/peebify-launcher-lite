@@ -1362,6 +1362,7 @@ pub(super) struct Uploaded {
     pub(super) chosen: usize,
     pub(super) accepted: u64,
     pub(super) duplicates: u64,
+    pub(super) waiting: u64,
     pub(super) rejected: u64,
     pub(super) rejected_keys: Vec<Key>,
     pub(super) full: bool,
@@ -1390,6 +1391,7 @@ pub(super) fn reply_of(body: &[u8]) -> Result<Uploaded, Failure> {
     Ok(Uploaded {
         accepted: count("accepted"),
         duplicates: count("duplicates"),
+        waiting: count("waiting"),
         rejected: count("rejected"),
         rejected_keys: refused.filter_map(|k| k.as_str().and_then(key)).collect(),
         ..Uploaded::default()
@@ -1515,6 +1517,7 @@ pub(super) async fn upload(
                 Ok(sent) => {
                     total.accepted += sent.accepted;
                     total.duplicates += sent.duplicates;
+                    total.waiting += sent.waiting;
                     total.rejected += sent.rejected;
                     failed.extend(turned_away(&keys, &sent));
                     refused.add(sent.rejected_keys, crate::backend::now_ms());
@@ -3000,6 +3003,8 @@ mod upload_tests {
     fn an_upload_answer_is_read_with_and_without_the_keys_it_refused() {
         let plain = reply_of(br#"{"accepted":2,"duplicates":1,"rejected":0,"revision":9}"#).unwrap();
         assert_eq!((plain.accepted, plain.duplicates, plain.rejected, plain.rejected_keys.len()), (2, 1, 0, 0));
+        assert_eq!(plain.waiting, 0, "a server that waits for no second sender leaves the count out");
+        assert_eq!(reply_of(br#"{"accepted":1,"waiting":3}"#).unwrap().waiting, 3);
         let key = [0xab; 20];
         let text = format!(r#"{{"accepted":0,"rejected":2,"rejectedKeys":["{}","not a key"]}}"#, hex::encode(key));
         let named = reply_of(text.as_bytes()).unwrap();

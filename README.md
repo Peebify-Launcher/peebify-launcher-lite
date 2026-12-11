@@ -34,6 +34,7 @@ Lite is the open-source edition of [Peebify](https://peebify.net/): the same lau
 | Genshin Impact | Global, Mainland China |
 | Honkai: Star Rail | Global, Mainland China |
 | Honkai Impact 3rd | Global, Mainland China, Southeast Asia, Japan, Korea, Taiwan/Hong Kong/Macau |
+| Petit Planet | Global, Mainland China |
 | Zenless Zone Zero | Global, Mainland China |
 | Arknights: Endfield | Global, Mainland China |
 | Neverness to Everness | Global, Mainland China |
@@ -42,6 +43,7 @@ Lite is the open-source edition of [Peebify](https://peebify.net/): the same lau
 | Reverse: 1999 | Global, Japan, Korea |
 | Brown Dust II | Global |
 | Duet Night Abyss | Global |
+| Silver Palace | Global |
 | Girls' Frontline | Global (Steam only) |
 | Blue Archive | Global (Steam only) |
 | Action Taimanin | Global (Steam only) |
@@ -98,10 +100,11 @@ It installs for your user only, so it needs no admin rights, and it keeps itself
 
 ## Privacy
 
-Lite has no account and sends no usage data or crash reports. It talks to:
+Lite has no account, It talks to:
 
 - **Game publishers**, to download and update your games and their news.
 - **Peebify's servers**, for wallpapers, shared shaders and the launcher's settings feed. Turn this off with **Peebify online content** in Settings → Launcher.
+- **Peebify's servers**, for an anonymous usage check-in about twice a day: for wallpapers, shared shaders and the launcher's settings feed, a random install ID, the launcher version, how many times Lite started and crashed, and a report of each crash (with your user folders hidden). Turn this off with **Usage check-in** in the same tab; it is also off while Peebify online content is off.
 - **GitHub**, to look for a newer Lite. Turn this off with **Check for updates** in the same tab.
 
 ## Building from source

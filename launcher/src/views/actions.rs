@@ -226,7 +226,7 @@ pub fn apply_quality(cx: &mut Cx<'_>, id: GameId, with_sizes: bool) {
     let on_queued = Box::new(move |cx: &mut Cx<'_>, _: &mut Screens| {
         let title = tv("actions.game.switchingQuality.title", &[("game", text(name)), ("quality", text(&quality))]);
         let said = tv("actions.game.switchingQuality.text", &[("quality", text(&quality)), ("from", text(&from))]);
-        push(cx.stores, NotifType::Progress, title, said);
+        store::job_working(cx.stores, id, title, said);
     });
     download_enqueue(cx, id, Some(on_queued));
 }
@@ -432,11 +432,11 @@ impl GameActions {
 
     // Queues a quick repair of the game and tells once it is queued.
     pub fn quick_repair(&self, cx: &mut Cx<'_>) {
-        let name = self.game.name;
-        repair_game(cx, self.id, true, move |cx, _, queued| {
+        let (id, name) = (self.id, self.game.name);
+        repair_game(cx, id, true, move |cx, _, queued| {
             if queued {
                 let title = tv("actions.game.quickRepair.title", &named(name));
-                push(cx.stores, NotifType::Progress, title, t("actions.game.quickRepair.text"));
+                store::job_working(cx.stores, id, title, t("actions.game.quickRepair.text"));
             }
         });
     }
@@ -449,7 +449,7 @@ impl GameActions {
             repair_game(cx, id, false, move |cx, _, queued| {
                 if queued {
                     let title = tv("actions.game.repairing.title", &named(name));
-                    push(cx.stores, NotifType::Progress, title, t("actions.game.repairing.text"));
+                    store::job_working(cx.stores, id, title, t("actions.game.repairing.text"));
                 }
             });
         };
@@ -505,7 +505,7 @@ impl GameActions {
         let title = tv("actions.game.discard.title", &named(name));
         let discard = move |cx: &mut Cx<'_>| {
             let title = tv("actions.game.discarding.title", &named(name));
-            push(cx.stores, NotifType::Progress, title, t("actions.game.discarding.text"));
+            store::job_working(cx.stores, id, title, t("actions.game.discarding.text"));
             uninstall_game(cx, id, move |cx, _, ok| {
                 if ok && cx.stores.games.pending_installs.remove(&id).is_some() {
                     cx.stores.changed.insert(Changed::GAMES);
@@ -530,7 +530,7 @@ impl GameActions {
                 let title = tv("actions.game.uninstalling.title", &named(name));
                 let steam = t("actions.game.uninstalling.textSteam");
                 let said = if steam_copy { steam } else { t("actions.game.uninstalling.text") };
-                push(cx.stores, NotifType::Progress, title, said);
+                store::job_working(cx.stores, id, title, said);
                 uninstall_game(cx, id, |_, _, _| {});
             });
             store::open_confirm(cx.stores, ask);

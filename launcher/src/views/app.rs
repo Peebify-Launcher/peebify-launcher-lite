@@ -24,6 +24,7 @@ use crate::views::layout::{
     self, report, Banners, FirstRunSetup, NotificationPanel, PageError, PageErrorOut, Reveal, Sidebar, ToastLayer,
     WallpaperLayer, WindowControls,
 };
+use crate::views::flyout::Flyout;
 use crate::views::mods::ModsPage;
 use crate::views::overlay::{self, OverlayApp};
 use crate::views::playtime::PlaytimePage;
@@ -661,19 +662,25 @@ impl Shell {
 }
 
 // ------------ Screens ------------
-// What one views window has mounted: the main window's shell, or the drawer with the notifications it keeps for its
-// own toasts.
+// What one views window has mounted: the main window's shell, the drawer with the notifications it keeps for its own
+// toasts, or the tray flyout.
 
 #[derive(Default)]
 pub struct Screens {
     shell: Option<Shell>,
     overlay: Option<OverlayApp>,
     notes: Option<Notifications>,
+    flyout: Option<Flyout>,
 }
 
 // Returns the drawer's screens, which keep notifications of their own.
 pub fn drawer_screens() -> Screens {
     Screens { notes: Some(Notifications::default()), ..Screens::default() }
+}
+
+// Returns the tray flyout slot of these screens, for planting it.
+pub fn flyout(screens: &mut Screens) -> &mut Option<Flyout> {
+    &mut screens.flyout
 }
 
 // Returns the main window's shell, or nothing for another window.
@@ -700,19 +707,23 @@ pub fn settings_page(screens: &mut Screens) -> Option<&mut SettingsPage> {
 }
 
 impl Screens {
-    // Hands an event to the shell and the overlay app and tells whether either took it.
+    // Hands an event to the shell, the overlay app and the flyout and tells whether any took it.
     pub fn event(&mut self, cx: &mut Cx<'_>, event: &Event) -> bool {
         let took = self.shell.as_mut().is_some_and(|shell| shell.event(cx, event));
-        overlay::event(&mut self.overlay, cx, event) || took
+        let flown = self.flyout.as_mut().is_some_and(|flyout| flyout.event(cx, event));
+        overlay::event(&mut self.overlay, cx, event) || took || flown
     }
 
-    // Lets the shell and the overlay app redraw what the turn changed.
+    // Lets the shell, the overlay app and the flyout redraw what the turn changed.
     pub fn update(&mut self, cx: &mut Cx<'_>, changed: Changed) {
         if let Some(shell) = self.shell.as_mut() {
             shell.update(cx, changed);
         }
         if let Some(overlay) = self.overlay.as_mut() {
             overlay.update(cx, changed);
+        }
+        if let Some(flyout) = self.flyout.as_mut() {
+            flyout.update(cx, changed);
         }
     }
 
@@ -768,6 +779,7 @@ impl Screens {
 pub struct Windows {
     pub main: Option<WindowId>,
     pub drawer: Option<WindowId>,
+    pub flyout: Option<WindowId>,
     pub screens: Vec<(WindowId, Screens)>,
 }
 
@@ -789,6 +801,7 @@ fn read_stores(cx: &mut Cx) {
     store::hydrate_online(cx);
     store::hydrate_maximized(cx);
     store::hydrate_update(cx, |cx, _| store::try_auto_update(cx));
+    store::hydrate_whats_new(cx);
 }
 
 // Runs the main window's first turn, reading the stores, planting the shell and sending the boot event.
@@ -796,6 +809,7 @@ pub fn boot(cx: &mut Cx, screens: &mut Screens) {
     Stage::of(cx.ui).prepare_devices();
     cx.stores.ui.restore();
     cx.stores.downloads.restore();
+    store::restore_notifications(cx.stores);
     read_stores(cx);
     screens.shell = Shell::plant(cx);
     events::route(cx, screens, "views-started", &Value::Null);
@@ -902,6 +916,7 @@ fn turn(ui: &mut Ui, window: WindowId, own: bool, f: impl FnOnce(&mut Cx<'_>, &m
         give(cx.ui, other, theirs);
     }
     stores.changed.clear();
+    store::keep_notifications(&mut stores);
     *ui.slot::<Stores>() = stores;
     ui.slot::<Turn>().busy = false;
 }

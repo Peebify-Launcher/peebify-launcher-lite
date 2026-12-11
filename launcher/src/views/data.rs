@@ -27,6 +27,7 @@ pub enum GameId {
     Endfield,
     Genshin,
     Hi3,
+    PetitPlanet,
     Pgr,
     Gf2,
     Gf1,
@@ -36,6 +37,7 @@ pub enum GameId {
     BlueArchive,
     Dna,
     Taimanin,
+    SilverPalace,
     GenshinCn,
     HsrCn,
     ZzzCn,
@@ -44,6 +46,7 @@ pub enum GameId {
     Hi3Jp,
     Hi3Kr,
     Hi3Tw,
+    PetitPlanetCn,
     WuwaCn,
     PgrCn,
     NteCn,
@@ -58,7 +61,7 @@ pub enum GameId {
 }
 
 impl GameId {
-    pub const BASE: [GameId; 16] = [
+    pub const BASE: [GameId; 18] = [
         GameId::Wuwa,
         GameId::Zzz,
         GameId::Hsr,
@@ -66,6 +69,7 @@ impl GameId {
         GameId::Endfield,
         GameId::Genshin,
         GameId::Hi3,
+        GameId::PetitPlanet,
         GameId::Pgr,
         GameId::Gf2,
         GameId::Gf1,
@@ -75,9 +79,10 @@ impl GameId {
         GameId::BlueArchive,
         GameId::Dna,
         GameId::Taimanin,
+        GameId::SilverPalace,
     ];
 
-    pub const ALL: [GameId; 35] = [
+    pub const ALL: [GameId; 38] = [
         GameId::Wuwa,
         GameId::Zzz,
         GameId::Hsr,
@@ -85,6 +90,7 @@ impl GameId {
         GameId::Endfield,
         GameId::Genshin,
         GameId::Hi3,
+        GameId::PetitPlanet,
         GameId::Pgr,
         GameId::Gf2,
         GameId::Gf1,
@@ -94,6 +100,7 @@ impl GameId {
         GameId::BlueArchive,
         GameId::Dna,
         GameId::Taimanin,
+        GameId::SilverPalace,
         GameId::GenshinCn,
         GameId::HsrCn,
         GameId::ZzzCn,
@@ -102,6 +109,7 @@ impl GameId {
         GameId::Hi3Jp,
         GameId::Hi3Kr,
         GameId::Hi3Tw,
+        GameId::PetitPlanetCn,
         GameId::WuwaCn,
         GameId::PgrCn,
         GameId::NteCn,
@@ -265,7 +273,7 @@ const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color {
 // Every main game, in the order of GameId: its name, icon, wallpaper fallback, chart color, and which extras it
 // supports (graphics API choice, voice packs, quality, FPS unlock and so on).
 
-const MAIN: [Game; 16] = [
+const MAIN: [Game; 18] = [
     Game {
         id: "wuwa",
         short: "WW",
@@ -385,7 +393,7 @@ const MAIN: [Game; 16] = [
         content_pack_choice: false,
         supports_quick_repair: false,
         fps_unlock: false,
-        unity: false,    },
+        unity: true,    },
     Game {
         id: "genshin",
         short: "GI",
@@ -434,6 +442,31 @@ const MAIN: [Game; 16] = [
         supports_quick_repair: true,
         fps_unlock: false,
         unity: true,    },
+    Game {
+        id: "petitplanet",
+        short: "PP",
+        name: "Petit Planet",
+        icon: "/icons/petitplanet.webp",
+        wallpaper_static: "/icons/wallpaper_petitplanet_noneanimated.webp",
+        wallpaper_fallback: Fallback {
+            light: rgba(134, 239, 172, 0.4),
+            light_y: 0.1,
+            from: hex(0x13291c),
+            to: hex(0x0a0f0c),
+        },
+        color: hex(0x86efac),
+        install_help_url: None,
+        managed: true,
+        note: None,
+        graphics_api_choice: false,
+        graphics_api_default: GraphicsApi::Dx11,
+        resource_quality_choice: false,
+        voice_pack_choice: true,
+        content_pack_choice: false,
+        supports_quick_repair: true,
+        fps_unlock: false,
+        unity: true,
+    },
     Game {
         id: "pgr",
         short: "PGR",
@@ -650,6 +683,31 @@ const MAIN: [Game; 16] = [
         supports_quick_repair: true,
         fps_unlock: false,
         unity: false,    },
+    Game {
+        id: "silverpalace",
+        short: "SP",
+        name: "Silver Palace",
+        icon: "/icons/silverpalace.webp",
+        wallpaper_static: "/icons/wallpaper_silverpalace_noneanimated.webp",
+        wallpaper_fallback: Fallback {
+            light: rgba(253, 164, 175, 0.38),
+            light_y: 0.1,
+            from: hex(0x1a1838),
+            to: hex(0x0b0a14),
+        },
+        color: hex(0xfda4af),
+        install_help_url: None,
+        managed: true,
+        note: None,
+        graphics_api_choice: false,
+        graphics_api_default: GraphicsApi::Dx12,
+        resource_quality_choice: false,
+        voice_pack_choice: false,
+        content_pack_choice: false,
+        supports_quick_repair: true,
+        fps_unlock: false,
+        unity: false,
+    },
 ];
 
 // ------------ Regions ------------
@@ -697,9 +755,9 @@ const HAOPLAY_SERVERS: [(&str, &str); 3] = [
     ("kr", "maintenance.serverRegion.kr"),
 ];
 
-pub static REGIONS: [Region; 19] = REGION_LIST;
+pub static REGIONS: [Region; 20] = REGION_LIST;
 
-const REGION_LIST: [Region; 19] = [
+const REGION_LIST: [Region; 20] = [
     region_of(GameId::GenshinCn, GameId::Genshin, "genshin-cn", "Genshin Impact CN", "CN"),
     region_of(GameId::HsrCn, GameId::Hsr, "hsr-cn", "Honkai: Star Rail CN", "CN"),
     region_of(GameId::ZzzCn, GameId::Zzz, "zzz-cn", "Zenless Zone Zero CN", "CN"),
@@ -708,6 +766,7 @@ const REGION_LIST: [Region; 19] = [
     region_of(GameId::Hi3Jp, GameId::Hi3, "hi3-jp", "Honkai Impact 3rd JP", "JP"),
     region_of(GameId::Hi3Kr, GameId::Hi3, "hi3-kr", "Honkai Impact 3rd KR", "KR"),
     region_of(GameId::Hi3Tw, GameId::Hi3, "hi3-tw", "Honkai Impact 3rd TW", "TW"),
+    region_of(GameId::PetitPlanetCn, GameId::PetitPlanet, "petitplanet-cn", "Petit Planet CN", "CN"),
     region_of(GameId::WuwaCn, GameId::Wuwa, "wuwa-cn", "Wuthering Waves CN", "CN"),
     region_of(GameId::PgrCn, GameId::Pgr, "pgr-cn", "Punishing: Gray Raven CN", "CN"),
     region_of(GameId::NteCn, GameId::Nte, "nte-cn", "Neverness to Everness CN", "CN"),
@@ -728,8 +787,8 @@ const REGION_LIST: [Region; 19] = [
 ];
 
 // Builds the whole table: the main games, then each regional entry as its base game with its own id and name.
-const fn with_regions() -> [Game; 35] {
-    let mut all = [MAIN[0]; 35];
+const fn with_regions() -> [Game; 38] {
+    let mut all = [MAIN[0]; 38];
     let mut at = 0;
     while at < MAIN.len() {
         all[at] = MAIN[at];
@@ -746,7 +805,7 @@ const fn with_regions() -> [Game; 35] {
     all
 }
 
-pub static GAMES: [Game; 35] = with_regions();
+pub static GAMES: [Game; 38] = with_regions();
 
 // Returns the regional entry an id names, or nothing for a main game.
 pub fn region(id: GameId) -> Option<&'static Region> {
@@ -1303,7 +1362,7 @@ const MODS: [Setting; 1] = [Setting {
 // ------------ Overlay ------------
 // The overlay switch, then its screenshot and recording choices, each greyed while the overlay is off.
 
-const OVERLAY: [Setting; 8] = [
+const OVERLAY: [Setting; 9] = [
     Setting {
         id: "overlayEnabled",
         icon: "monitor",
@@ -1397,12 +1456,26 @@ const OVERLAY: [Setting; 8] = [
         ]),
         ..ROW
     },
+    Setting {
+        id: "overlayKeepClips",
+        icon: "history",
+        parent: Some("overlayEnabled"),
+        group: Some(RECORDING_GROUP),
+        title: Key("settings.items.overlayKeepClips.title"),
+        description: "settings.items.overlayKeepClips.description",
+        kind: segmented(&[
+            option("forever", Key("settings.items.overlayKeepClips.options.forever")),
+            option("month", Key("settings.items.overlayKeepClips.options.month")),
+            option("size", Key("settings.items.overlayKeepClips.options.size")),
+        ]),
+        ..ROW
+    },
 ];
 
 // ------------ Launcher ------------
 // Launcher updates, privacy, troubleshooting and the danger zone.
 
-const LAUNCHER: [Setting; 6] = [
+const LAUNCHER: [Setting; 8] = [
     Setting {
         id: "checkForUpdates",
         icon: "refresh-cw",
@@ -1443,12 +1516,30 @@ const LAUNCHER: [Setting; 6] = [
         ..ROW
     },
     Setting {
+        id: "usageCheckIn",
+        icon: "line-chart",
+        group: Some(PRIVACY_GROUP),
+        title: Key("settings.items.usageCheckIn.title"),
+        description: "settings.items.usageCheckIn.description",
+        kind: TOGGLE,
+        ..ROW
+    },
+    Setting {
         id: "openLogs",
         icon: "scroll-text",
         group: Some("settings.groups.troubleshooting"),
         title: Key("settings.items.openLogs.title"),
         description: "settings.items.openLogs.description",
         kind: action("settings.items.openLogs.button"),
+        ..ROW
+    },
+    Setting {
+        id: "saveDiagnostics",
+        icon: "archive",
+        group: Some("settings.groups.troubleshooting"),
+        title: Key("settings.items.saveDiagnostics.title"),
+        description: "settings.items.saveDiagnostics.description",
+        kind: action("settings.items.saveDiagnostics.button"),
         ..ROW
     },
     Setting {
@@ -1549,7 +1640,7 @@ pub const SCSKILLER_URL: &str = "https://github.com/BlueHeisenberg/SCSKiller";
 // The default value of each launcher setting as plain strings, so stores can use them without the whole settings
 // table.
 
-pub static SETTINGS_DEFAULTS: [(&str, &str); 49] = [
+pub static SETTINGS_DEFAULTS: [(&str, &str); 51] = [
     ("startOnBoot", "false"),
     ("startOnBootAction", "open"),
     ("launchAction", "minimize"),
@@ -1561,6 +1652,7 @@ pub static SETTINGS_DEFAULTS: [(&str, &str); 49] = [
     ("discordPresence", "true"),
     ("discordAccount", ""),
     ("peebifyContent", "true"),
+    ("usageCheckIn", "true"),
     ("checkForUpdates", "true"),
     ("updateBehavior", "auto"),
     ("allowRollback", "true"),
@@ -1586,6 +1678,7 @@ pub static SETTINGS_DEFAULTS: [(&str, &str); 49] = [
     ("overlayRecFps", "60"),
     ("overlayRecCodec", "h264"),
     ("overlayRecQuality", "balanced"),
+    ("overlayKeepClips", "forever"),
     ("downloadSpeedLimit", "0"),
     ("downloadWhileGaming", "off"),
     ("downloadConnections", "0"),
@@ -1835,7 +1928,7 @@ mod tests {
                 assert!(super::setting(when.setting).is_some(), "{} rule", setting.id);
             }
         }
-        assert_eq!(seen.len(), 41);
+        assert_eq!(seen.len(), 44);
     }
 
     #[test]

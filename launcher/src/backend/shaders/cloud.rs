@@ -47,6 +47,7 @@ pub(super) const MAX_ITEM_BYTES: usize = pack::MAX_ITEM_BYTES;
 pub(super) const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_RATIO: u64 = 128;
 const JSON_LIMIT: u64 = 4 * 1024 * 1024;
+const INSTALL_HEADER: &str = "x-peebify-install";
 const SAID_LIMIT: u64 = 64 * 1024;
 const MAX_SAID: usize = 200;
 const FIRST_CHECK: Duration = Duration::from_secs(20);
@@ -432,12 +433,14 @@ fn upload_tail(version: Option<&str>) -> String {
 pub(super) struct Server {
     base: String,
     pub(super) game: String,
+    install: Option<String>,
 }
 
 impl Server {
-    // Returns a server handle for a game at the Peebify API address.
-    fn new(game: &str) -> Server {
-        Server { base: remote_config::api_origin().trim_end_matches('/').to_string(), game: game.to_string() }
+    // Returns a server handle for a game at the Peebify API address, naming this install when it has an id to send.
+    fn new(game: &str, install: Option<String>) -> Server {
+        let base = remote_config::api_origin().trim_end_matches('/').to_string();
+        Server { base, game: game.to_string(), install }
     }
 
     // Returns the full address of a call under the game's shared shader path.
@@ -462,15 +465,15 @@ impl Server {
 
     // Uploads a body of records and returns what the server took or why it refused.
     pub(super) async fn send(&self, body: Vec<u8>, version: Option<&str>) -> Result<Uploaded, Failure> {
-        let response = http::client()
+        let mut request = http::client()
             .post(self.url(&upload_tail(version)))
             .header(CONTENT_TYPE, "application/octet-stream")
             .header(ACCEPT, "application/json")
-            .timeout(UPLOAD_TIMEOUT)
-            .body(body)
-            .send()
-            .await
-            .map_err(reqwest_failure)?;
+            .timeout(UPLOAD_TIMEOUT);
+        if let Some(install) = &self.install {
+            request = request.header(INSTALL_HEADER, install.as_str());
+        }
+        let response = request.body(body).send().await.map_err(reqwest_failure)?;
         match response.status().as_u16() {
             200 => reply_of(&read_body(response, JSON_LIMIT).await?),
             code @ (400 | 403 | 413) => refusal(code, read_said(response).await),
@@ -809,7 +812,7 @@ async fn sync_game(
 ) -> Result<Arrived, Failure> {
     let turn = game_turn(game_id).lock_owned().await;
     let dir = game_dir(app, game_id);
-    let server = Server::new(game_id);
+    let server = Server::new(game_id, remote_config::upload_install_id(app));
     let (handle, id) = (app.clone(), game_id.to_string());
     let version = host::spawn_blocking(move || game_version(&handle, &id)).await.ok().flatten();
     let (folder, layouts) = (dir.clone(), takes_layouts(app.backend().shaders.gpu().map(|g| g.caps())));
@@ -872,11 +875,13 @@ async fn sync_game(
             Ok(sent) => {
                 stopped |= sent.stopped;
                 sent_nothing = sent.chosen == 0;
-                if sent.accepted + sent.duplicates + sent.rejected > 0 {
+                if sent.accepted + sent.duplicates + sent.waiting + sent.rejected > 0 {
                     log::info!(
-                        "shaders: {game_id}: sent {} new shared shaders ({} were already there, {} turned away)",
+                        "shaders: {game_id}: sent {} new shared shaders ({} were already there, {} wait for another \
+                         sender and go again later, {} turned away)",
                         sent.accepted,
                         sent.duplicates,
+                        sent.waiting,
                         sent.rejected
                     );
                 }

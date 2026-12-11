@@ -265,6 +265,7 @@ impl ShaderService {
         cloud::start(self.app.clone());
         let looped = Arc::clone(self);
         host::spawn(async move {
+            recorder::unregister_layers();
             while looped.app.try_backend().is_none() {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
@@ -299,7 +300,7 @@ impl ShaderService {
     }
 
     // Returns the followed graphics card, possibly from the cached reading.
-    pub(super) fn gpu(&self) -> Option<Gpu> {
+    pub(in crate::backend) fn gpu(&self) -> Option<Gpu> {
         self.gpu.lock().get(false)
     }
 
@@ -474,11 +475,12 @@ impl ShaderService {
         });
     }
 
-    // Removes an uninstalled game's shader folder once its job has stopped.
+    // Turns recording off for an uninstalled game and removes its shader folder once its job has stopped.
     pub async fn on_game_uninstalled(&self, game_id: &str) {
         if game_profiles::shader_profile(game_profiles::profile(game_id)).is_none() {
             return;
         }
+        recorder::forget_opt_in(&self.app, game_id);
         self.forget(game_id);
         if !self.wait_until_idle(game_id).await {
             log::warn!("shaders: {game_id}'s job was still stopping, so its shader folder is kept");
@@ -507,9 +509,10 @@ impl ShaderService {
         self.emit_queue();
     }
 
-    // Saves the queue and resumes a held compiler as the launcher closes.
+    // Saves the queue, stops recorder helpers still waiting for a game and resumes a held compiler as Peebify closes.
     pub fn on_exit(&self) {
         self.save_queue();
+        recorder::quit(&self.app);
         d3dscache::quit();
         if let Some(active) = self.inner.lock().active.as_mut() {
             active.hold(Suspended::default());
@@ -527,6 +530,7 @@ impl ShaderService {
         if recorded {
             recorder::report_after_session(&self.app, game_id);
         }
+        recorder::traversal_after_session(&self.app, game_id);
         self.learn_game_key(game_id);
         self.keep_after_session(game_id);
         self.recheck_caches();
@@ -1151,7 +1155,7 @@ pub async fn clear(app: &App, args: &[Value]) -> Result<Value, String> {
     let dir = game_dir(app, game_id);
     service.clear_d3dscache(game_id, &dir).await;
     let _ = update_state(&dir, |state| *state = cleared_state(std::mem::take(state)).unwrap_or_default());
-    for file in [WARMED_FILE, PLAN_FILE, FAILED_FILE, CRASHED_FILE, CAREFUL_FILE] {
+    for file in [WARMED_FILE, PLAN_FILE, FAILED_FILE, CRASHED_FILE, CAREFUL_FILE, unity::PSO_PENDING] {
         let _ = std::fs::remove_file(dir.join(file));
     }
     verdict::forget_counts(&dir);

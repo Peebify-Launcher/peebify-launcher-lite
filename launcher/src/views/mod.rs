@@ -11,6 +11,7 @@ pub mod data;
 pub mod dialogs;
 pub mod downloads;
 pub mod events;
+pub mod flyout;
 pub mod gallery;
 pub mod home;
 pub mod ipc;

@@ -102,6 +102,7 @@ static SHOOTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 pub(in crate::backend) async fn take_screenshot(app: &App, args: &[Value]) -> Result<Value, String> {
     if SHOOTING.swap(true, std::sync::atomic::Ordering::AcqRel) {
         log::debug!("capture: a screenshot is already being saved, so this press was skipped");
+        let _ = app.emit("overlay-shot-busy", json!({}));
         return Ok(ok_with(json!({ "skipped": true })));
     }
     let outcome = take_screenshot_inner(app, args).await;
@@ -185,7 +186,8 @@ async fn take_screenshot_inner(app: &App, args: &[Value]) -> Result<Value, Strin
     match outcome {
         Ok(()) => {
             log::info!("capture: saved {}", path.display());
-            let payload = json!({ "path": path.to_string_lossy(), "gameId": game_id });
+            let item = capture_entry(&root, &path, None);
+            let payload = json!({ "path": path.to_string_lossy(), "gameId": game_id, "item": item });
             let _ = app.emit("overlay-capture", payload.clone());
             Ok(ok_with(payload))
         }
@@ -721,22 +723,20 @@ fn capture_kind(path: &Path) -> Option<&'static str> {
 
 pub(in crate::backend::overlay) const THUMB_DIR: &str = ".thumbs";
 
-// Returns the thumbnail path of a clip, named from the clip's file stem.
+// Returns a capture's thumbnail path, named from a hash of its path under the captures folder or else its full path.
 pub(in crate::backend::overlay) fn thumb_path(root: &Path, capture: &Path) -> PathBuf {
-    let stem = capture
-        .file_stem()
-        .map(|s| s.to_string_lossy())
-        .unwrap_or_default();
-    root.join(THUMB_DIR).join(format!("pending-{stem}.jpg"))
+    let named = key(root, capture).unwrap_or_else(|| capture.to_string_lossy().to_string());
+    let hash = named.to_lowercase().bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    root.join(THUMB_DIR).join(format!("{THUMB_PREFIX}{hash:016x}.jpg"))
 }
 
-// Returns the thumbnail path of a screenshot, named from its full file name.
+const THUMB_PREFIX: &str = "t-";
+
+// Returns the thumbnail path of a screenshot, which is named the way a clip's is.
 fn screenshot_thumb(root: &Path, capture: &Path) -> PathBuf {
-    let name = capture
-        .file_name()
-        .map(|s| s.to_string_lossy())
-        .unwrap_or_default();
-    root.join(THUMB_DIR).join(format!("shot-{name}.jpg"))
+    thumb_path(root, capture)
 }
 
 // Returns the thumbnail path that fits the capture's kind, or nothing for other files.
@@ -747,7 +747,7 @@ fn capture_thumb(root: &Path, capture: &Path) -> Option<PathBuf> {
     }
 }
 
-const THUMB_WIDTH: u32 = 320;
+const THUMB_WIDTH: u32 = 480;
 const THUMB_QUALITY: u8 = 80;
 
 // Marks the folder hidden in Explorer, leaving it alone when it already is.
@@ -822,7 +822,9 @@ fn can_backfill(capture: &Path) -> bool {
     let decodable = capture
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "mp4"));
+        .is_some_and(|e| {
+            matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "mp4" | "mkv" | "webm")
+        });
     decodable
         && !BACKFILL_FAILED
             .lock()
@@ -861,13 +863,19 @@ fn backfill_one(capture: &Path, thumb: &Path) -> Result<(), String> {
     write_thumbnail(&small.to_rgb8(), thumb)
 }
 
+// Makes the thumbnail of a capture saved outside the recorder, such as a saved replay or a trimmed clip.
+pub(in crate::backend::overlay) fn make_thumbnail(root: &Path, capture: &Path) -> Result<(), String> {
+    let thumb = capture_thumb(root, capture).ok_or("not a capture")?;
+    backfill_one(capture, &thumb)
+}
+
 // Tells whether the overlay is recording a clip right now.
 fn recording(app: &App) -> bool {
     app.try_backend()
         .is_some_and(|state| state.overlay.active_recording_path().is_some())
 }
 
-// Makes missing thumbnails on a low-priority thread, one pass at a time, skipping clips while recording.
+// Makes every missing thumbnail on a low-priority thread in batches, telling the gallery after each batch.
 fn backfill_thumbs(app: App, missing: Vec<(PathBuf, PathBuf)>) {
     use std::sync::atomic::Ordering;
     if missing.is_empty() || BACKFILLING.swap(true, Ordering::AcqRel) {
@@ -881,21 +889,25 @@ fn backfill_thumbs(app: App, missing: Vec<(PathBuf, PathBuf)>) {
             };
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
             let mut made = 0usize;
-            for (capture, thumb) in missing.into_iter().take(BACKFILL_BATCH) {
-                if capture_kind(&capture) == Some("clip") && recording(&app) {
-                    continue;
-                }
-                match backfill_one(&capture, &thumb) {
-                    Ok(()) => made += 1,
-                    Err(e) => {
-                        log::debug!("capture: no thumbnail for {}: {e}", capture.display());
-                        BACKFILL_FAILED
-                            .lock()
-                            .get_or_insert_with(Default::default)
-                            .insert(capture);
+            for batch in missing.chunks(BACKFILL_BATCH) {
+                let mut batch_made = 0usize;
+                for (capture, thumb) in batch {
+                    if capture_kind(capture) == Some("clip") && recording(&app) {
+                        continue;
                     }
+                    match backfill_one(capture, thumb) {
+                        Ok(()) => batch_made += 1,
+                        Err(e) => {
+                            log::debug!("capture: no thumbnail for {}: {e}", capture.display());
+                            BACKFILL_FAILED.lock().get_or_insert_with(Default::default).insert(capture.clone());
+                        }
+                    }
+                    std::thread::sleep(BACKFILL_PAUSE);
                 }
-                std::thread::sleep(BACKFILL_PAUSE);
+                made += batch_made;
+                if batch_made > 0 {
+                    let _ = app.emit("overlay-thumbs-ready", json!({ "made": batch_made }));
+                }
             }
             log::debug!("capture: made {made} capture thumbnail(s)");
             BACKFILLING.store(false, Ordering::Release);
@@ -1014,15 +1026,134 @@ fn newest_first(
     dated
 }
 
-// Lists captures newest first with thumbnails and notes, and starts making missing thumbnails.
+const MAX_LISTED: usize = 5000;
+const GAME_FOLDERS_FOR: std::time::Duration = std::time::Duration::from_secs(600);
+const PRUNE_AFTER: std::time::Duration = std::time::Duration::from_secs(3600);
+
+static GAME_FOLDERS: parking_lot::Mutex<Option<(std::time::Instant, Vec<(String, PathBuf)>)>> =
+    parking_lot::Mutex::new(None);
+
+// Returns the screenshot folders the installed games keep in their own folders, found again every ten minutes.
+fn game_screenshot_folders(app: &App) -> Vec<(String, PathBuf)> {
+    let mut held = GAME_FOLDERS.lock();
+    if let Some((_, folders)) = held.as_ref().filter(|(at, _)| at.elapsed() < GAME_FOLDERS_FOR) {
+        return folders.clone();
+    }
+    let config = &app.backend().config;
+    let mut folders = Vec::new();
+    for id in crate::backend::library::game_profiles::GAME_IDS {
+        let Some(game_path) = config.get(&format!("games.{id}.gamePath")).as_str().map(str::to_string) else {
+            continue;
+        };
+        if game_path.is_empty() {
+            continue;
+        }
+        for folder in crate::backend::library::file_ops::player_folders(Path::new(&game_path)) {
+            folders.push((id.to_string(), folder));
+        }
+    }
+    *held = Some((std::time::Instant::now(), folders.clone()));
+    folders
+}
+
+// Gathers the screenshots the games saved in their own folders, with the game each belongs to.
+fn walk_game_folders(folders: &[(String, PathBuf)]) -> Vec<(std::time::SystemTime, PathBuf, u64, bool, String)> {
+    let mut found = Vec::new();
+    for (game_id, folder) in folders {
+        let mut entries = Vec::new();
+        collect_captures(folder, &mut entries);
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir() && !kind.is_symlink()) {
+                collect_captures(&entry.path(), &mut entries);
+            }
+        }
+        found.extend(
+            entries
+                .into_iter()
+                .filter(|(_, _, _, clip)| !clip)
+                .map(|(modified, path, size, clip)| (modified, path, size, clip, game_id.clone())),
+        );
+    }
+    found
+}
+
+// Deletes unused thumbnails from the hidden folder, sparing any made in the last hour for a capture still saving.
+fn prune_thumbs(root: &Path, wanted: &std::collections::HashSet<std::ffi::OsString>) {
+    for entry in std::fs::read_dir(root.join(THUMB_DIR)).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        if wanted.contains(&name) || !is_thumb_name(&name.to_string_lossy()) {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age >= PRUNE_AFTER));
+        if old && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => log::debug!("capture: removed the unused thumbnail {}", name.to_string_lossy()),
+                Err(e) => log::debug!("capture: could not remove the unused thumbnail: {e}"),
+            }
+        }
+    }
+}
+
+// Tells whether a file in the hidden folder is a thumbnail Peebify made, now or under an older naming.
+fn is_thumb_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let made = lower.starts_with(THUMB_PREFIX) || lower.starts_with("pending-") || lower.starts_with("shot-");
+    made && (lower.ends_with(".jpg") || lower.ends_with(".jpg.tmp"))
+}
+
+// Builds the listing entry of one capture, the shape the gallery reads.
+fn entry_json(
+    taken: i64,
+    path: &Path,
+    size: u64,
+    clip: bool,
+    thumb: Option<PathBuf>,
+    notes: (bool, Option<u64>),
+    game: Option<String>,
+    read_only: bool,
+) -> Value {
+    json!({
+        "path": path.to_string_lossy(),
+        "name": path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+        "sizeBytes": size,
+        "kind": if clip { "clip" } else { "screenshot" },
+        "takenAt": chrono::DateTime::<chrono::Utc>::from_timestamp_millis(taken).map(|t| t.to_rfc3339()),
+        "gameId": game,
+        "thumbPath": thumb.map(|t| t.to_string_lossy().to_string()),
+        "favourite": notes.0,
+        "durationMs": notes.1,
+        "readOnly": read_only,
+    })
+}
+
+// Builds the listing entry of a capture just saved, so the gallery can add it without reading the folder again.
+pub(in crate::backend::overlay) fn capture_entry(root: &Path, path: &Path, duration_ms: Option<u64>) -> Option<Value> {
+    let meta = std::fs::metadata(path).ok()?;
+    let clip = capture_kind(path)? == "clip";
+    let taken = taken_at_ms(path, meta.modified().ok()?);
+    let thumb = capture_thumb(root, path).filter(|thumb| thumb.is_file());
+    let notes = (false, duration_ms.filter(|ms| *ms > 0));
+    Some(entry_json(taken, path, meta.len(), clip, thumb, notes, game_id_of(path), false))
+}
+
+// Lists captures and the games' own screenshots newest first, tidies unused thumbnails and makes missing ones.
 pub(in crate::backend) async fn list_captures(app: &App) -> Result<Value, String> {
-    const MAX: usize = 5000;
     let directory = super::capture_dir(app);
 
     let root = directory.clone();
     let app = app.clone();
-    let captures = host::spawn_blocking(move || {
-        let listed = newest_first(walk_captures(&root), MAX);
+    let listing = host::spawn_blocking(move || {
+        let mut found = walk_captures(&root);
+        let total = found.len();
+        let theirs = walk_game_folders(&game_screenshot_folders(&app));
+        let owners: std::collections::HashMap<PathBuf, String> =
+            theirs.iter().map(|(_, path, _, _, game)| (path.clone(), game.clone())).collect();
+        found.extend(theirs.into_iter().map(|(modified, path, size, clip, _)| (modified, path, size, clip)));
+        let listed = newest_first(found, MAX_LISTED);
+        let whole = total + owners.len() <= MAX_LISTED;
         let thumbs: std::collections::HashSet<std::ffi::OsString> =
             std::fs::read_dir(root.join(THUMB_DIR))
                 .into_iter()
@@ -1040,43 +1171,46 @@ pub(in crate::backend) async fn list_captures(app: &App) -> Result<Value, String
             .filter(|((_, _, _, clip), _)| *clip)
             .filter_map(|((_, path, _, _), key)| Some((key.as_deref()?, path.as_path())))
             .collect();
-        let notes = Notes::listed(&root, &clips, listed.len() < MAX);
+        let notes = Notes::listed(&root, &clips, whole);
         let mut missing = Vec::new();
+        let mut wanted = std::collections::HashSet::new();
         let captures = listed
             .iter()
             .zip(&keys)
             .map(|((taken, path, size, clip), key)| {
-                let wanted = capture_thumb(&root, path);
-                let has_thumb = wanted
+                let thumb_name = capture_thumb(&root, path);
+                if let Some(name) = thumb_name.as_deref().and_then(Path::file_name) {
+                    wanted.insert(name.to_os_string());
+                }
+                let has_thumb = thumb_name
                     .as_deref()
                     .and_then(Path::file_name)
                     .is_some_and(|name| thumbs.contains(name));
-                let thumb = wanted.filter(|_| has_thumb);
+                let thumb = thumb_name.filter(|_| has_thumb);
                 if let Some(dest) = backfill_target(&root, path, has_thumb) {
                     missing.push((path.clone(), dest));
                 }
-                json!({
-                    "path": path.to_string_lossy(),
-                    "name": path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-                    "sizeBytes": size,
-                    "kind": if *clip { "clip" } else { "screenshot" },
-                    "takenAt": chrono::DateTime::<chrono::Utc>::from_timestamp_millis(*taken)
-                        .map(|t| t.to_rfc3339()),
-                    "gameId": game_id_of(path),
-                    "thumbPath": thumb.map(|t| t.to_string_lossy().to_string()),
-                    "favourite": key.as_deref().is_some_and(|key| notes.favourite(key)),
-                    "durationMs": key.as_deref().and_then(|key| notes.length(key)),
-                })
+                let owner = owners.get(path);
+                let noted = (
+                    key.as_deref().is_some_and(|key| notes.favourite(key)),
+                    key.as_deref().and_then(|key| notes.length(key)),
+                );
+                let game = owner.cloned().or_else(|| game_id_of(path));
+                entry_json(*taken, path, *size, *clip, thumb, noted, game, owner.is_some())
             })
             .collect::<Vec<Value>>();
+        if whole {
+            prune_thumbs(&root, &wanted);
+        }
         backfill_thumbs(app, missing);
-        captures
+        (captures, !whole)
     })
     .await
     .map_err(|e| format!("the capture listing failed: {e}"))?;
 
     Ok(ok_with(json!({
-        "captures": captures,
+        "captures": listing.0,
+        "truncated": listing.1,
         "folder": directory.to_string_lossy(),
     })))
 }
@@ -1152,6 +1286,44 @@ fn missing_response(app: &App, raw: &str) -> Value {
     let mut response = err_response(MISSING_MSG);
     response["code"] = json!("missing");
     response
+}
+
+// Cuts a saved clip between two times into a new file beside it, without re-encoding, and announces the new clip.
+pub(in crate::backend) async fn trim_capture(app: &App, args: &[Value]) -> Result<Value, String> {
+    let Some(raw) = arg_str(args, 0) else {
+        return Ok(err_response("No file was given."));
+    };
+    let millis = |index: usize| args.get(index).and_then(Value::as_f64).map(|ms| ms.max(0.0) as u64);
+    let (Some(start), Some(end)) = (millis(1), millis(2)) else {
+        return Ok(err_response("The cut needs a start and an end."));
+    };
+    let path = match inside_capture_dir(app, raw) {
+        Some(Located::Present(path)) if capture_kind(&path) == Some("clip") => path,
+        _ => return Ok(err_response("That clip is not in the captures folder.")),
+    };
+    let root = super::capture_dir(app);
+    let cut = host::spawn_blocking(move || {
+        let made = super::recorder::trim_clip(&path, start, end)?;
+        if let Err(e) = make_thumbnail(&root, &made) {
+            log::debug!("capture: no thumbnail for the cut clip: {e}");
+        }
+        Ok::<PathBuf, String>(made)
+    })
+    .await
+    .map_err(|e| format!("the cut stopped: {e}"))?;
+    match cut {
+        Ok(made) => {
+            log::info!("capture: cut {} into {}", raw, made.display());
+            let item = capture_entry(&super::capture_dir(app), &made, Some(end - start));
+            let payload = json!({ "path": made.to_string_lossy(), "durationMs": end - start, "item": item });
+            let _ = app.emit("overlay-capture-added", payload.clone());
+            Ok(ok_with(payload))
+        }
+        Err(e) => {
+            log::warn!("capture: {e}");
+            Ok(err_response(e))
+        }
+    }
 }
 
 // Sends a capture to the Recycle Bin with its thumbnail and notes, never deleting it for good.
@@ -1237,10 +1409,11 @@ pub(in crate::backend) async fn open_screenshot_folder(
 }
 
 // ------------ Recycle Bin Delete ------------
-// Deleting a capture sends it to the Recycle Bin through the Windows shell, and refuses to delete it for good if the bin cannot take it.
+// Deleting a capture or a mod sends it to the Recycle Bin through the Windows shell, and refuses to delete it for good
+// if the bin cannot take it.
 const NOT_RECYCLABLE_MSG: &str = "This capture can't go to the Recycle Bin (it may be too large for it, or this drive has none), so it was not deleted.";
 
-enum RecycleError {
+pub(in crate::backend) enum RecycleError {
     NotRecyclable,
     Io(std::io::Error),
 }
@@ -1299,7 +1472,6 @@ fn shell_io_error(e: windows::core::Error) -> std::io::Error {
 
 // Moves a file to the Recycle Bin, refusing anything that is not a file.
 fn recycle_file(path: &Path) -> Result<(), RecycleError> {
-    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
     match std::fs::metadata(path) {
         Ok(meta) if meta.is_file() => {}
         Ok(_) => {
@@ -1310,6 +1482,38 @@ fn recycle_file(path: &Path) -> Result<(), RecycleError> {
         }
         Err(e) => return Err(RecycleError::Io(e)),
     }
+    recycle_item(path)
+}
+
+// Moves a plain folder to the Recycle Bin on its own thread, refusing links, junctions and anything else.
+pub(in crate::backend) async fn recycle_folder(path: PathBuf) -> Result<(), RecycleError> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let stopped = || RecycleError::Io(std::io::Error::other("the delete task stopped"));
+    host::spawn_blocking(move || {
+        std::thread::spawn(move || {
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 => {}
+                Ok(_) => {
+                    return Err(RecycleError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "That path is not a plain folder.",
+                    )))
+                }
+                Err(e) => return Err(RecycleError::Io(e)),
+            }
+            recycle_item(&path)
+        })
+        .join()
+        .unwrap_or_else(|_| Err(stopped()))
+    })
+    .await
+    .unwrap_or_else(|_| Err(stopped()))
+}
+
+// Starts COM on this thread for one shell recycle of an already checked path.
+fn recycle_item(path: &Path) -> Result<(), RecycleError> {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
     let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
     if let Err(e) = init.ok() {
         return Err(RecycleError::Io(shell_io_error(e)));
@@ -1388,6 +1592,204 @@ pub(in crate::backend) async fn capture_status(app: &App) -> Result<Value, Strin
         "recordingSupported": super::recorder::recording_supported(),
         "folder": super::capture_dir(app).to_string_lossy(),
     })))
+}
+
+// ------------ Keeping Clips ------------
+// "Keep clips" sends older clips to the Recycle Bin: those past 30 days, or the oldest beyond 50 GB of clips. It only
+// takes clips Peebify named, in the captures folder or its game folders, never favourites or the games' folders.
+
+const KEEP_DAYS: u64 = 30;
+const KEEP_BYTES: u64 = 50 * 1024 * 1024 * 1024;
+const KEEP_FRESH: Duration = Duration::from_secs(600);
+const KEEP_MAX_PER_RUN: usize = 200;
+const REPARSE_POINT: u32 = 0x400;
+
+static KEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Keep {
+    Forever,
+    Days(u64),
+    Bytes(u64),
+}
+
+struct KeepingRun;
+
+impl Drop for KeepingRun {
+    // Lets the next run start once this one ends, even when it ended early.
+    fn drop(&mut self) {
+        KEEPING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+// Reads the "Keep clips" choice, keeping every clip for a value it does not know.
+fn keep_rule(value: &Value) -> Keep {
+    match value.as_str() {
+        Some("month") => Keep::Days(KEEP_DAYS),
+        Some("size") => Keep::Bytes(KEEP_BYTES),
+        _ => Keep::Forever,
+    }
+}
+
+// Picks which clips the rule lets go, oldest first, from clips given as (taken ms, path, size) and the time now.
+fn clips_to_let_go(rule: Keep, mut clips: Vec<(i64, PathBuf, u64)>, now_ms: i64) -> Vec<PathBuf> {
+    clips.sort_by_key(|(taken, _, _)| std::cmp::Reverse(*taken));
+    let gone: Vec<PathBuf> = match rule {
+        Keep::Forever => Vec::new(),
+        Keep::Days(days) => {
+            let oldest = now_ms.saturating_sub((days * 24 * 3600 * 1000) as i64);
+            clips.into_iter().filter(|(taken, _, _)| *taken < oldest).map(|(_, path, _)| path).collect()
+        }
+        Keep::Bytes(cap) => {
+            let mut used = 0u64;
+            let mut gone = Vec::new();
+            for (_, path, size) in clips {
+                used = used.saturating_add(size);
+                if used > cap {
+                    gone.push(path);
+                }
+            }
+            gone
+        }
+    };
+    gone.into_iter().rev().collect()
+}
+
+// Tells whether a clip carries a name Peebify gave it and sits in the captures folder or that game's folder in it.
+fn peebify_clip(root: &Path, path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let (Some(game_id), Some(parent)) = (game_id_of(path), path.parent()) else {
+        return false;
+    };
+    let folder_ok = parent == root
+        || parent.parent() == Some(root)
+            && parent.file_name().is_some_and(|folder| folder.eq_ignore_ascii_case(game_folder(&game_id)));
+    folder_ok && capture_kind(path) == Some("clip") && taken_at_from_name(name).is_some()
+}
+
+// Tells whether a listed clip may be let go: a plain file, not a link, under the captures folder and settled.
+fn may_let_go(canonical_root: &Path, path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.file_attributes() & REPARSE_POINT != 0 {
+        return false;
+    }
+    let settled = meta.modified().ok().and_then(|at| at.elapsed().ok()).is_some_and(|age| age >= KEEP_FRESH);
+    settled && path.canonicalize().is_ok_and(|real| real.starts_with(canonical_root))
+}
+
+// Tells whether the captures folder is a drive root or shares a folder with a game's install, where nothing is let go.
+fn unsafe_root(app: &App, canonical_root: &Path) -> bool {
+    if canonical_root.parent().is_none() {
+        return true;
+    }
+    let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+    let root = lower(canonical_root);
+    let config = &app.backend().config;
+    crate::backend::library::game_profiles::GAME_IDS.iter().any(|id| {
+        let raw = config.get(&format!("games.{id}.gamePath"));
+        let game = raw.as_str().filter(|path| !path.trim().is_empty()).map(|path| Path::new(path).canonicalize());
+        let game = game.and_then(Result::ok).map(|game| lower(&game));
+        game.is_some_and(|game| root.starts_with(&game) || game.starts_with(&root))
+    })
+}
+
+// Reads the favourite keys in lower case, or nothing when the note exists but cannot be read, so nothing is let go.
+fn favourites_for_keeping(root: &Path) -> Option<BTreeSet<String>> {
+    let _held = WRITING.lock();
+    let bytes = match std::fs::read(root.join(THUMB_DIR).join(FAVOURITES)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(BTreeSet::new()),
+        Err(_) => return None,
+    };
+    let list: Vec<String> = serde_json::from_slice(&bytes).ok()?;
+    Some(list.into_iter().map(|key| key.to_lowercase()).collect())
+}
+
+// Returns when a clip was made at the latest, from its name, modified and created times.
+fn clip_time(path: &Path, meta: &std::fs::Metadata) -> i64 {
+    let ms = |at: std::io::Result<std::time::SystemTime>| {
+        at.ok().map_or(i64::MIN, |at| chrono::DateTime::<chrono::Utc>::from(at).timestamp_millis())
+    };
+    let named = path.file_name().and_then(|name| name.to_str()).and_then(taken_at_from_name).unwrap_or(i64::MIN);
+    named.max(ms(meta.modified())).max(ms(meta.created()))
+}
+
+// Sends the clips "Keep clips" lets go to the Recycle Bin on a low-priority thread, one run at a time.
+pub(in crate::backend) fn keep_clips(app: &App) {
+    use std::sync::atomic::Ordering;
+    let rule = keep_rule(&app.backend().config.get("behavior.overlayKeepClips"));
+    if rule == Keep::Forever || KEEPING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let run = KeepingRun;
+    let (app, root) = (app.clone(), super::capture_dir(app));
+    let started = std::thread::Builder::new().name("peebify-keep-clips".into()).spawn(move || {
+        let _run = run;
+        {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+            };
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+        }
+        let let_go = let_go_clips(&app, &root, rule);
+        if let_go > 0 {
+            log::info!("capture: keep clips sent {let_go} old clip(s) to the Recycle Bin");
+        }
+    });
+    if let Err(e) = started {
+        log::warn!("capture: keep clips could not start: {e}");
+    }
+}
+
+// Recycles the clips the rule lets go, skipping favourites, and returns how many went.
+fn let_go_clips(app: &App, root: &Path, rule: Keep) -> usize {
+    let Ok(canonical_root) = root.canonicalize() else {
+        return 0;
+    };
+    if unsafe_root(app, &canonical_root) {
+        log::warn!("capture: keep clips skipped, the captures folder is a drive root or holds a game");
+        return 0;
+    }
+    let Some(favourites) = favourites_for_keeping(root) else {
+        log::warn!("capture: keep clips skipped, the favourites could not be read");
+        return 0;
+    };
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let clips: Vec<(i64, PathBuf, u64)> = walk_captures(root)
+        .into_iter()
+        .filter(|(_, path, _, clip)| *clip && peebify_clip(root, path))
+        .filter(|(_, path, _, _)| key(root, path).is_some_and(|key| !favourites.contains(&key.to_lowercase())))
+        .filter_map(|(_, path, size, _)| Some((clip_time(&path, &std::fs::metadata(&path).ok()?), path, size)))
+        .collect();
+    let mut gone = 0;
+    let candidates = clips_to_let_go(rule, clips, now_ms).into_iter();
+    let ready = candidates.filter(|path| may_let_go(&canonical_root, path));
+    for path in ready.filter(|path| recording_path(app).as_deref() != Some(path.as_path())).take(KEEP_MAX_PER_RUN) {
+        let thumb = capture_thumb(root, &path);
+        match recycle_file(&path) {
+            Ok(()) => {
+                if let Some(thumb) = thumb {
+                    let _ = std::fs::remove_file(thumb);
+                }
+                forget(root, &path);
+                emit_deleted(app, &path.to_string_lossy());
+                gone += 1;
+            }
+            Err(RecycleError::NotRecyclable) => log::warn!("capture: kept {}, the bin refused it", path.display()),
+            Err(RecycleError::Io(e)) => log::warn!("capture: could not recycle {}: {e}", path.display()),
+        }
+    }
+    gone
+}
+
+// Returns the clip the overlay is recording into right now, if any.
+fn recording_path(app: &App) -> Option<PathBuf> {
+    app.try_backend().and_then(|state| state.overlay.active_recording_path())
 }
 
 // ------------ Capture Notes ------------
@@ -1832,12 +2234,15 @@ mod capture_tests {
     }
 
     #[test]
-    fn clip_thumbnails_sit_in_the_hidden_folder_by_stem() {
+    fn thumbnails_sit_in_the_hidden_folder_keyed_by_the_whole_path() {
         let root = Path::new(r"C:\caps");
-        assert_eq!(
-            thumb_path(root, Path::new(r"C:\caps\Wuthering Waves\wuwa 2026-01-01 10-00-00.mp4")),
-            root.join(THUMB_DIR).join("pending-wuwa 2026-01-01 10-00-00.jpg")
-        );
+        let clip = thumb_path(root, Path::new(r"C:\caps\Wuthering Waves\wuwa 2026-01-01 10-00-00.mp4"));
+        assert_eq!(clip.parent(), Some(root.join(THUMB_DIR).as_path()));
+        assert!(clip.file_name().unwrap().to_string_lossy().starts_with(THUMB_PREFIX));
+        let same_name = thumb_path(root, Path::new(r"C:\caps\Genshin Impact\wuwa 2026-01-01 10-00-00.mp4"));
+        assert_ne!(clip, same_name, "the same name in another folder gets its own thumbnail");
+        let cased = thumb_path(root, Path::new(r"C:\caps\wuthering waves\WUWA 2026-01-01 10-00-00.mp4"));
+        assert_eq!(clip, cased, "Windows paths ignore case");
     }
 
     #[test]
@@ -1848,10 +2253,6 @@ mod capture_tests {
         let jpeg = Path::new(r"C:\caps\Wuthering Waves\wuwa 2026-01-01 10-00-00.jpg");
         assert_eq!(capture_thumb(root, clip), Some(thumb_path(root, clip)));
         let shot_thumb = capture_thumb(root, shot).unwrap();
-        assert_eq!(
-            shot_thumb,
-            root.join(THUMB_DIR).join("shot-wuwa 2026-01-01 10-00-00.png.jpg")
-        );
         assert_ne!(Some(shot_thumb.clone()), capture_thumb(root, clip));
         assert_ne!(Some(shot_thumb), capture_thumb(root, jpeg));
         assert_eq!(capture_thumb(root, Path::new(r"C:\caps\notes.txt")), None);
@@ -1866,7 +2267,8 @@ mod capture_tests {
         assert_eq!(backfill_target(root, clip, true), None);
         assert_eq!(backfill_target(root, shot, false), Some(screenshot_thumb(root, shot)));
         assert_eq!(backfill_target(root, shot, true), None);
-        assert_eq!(backfill_target(root, Path::new(r"C:\caps\a.webp"), false), None);
+        assert!(backfill_target(root, Path::new(r"C:\caps\a.webp"), false).is_some());
+        assert_eq!(backfill_target(root, Path::new(r"C:\caps\a.gif"), false), None);
         assert_eq!(backfill_target(root, Path::new(r"C:\caps\notes.txt"), false), None);
     }
 
@@ -1882,7 +2284,7 @@ mod capture_tests {
 
     #[test]
     fn thumbnails_shrink_to_the_tile_width_and_keep_the_shape() {
-        assert_eq!(thumb_size(3840, 2160), (THUMB_WIDTH, 180));
+        assert_eq!(thumb_size(3840, 2160), (THUMB_WIDTH, 270));
         assert_eq!(thumb_size(200, 100), (200, 100));
         assert_eq!(thumb_size(100_000, 1), (THUMB_WIDTH, 1));
 
@@ -1892,7 +2294,44 @@ mod capture_tests {
         write_thumbnail(&image, &dest).unwrap();
         let written = image::open(&dest).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!((written.width(), written.height()), (THUMB_WIDTH, 180));
+        assert_eq!((written.width(), written.height()), (THUMB_WIDTH, 270));
+    }
+
+    #[test]
+    fn keep_clips_lets_go_only_of_the_oldest_past_the_rule() {
+        assert_eq!(keep_rule(&json!("month")), Keep::Days(KEEP_DAYS));
+        assert_eq!(keep_rule(&json!("size")), Keep::Bytes(KEEP_BYTES));
+        assert_eq!(keep_rule(&json!("weekly")), Keep::Forever);
+        assert_eq!(keep_rule(&Value::Null), Keep::Forever);
+        let day = 24 * 3600 * 1000;
+        let now = 100 * day;
+        let clips = || {
+            vec![
+                (now - 40 * day, PathBuf::from("old.mp4"), 6),
+                (now - day, PathBuf::from("new.mp4"), 5),
+                (now - 31 * day, PathBuf::from("older.mp4"), 4),
+            ]
+        };
+        assert!(clips_to_let_go(Keep::Forever, clips(), now).is_empty());
+        let month = clips_to_let_go(Keep::Days(30), clips(), now);
+        assert_eq!(month, vec![PathBuf::from("old.mp4"), PathBuf::from("older.mp4")]);
+        assert_eq!(clips_to_let_go(Keep::Bytes(9), clips(), now), vec![PathBuf::from("old.mp4")]);
+        assert_eq!(clips_to_let_go(Keep::Bytes(100), clips(), now), Vec::<PathBuf>::new());
+        let many: Vec<(i64, PathBuf, u64)> = (0..5).map(|i| (i, PathBuf::from(format!("{i}.mp4")), 1)).collect();
+        assert_eq!(clips_to_let_go(Keep::Bytes(0), many, now)[0], PathBuf::from("0.mp4"));
+    }
+
+    #[test]
+    fn keep_clips_takes_only_clips_peebify_named_in_its_own_folders() {
+        let root = Path::new("C:/Caps");
+        let game = root.join(game_folder("wuwa"));
+        assert!(peebify_clip(root, &root.join("wuwa 2026-01-02 03-04-05.mp4")));
+        assert!(peebify_clip(root, &game.join("wuwa 2026-01-02 03-04-05 (trimmed).mp4")));
+        assert!(!peebify_clip(root, &game.join("wuwa 2026-01-02 03-04-05.png")));
+        assert!(!peebify_clip(root, &game.join("Holiday.mp4")));
+        assert!(!peebify_clip(root, &root.join("Exports").join("wuwa 2026-01-02 03-04-05.mp4")));
+        assert!(!peebify_clip(root, &game.join("Old").join("wuwa 2026-01-02 03-04-05.mp4")));
+        assert!(!peebify_clip(root, &root.join("nope 2026-01-02 03-04-05.mp4")));
     }
 
     #[test]

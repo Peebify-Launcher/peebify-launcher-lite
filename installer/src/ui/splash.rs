@@ -1,5 +1,5 @@
 // ------------ Update Window ------------
-// The small window an update runs in, with a progress bar while it works and a failure panel with the details.
+// The small window an update runs in, with its Download, Install and Restart steps, or a taller failure panel.
 // Each reported step stays up for a moment, then the launcher starts under Restarting and the splash closes.
 
 use eframe::egui::{self, Color32, CornerRadius, RichText};
@@ -12,6 +12,7 @@ use crate::win;
 
 const WINDOW_TITLE: &str = "Peebify Launcher Update";
 const SPLASH: [f32; 2] = [520.0, 232.0];
+const FAILED_HEIGHT: f32 = 320.0;
 const SPLASH_PAD_X: f32 = 28.0;
 const SPLASH_PAD_TOP: f32 = 28.0;
 const SPLASH_PAD_BOTTOM: f32 = 26.0;
@@ -89,6 +90,7 @@ pub fn run(spec: SplashSpec, work: EngineWork, reopen: Reopen) -> eframe::Result
             launcher_shown: None,
             copied: ui::Copied::default(),
             chrome: ui::Chrome::default(),
+            grown: false,
             outcome,
         })
     });
@@ -129,6 +131,7 @@ struct SplashApp {
     launcher_shown: Option<win::NamedEvent>,
     copied: ui::Copied,
     chrome: ui::Chrome,
+    grown: bool,
     outcome: std::rc::Rc<std::cell::Cell<i32>>,
 }
 
@@ -202,6 +205,10 @@ impl eframe::App for SplashApp {
             }
         }
         let failed = self.error.is_some();
+        if failed && !self.grown {
+            self.grown = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(SPLASH[0], FAILED_HEIGHT)));
+        }
         let restarting = self.restart_at.is_some();
         if !failed {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
@@ -219,8 +226,9 @@ impl eframe::App for SplashApp {
 }
 
 impl SplashApp {
-    // Draws the logo, title, progress bar and the current step with its percent.
+    // Draws the logo, title and large percent, then the steps with Download already done, the readout and the bar.
     fn progress_panel(&mut self, body: &mut egui::Ui, restarting: bool) {
+        let percent = if restarting { 100.0 } else { self.pacer.percent() };
         body.horizontal(|row| {
             row.spacing_mut().item_spacing.x = 0.0;
             if let Some(logo) = &self.logo {
@@ -228,58 +236,65 @@ impl SplashApp {
                 egui::Image::new(logo).corner_radius(egui::CornerRadius::same(10)).paint_at(row, rect);
                 row.add_space(14.0);
             }
-            row.vertical(|col| {
-                col.spacing_mut().item_spacing.y = 0.0;
-                let title = if restarting { "Restarting" } else { self.title.as_str() };
-                col.label(ui::semibold(title, 16.0));
-                if let Some(from) = &self.spec.downgrade_from {
-                    col.add_space(3.0);
-                    col.label(RichText::new(format!("From {from}")).size(ui::text::SM).color(ui::tx(0.56)));
-                }
-            });
+            let title = if restarting { "Restarting" } else { self.title.as_str() };
+            row.label(ui::semibold(title, 16.0));
+            if !restarting && percent >= 0.0 {
+                row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |row| {
+                    row.add_space(40.0);
+                    ui::percent_figure(row, percent);
+                });
+            }
         });
 
-        let percent = if restarting { 100.0 } else { self.pacer.percent() };
         let phase = if restarting { "Reopening the launcher".to_string() } else { self.pacer.phase().to_string() };
+        let stage = if restarting { 3 } else { 2 };
         ui::footer(body, |foot| {
-            ui::progress_bar(foot, egui::Id::unique("splash-progress"), ui::bar_fraction(percent), BAR_GLIDE);
-            foot.add_space(10.0);
+            paint_steps(foot, stage);
+            foot.add_space(26.0);
             foot.horizontal(|row| {
                 row.label(RichText::new(phase).size(12.0).color(ui::tx(0.80)));
-                if !restarting && percent >= 0.0 {
+                if !restarting {
                     row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |row| {
-                        row.label(
-                            RichText::new(format!("{}%", percent.max(0.0).round() as i32))
-                                .size(12.0)
-                                .color(ui::tx(0.55)),
-                        );
+                        row.label(RichText::new(format!("Step {stage} of 3")).size(12.0).color(ui::tx(0.55)));
                     });
                 }
             });
+            foot.add_space(12.0);
+            ui::progress_bar(foot, egui::Id::unique("splash-progress"), ui::bar_fraction(percent), BAR_GLIDE);
         });
     }
 
-    // Draws the update failed panel with advice, the raw details and the close actions.
+    // Draws the update failed panel with its icon, advice, the raw details and the close actions.
     fn failure_panel(&mut self, body: &mut egui::Ui, ctx: &egui::Context) {
         let err = self.error.clone().unwrap_or_default();
-        body.scope(|g| {
-            g.label(ui::semibold("Update failed", 16.0));
+        body.horizontal(|row| {
+            row.spacing_mut().item_spacing.x = 0.0;
+            let (tile, _) = row.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::hover());
+            paint_failure_icon(row.painter(), tile);
+            row.add_space(14.0);
+            row.label(ui::semibold("Update failed", 16.0));
         });
         let friendly = ui::friendly_error(&err);
         body.scope(|g| {
-            g.add_space(6.0);
+            g.add_space(18.0);
             egui::ScrollArea::vertical()
-                .max_height((g.available_height() - 60.0).max(20.0))
+                .max_height((g.available_height() - ui::ACTIONS_RESERVE).max(20.0))
                 .auto_shrink([false, true])
                 .show(g, |text| {
                     if !friendly.is_empty() {
-                        ui::paragraph(text, friendly, ui::text::SM, ui::tx(0.72), 440.0);
-                        text.add_space(4.0);
+                        ui::paragraph(text, friendly, 12.0, ui::tx(0.72), 464.0);
+                        text.add_space(10.0);
                     }
-                    let width = 440.0_f32.min(text.available_width());
-                    text.allocate_ui(egui::vec2(width, 0.0), |text| {
-                        text.add(ui::wrapped_label(&err, ui::text::XS, ui::tx(0.56), 1.55).selectable(true));
-                    });
+                    egui::Frame::new()
+                        .fill(Color32::from_black_alpha(77))
+                        .stroke(egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(239, 68, 68, 102)))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(12, 10))
+                        .show(text, |details| {
+                            details.set_width(details.available_width());
+                            let line = RichText::new(&err).font(ui::mono_font(ui::text::SM)).color(ui::tx(0.60));
+                            details.add(egui::Label::new(line).wrap().selectable(true));
+                        });
                 });
         });
 
@@ -287,6 +302,47 @@ impl SplashApp {
             self.close_once(ctx);
         }
     }
+}
+
+// Draws the Download, Install and Restart steps: done ones checked, the current one ringed, the rest hollow.
+fn paint_steps(ui_: &mut egui::Ui, current: usize) {
+    const DOT: f32 = 16.0;
+    let (rect, _) = ui_.allocate_exact_size(egui::vec2(ui_.available_width(), DOT), egui::Sense::hover());
+    let painter = ui_.painter();
+    let mut x = rect.min.x;
+    for (i, label) in ["Download", "Install", "Restart"].into_iter().enumerate() {
+        let step = i + 1;
+        let center = egui::pos2(x + DOT / 2.0, rect.center().y);
+        let (font, color) = if step < current {
+            painter.circle_filled(center, DOT / 2.0, Color32::from_rgb(0xea, 0xea, 0xec));
+            let at = |px: f32, py: f32| center + egui::vec2(px - 12.0, py - 12.0) * (10.0 / 24.0);
+            let check = vec![at(20.0, 6.0), at(9.0, 17.0), at(4.0, 12.0)];
+            painter.add(egui::Shape::line(check, egui::Stroke::new(1.5, Color32::from_rgb(0x12, 0x12, 0x16))));
+            (egui::FontId::new(ui::text::SM, egui::FontFamily::Proportional), ui::tx(0.70))
+        } else if step == current {
+            painter.circle_stroke(center, DOT / 2.0 - 0.75, egui::Stroke::new(1.5, Color32::WHITE));
+            painter.circle_filled(center, 3.0, Color32::WHITE);
+            (ui::semibold_font(ui::text::SM), Color32::WHITE)
+        } else {
+            painter.circle_stroke(center, DOT / 2.0 - 0.75, egui::Stroke::new(1.5, ui::tx(0.30)));
+            (egui::FontId::new(ui::text::SM, egui::FontFamily::Proportional), ui::tx(0.55))
+        };
+        let galley = painter.layout_no_wrap(label.to_owned(), font, color);
+        let width = galley.size().x;
+        painter.galley(egui::pos2(x + DOT + 7.0, rect.center().y - galley.size().y / 2.0), galley, color);
+        x += DOT + 7.0 + width + 20.0;
+    }
+}
+
+// Paints the red tile with an alert circle that stands in for the logo on the failure panel.
+fn paint_failure_icon(painter: &egui::Painter, tile: egui::Rect) {
+    painter.rect_filled(tile, CornerRadius::same(10), Color32::from_rgba_unmultiplied(239, 68, 68, 46));
+    let ink = Color32::from_rgb(0xfc, 0xa5, 0xa5);
+    let c = tile.center();
+    let pen = egui::Stroke::new(1.5, ink);
+    painter.circle_stroke(c, 7.5, pen);
+    painter.line_segment([c + egui::vec2(0.0, -3.0), c], pen);
+    painter.circle_filled(c + egui::vec2(0.0, 3.0), 0.9, ink);
 }
 
 // Lays out the compact splash with its blurred wallpaper, dim, titlebar buttons and padded body.

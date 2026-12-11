@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use peebify_helpers::overlay::section::{SectionView, Signal};
 use peebify_helpers::overlay::shared::{
-    HELPER_PROTOCOL, HOTKEY_COUNT, HOTKEY_RECORD, HOTKEY_SHOT, HOTKEY_TOGGLE, SIGNAL_TO_HELPER, SIGNAL_TO_LAUNCHER,
-    STATUS_RUNNING,
+    HELPER_PROTOCOL, HOTKEY_COUNT, HOTKEY_RECORD, HOTKEY_REPLAY, HOTKEY_SHOT, HOTKEY_TOGGLE, SIGNAL_TO_HELPER,
+    SIGNAL_TO_LAUNCHER, STATUS_RUNNING,
 };
 use serde_json::{json, Value};
 use tokio::process::Child;
@@ -29,7 +29,7 @@ use crate::backend::overlay::windows::{
 };
 use crate::backend::system::fs_util::dialog::Pick;
 use crate::backend::system::host::{self, App};
-use crate::backend::system::{config, fs_util, platform, process};
+use crate::backend::system::{config, fs_util, process};
 use crate::backend::{arg_str, err_response, ok_with};
 
 const HELPER_EXIT_WAIT: Duration = Duration::from_secs(5);
@@ -45,7 +45,8 @@ pub const AUDIO_TRACKS: &[(&str, &str, bool)] = &[
 pub const HOTKEYS: &[(&str, &str, &str)] = &[
     ("overlayHotkey", "Open the overlay", "Alt+P"),
     ("overlayShotHotkey", "Screenshot", "Alt+S"),
-    ("overlayRecHotkey", "Start or stop recording", "Alt+R"),
+    ("overlayRecHotkey", "Start or stop recording", "Alt+C"),
+    ("overlayReplayHotkey", "Save the last 30 seconds", "Alt+L"),
 ];
 
 // Returns the saved shortcut for an overlay hotkey, or its default when none is saved.
@@ -57,7 +58,7 @@ fn hotkey_text(read: impl Fn(&str) -> Value, key: &str, default: &str) -> String
 
 const BARE_KEY_WARNING: &str = "A key on its own does not reach the overlay while a game that runs as administrator is in front, and every supported game does. Combine it with Alt, Ctrl or Shift to be safe.";
 
-const DEFAULT_AUDIO_TRACKS: &str = "desktop,mic";
+const DEFAULT_AUDIO_TRACKS: &str = "desktop";
 
 // Tells whether this Windows build can capture one app's audio on its own track.
 pub fn supports_per_app_audio() -> bool {
@@ -142,6 +143,10 @@ pub(super) async fn get_overlay_config(app: &App) -> Result<Value, String> {
         "captureFolderIsDefault": folder == default_capture_dir(),
         "launchAction": config.get("behavior.launchAction"),
         "recEstimate": rec_estimate(),
+        "replayGame": app.backend().overlay.owner(),
+        "instantReplay": app.backend().overlay.owner().is_some_and(|game_id| {
+            config.get(&format!("games.{game_id}.instantReplay")) == Value::Bool(true)
+        }),
     })))
 }
 
@@ -299,10 +304,13 @@ impl HotkeyReport {
     }
 }
 
-// Sorts the overlay hotkeys into registered, not registered and invalid from the helper's bits.
-fn hotkey_report(stored: impl Fn(&str) -> Value, bits: u32) -> HotkeyReport {
+// Sorts the overlay hotkeys into registered, not registered and invalid, leaving out the replay key while unused.
+fn hotkey_report(stored: impl Fn(&str) -> Value, bits: u32, replay: bool) -> HotkeyReport {
     let mut report = HotkeyReport::default();
     for (index, (key, _, default)) in HOTKEYS.iter().enumerate() {
+        if index == HOTKEY_REPLAY && !replay {
+            continue;
+        }
         let text = hotkey_text(&stored, key, default);
         if parse_accelerator(&text).is_none() {
             report.invalid.push(text);
@@ -671,6 +679,46 @@ impl OverlayManager {
         Ok(())
     }
 
+    // Tells whether instant replay is turned on for the session's game and clips may be recorded at all.
+    fn replay_wanted(&self) -> bool {
+        let Some(game_id) = self.owner() else {
+            return false;
+        };
+        let on = self.config().get(&format!("games.{game_id}.instantReplay")) == Value::Bool(true);
+        on && recorder::recording_supported()
+    }
+
+    // Arms the replay buffer for the attached game window when instant replay is on, and stops it otherwise.
+    fn follow_replay(&self) {
+        let window = game_hwnd().filter(|_| self.attached_game.lock().is_some());
+        match window {
+            Some(hwnd) if self.replay_wanted() => {
+                let game_id = self.capture_game_id();
+                let settings = self.rec_settings();
+                self.recorder().arm_replay(hwnd as i64, &game_id, settings);
+            }
+            _ => {
+                if let Some(recorder) = self.recorder.get() {
+                    recorder.disarm_replay();
+                }
+            }
+        }
+    }
+
+    // Saves the last half minute when instant replay runs, telling the readout why not otherwise.
+    pub(in crate::backend) fn save_replay(&self) {
+        let replaying = self.recorder.get().is_some_and(|r| r.status.is_replaying());
+        if replaying {
+            self.recorder().save_replay();
+            return;
+        }
+        let error = match self.replay_wanted() {
+            true => "Instant replay is still starting. Try again in a moment.",
+            false => "Instant replay is off for this game. Turn it on in the overlay.",
+        };
+        let _ = self.app.emit("overlay-replay-failed", json!({ "error": error }));
+    }
+
     // Tells the overlay why recording was refused and returns that reason as an error.
     fn refuse_recording(&self, error: &str) -> Result<(), String> {
         let _ = self.app.emit("overlay-record-failed", json!({ "error": error }));
@@ -819,11 +867,6 @@ impl OverlayManager {
             "overlay-status",
             json!({ "state": state.label(), "error": error, "windowError": error }),
         );
-        platform::notify_if_backgrounded(
-            &self.app,
-            "Peebify overlay",
-            "The overlay window could not be created. Restart the game to try again.",
-        );
     }
 
     // Writes the hotkey settings into the shared section and tells the helper to reload them.
@@ -835,8 +878,13 @@ impl OverlayManager {
         let shared = link.section.shared();
         let config = self.config();
 
+        let replay = self.replay_wanted();
         for (index, (key, label, default)) in HOTKEYS.iter().enumerate() {
             let text = hotkey_text(|k| config.get(k), key, default);
+            if index == HOTKEY_REPLAY && !replay {
+                shared.hotkey_vk[index].store(0, Ordering::Relaxed);
+                continue;
+            }
             match parse_accelerator(&text) {
                 Some((modifiers, vk)) => {
                     shared.hotkey_mods[index].store(modifiers, Ordering::Relaxed);
@@ -919,6 +967,10 @@ impl OverlayManager {
     // Starts an overlay session for the game, replacing any live one, when the overlay is on.
     pub fn on_game_started(self: &Arc<Self>, game_id: &str, pid: Option<u32>) {
         if !self.enabled() {
+            return;
+        }
+        if !self.allowed_for(game_id) {
+            log::info!("overlay: turned off for {game_id}, so no session starts");
             return;
         }
         let previous = self.owner_game.lock().replace(game_id.to_string());
@@ -1015,7 +1067,7 @@ impl OverlayManager {
                         .map(|l| l.section.shared().hotkey_registered.load(Ordering::Acquire))
                         .unwrap_or(0);
                     let config = self.config();
-                    let report = hotkey_report(|key| config.get(key), bits);
+                    let report = hotkey_report(|key| config.get(key), bits, self.replay_wanted());
                     log::info!(
                         "overlay: helper is running for {game_id} (protocol {HELPER_PROTOCOL:#x}; {})",
                         report.describe()
@@ -1108,6 +1160,7 @@ impl OverlayManager {
             }
             start_tracking(self.app.clone(), handle, probe);
             log::info!("overlay: attached to {game_id} (pid {probe})");
+            self.follow_replay();
 
             if !watching {
                 watching = true;
@@ -1208,6 +1261,10 @@ impl OverlayManager {
                 ensure_hud(&self.app);
                 let _ = self.toggle_recording();
             }
+            HOTKEY_REPLAY => {
+                ensure_hud(&self.app);
+                self.save_replay();
+            }
             _ => {}
         }
     }
@@ -1220,13 +1277,35 @@ impl OverlayManager {
         }
         if key == "overlayEnabled" {
             self.apply_enabled();
+        } else if key == "overlayKeepClips" {
+            capture::keep_clips(&self.app);
+        } else if key.starts_with("overlayRec") || key.starts_with("overlayAudio") || key == "overlayCaptureFolder" {
+            self.follow_replay();
         }
+    }
+
+    // Follows a game's own overlay and instant replay switches when either changes.
+    pub fn on_game_setting_changed(self: &Arc<Self>, game_id: &str, key: &str) {
+        match key {
+            "overlay" => self.apply_enabled(),
+            "instantReplay" if self.owner().as_deref() == Some(game_id) => {
+                self.publish_hotkeys();
+                self.follow_replay();
+            }
+            _ => {}
+        }
+    }
+
+    // Tells whether the overlay is on for the game, which it is unless that game's own switch is off.
+    fn allowed_for(&self, game_id: &str) -> bool {
+        self.config().get(&format!("games.{game_id}.overlay")) != Value::Bool(false)
     }
 
     // Starts a session for the running game when the overlay is turned on, or ends it when off.
     fn apply_enabled(self: &Arc<Self>) {
         let live = self.link.lock().is_some();
-        if !self.enabled() {
+        let owner_allowed = self.owner().is_none_or(|game_id| self.allowed_for(&game_id));
+        if !self.enabled() || !owner_allowed {
             if live || self.owner_game.lock().is_some() {
                 log::info!("overlay: turned off while a game runs, so the session ends now");
                 self.on_game_stopped();
@@ -1251,6 +1330,9 @@ impl OverlayManager {
     pub fn toggle_drawer(&self) {
         if !drawer_window_exists() {
             log::warn!("overlay: the drawer window does not exist, so there is nothing to open");
+            if self.link.lock().is_some() {
+                let _ = self.app.emit("overlay-starting", json!({}));
+            }
             return;
         }
         if drawer_is_open() {
@@ -1381,6 +1463,7 @@ impl OverlayManager {
     // Ends the overlay session, stopping recording, closing the windows and retiring the helper.
     pub fn on_game_stopped(self: &Arc<Self>) {
         if let Some(recorder) = self.recorder.get() {
+            recorder.disarm_replay();
             recorder.stop();
         }
         stop_tracking();
@@ -1439,7 +1522,7 @@ impl OverlayManager {
         };
 
         let live = matches!(state, HelperState::Running | HelperState::Mismatched);
-        let mut report = hotkey_report(|key| config.get(key), bits);
+        let mut report = hotkey_report(|key| config.get(key), bits, self.replay_wanted());
         if !live {
             report.unregistered.clear();
         }
@@ -1483,6 +1566,12 @@ pub(in crate::backend) async fn overlay_record(app: &App) -> Result<Value, Strin
     })
 }
 
+// Saves the instant replay's last half minute as a clip; the readout tells how it went.
+pub(in crate::backend) async fn overlay_save_replay(app: &App) -> Result<Value, String> {
+    app.backend().overlay.save_replay();
+    Ok(super::ok_response())
+}
+
 // Closes the overlay drawer and gives focus back to the game.
 pub(in crate::backend) async fn overlay_toggle(app: &App, _args: &[Value]) -> Result<Value, String> {
     app.backend().overlay.close_drawer(true);
@@ -1512,9 +1601,11 @@ mod tests {
 
     #[test]
     fn hotkey_report_splits_by_registration_bits() {
-        let report = hotkey_report(|_| Value::Null, 0b011);
+        let report = hotkey_report(|_| Value::Null, 0b011, false);
         assert_eq!(report.registered, vec!["Alt+P", "Alt+S"]);
-        assert_eq!(report.unregistered, vec!["Alt+R"]);
+        assert_eq!(report.unregistered, vec!["Alt+C"]);
+        let replay = hotkey_report(|_| Value::Null, 0b1011, true);
+        assert_eq!(replay.registered, vec!["Alt+P", "Alt+S", "Alt+L"]);
         assert!(report.invalid.is_empty());
         assert!(!report.describe().contains("invalid"));
 
@@ -1527,6 +1618,7 @@ mod tests {
                 }
             },
             0,
+            false,
         );
         assert_eq!(custom.invalid, vec!["Alt+Nope"]);
         assert!(custom.registered.is_empty());

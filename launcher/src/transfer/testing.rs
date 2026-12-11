@@ -23,6 +23,7 @@ pub fn scratch_dir(tag: &str) -> PathBuf {
     dir
 }
 
+#[allow(deprecated)]
 pub fn install_crypto() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }

@@ -579,7 +579,8 @@ const STATE_FILES: &[&str] = &[
     "UserEngine.ini",
 ];
 const STATE_DIRS: &[&str] = &["launcherDownloadConfig", super::engine::STAGE_DIR];
-const USER_DIRS: &[&str] = &["Saved", "Persistent", "LocalStorage", "LocalCache", "ShaderCache", "D3DSCache", "Screenshots", "ScreenShot"];
+const USER_DIRS: &[&str] = &["Saved", "Persistent", "LocalStorage", "LocalCache", "ShaderCache", "D3DSCache", "Screenshots", "ScreenShot", "PhotoAlbum"];
+pub(in crate::backend) const SCREENSHOT_DIRS: &[&str] = &["Screenshots", "ScreenShot", "PhotoAlbum"];
 const MOD_DIRS: &[&str] = &["Mods", "~mods", "LogicMods"];
 const WRITTEN_ATOMICALLY: &[&str] = &[INSTALL_RECORD_FILE, LOCAL_INDEX_FILE, GAME_CONFIG_FILE];
 const PART_SUFFIX: &str = ".part";
@@ -2164,6 +2165,7 @@ mod cleanup_tests {
                 && inside(USER_DIRS, "client/saved", true)
         );
         assert!(!inside(USER_DIRS, "game/persistentroot/_tmp1/a", false), "only whole folder names count");
+        assert!(guarded("photoalbum/20261201.png"), "Petit Planet keeps its photos in the game folder");
         assert!(guarded("game/~mods/a.pak") && guarded("steam_appid.txt") && !guarded("game/content/a.pak"));
         assert_eq!(
             (folder_of(r"Client\Content/./a.pak"), folder_of("a.pak")),

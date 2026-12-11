@@ -19,7 +19,7 @@ use peebify_ui::scene::{NodeId, Property, Scene};
 use peebify_ui::scroll::{self, Axis, Bar, ScrollLook};
 use peebify_ui::spring::{Driven, Motion};
 use peebify_ui::stage::Stage;
-use peebify_ui::text::Font;
+use peebify_ui::text::{Font, TextLook};
 use peebify_ui::window::{self, WindowId};
 use peebify_ui::{focus, input, Color, Rect};
 use windows_sys::Win32::Foundation::POINT;
@@ -139,7 +139,7 @@ pub fn refocus(cx: &mut Cx, node: NodeId) {
 
 // ------------ Collapse ------------
 // A body that grows to its own height on the flow spring and pours back on the pour spring, fading as it goes.
-// A closed body is hidden, so nothing inside it takes Tab.
+// A closed body is hidden, so nothing inside it takes Tab. Opening upwards, the body stays still on the bottom edge.
 
 pub struct Fold {
     pub clip: NodeId,
@@ -149,12 +149,14 @@ pub struct Fold {
     open: bool,
     moving: bool,
     collapse: Collapse,
+    upwards: bool,
 }
 
-// Returns the fold's style at the given height, hidden when not shown.
-fn fold_style(height: Dim, shown: bool) -> Style {
+// Returns the fold's style at the given height, hidden when not shown, its body kept on the bottom edge if upwards.
+fn fold_style(height: Dim, shown: bool, upwards: bool) -> Style {
     let display = if shown { Display::Flex } else { Display::None };
-    Style { display, direction: Direction::Column, size: (Dim::Auto, height), shrink: 0.0, ..flow() }
+    let justify = if upwards { Align::End } else { Align::Start };
+    Style { display, direction: Direction::Column, justify, size: (Dim::Auto, height), shrink: 0.0, ..flow() }
 }
 
 impl Fold {
@@ -162,7 +164,7 @@ impl Fold {
     pub fn plant(scene: &mut Scene, parent: NodeId) -> Fold {
         let clip = scene.add(parent, Content::Group);
         let body = scene.add(clip, Content::Group);
-        scene.set_style(clip, fold_style(Dim::Px(0.0), false));
+        scene.set_style(clip, fold_style(Dim::Px(0.0), false, false));
         scene.set_clip(clip, Clip::Rounded(Corners::default()));
         scene.set_style(body, Style { direction: Direction::Column, shrink: 0.0, ..flow() });
         scene.watch_size(body, true);
@@ -180,6 +182,7 @@ impl Fold {
             open: false,
             moving: false,
             collapse: COLLAPSE,
+            upwards: false,
         }
     }
 
@@ -193,6 +196,11 @@ impl Fold {
         self.collapse = collapse;
     }
 
+    // Makes the fold open upwards, its body staying on the bottom edge while the top edge moves.
+    pub fn set_upwards(&mut self, upwards: bool) {
+        self.upwards = upwards;
+    }
+
     // Opens or shuts the fold at once, with no motion.
     pub fn set_now(&mut self, cx: &mut Cx, open: bool) {
         self.run(cx, false);
@@ -200,8 +208,8 @@ impl Fold {
         self.height = Driven::new(if open { self.full.unwrap_or(0.0) } else { 0.0 });
         if let Some(scene) = cx.scene() {
             scene.set(self.body, Property::Opacity, if open { 1.0 } else { 0.0 });
-            let style = if open { fold_style(Dim::Auto, true) } else { fold_style(Dim::Px(0.0), false) };
-            scene.set_style(self.clip, style);
+            let height = if open { Dim::Auto } else { Dim::Px(0.0) };
+            scene.set_style(self.clip, fold_style(height, open, self.upwards));
         }
     }
 
@@ -219,7 +227,7 @@ impl Fold {
         let at = self.height.at(now).max(0.0);
         if let Some(scene) = cx.scene() {
             scene.animate(self.body, &[(Property::Opacity, opacity)], fade);
-            scene.set_style(self.clip, fold_style(Dim::Px(at), true));
+            scene.set_style(self.clip, fold_style(Dim::Px(at), true, self.upwards));
         }
         self.run(cx, true);
     }
@@ -248,9 +256,9 @@ impl Fold {
     fn step(&mut self, cx: &mut Cx, now: Instant) -> Option<bool> {
         let settled = self.height.settled(now) && (!self.open || self.full.is_some());
         let style = match (settled, self.open) {
-            (true, true) => fold_style(Dim::Auto, true),
-            (true, false) => fold_style(Dim::Px(0.0), false),
-            _ => fold_style(Dim::Px(self.height.at(now).max(0.0)), true),
+            (true, true) => fold_style(Dim::Auto, true, self.upwards),
+            (true, false) => fold_style(Dim::Px(0.0), false, self.upwards),
+            _ => fold_style(Dim::Px(self.height.at(now).max(0.0)), true, self.upwards),
         };
         if let Some(scene) = cx.scene() {
             scene.set_style(self.clip, style);
@@ -404,7 +412,8 @@ impl DropPanel {
     pub fn open(cx: &mut Cx, props: DropProps) -> Option<DropPanel> {
         let pane = open_pane(cx, props.spot, menu_panel(), props.anchor)?;
         let scene = cx.scene()?;
-        let fold = Fold::plant(scene, pane.inner);
+        let mut fold = Fold::plant(scene, pane.inner);
+        fold.set_upwards(matches!(props.spot.y, Along::Bottom(_)));
         let role = if props.role == PanelRole::Menu { Role::Menu } else { Role::Dialog };
         scene.set_access(pane.glass, Access::new(role, props.label.as_deref().unwrap_or_default()));
         let mut panel = DropPanel { layer: pane.layer, glass: pane.glass, fold, closing: false };
@@ -1199,6 +1208,86 @@ impl Hint {
     }
 }
 
+// ------------ One Line ------------
+// One line of text that ends in an ellipsis when it runs out of room, whose whole words show as a tip only while
+// they are cut. The tip can follow another node instead, such as the pressable row the line sits in.
+
+// Returns a one-line text look that ends in an ellipsis when it does not fit.
+pub fn one_line(text: &str, font: Font, color: Color) -> TextLook {
+    TextLook { trim: Trim::Ellipsis, wrap: None, ..label(text, font, color) }
+}
+
+// Tells whether a one-line text node is drawn narrower than its words need, so the ellipsis cuts them.
+pub fn is_cut(cx: &mut Cx, node: NodeId, look: &TextLook) -> bool {
+    let Some(shown) = cx.scene().and_then(|scene| scene.exact_bounds(node)) else {
+        return false;
+    };
+    let whole = TextLook { trim: Trim::None, wrap: None, ..look.clone() };
+    Stage::of(cx.ui).measure(&whole, 1.0).width > shown.w + 0.5
+}
+
+pub struct OneLine {
+    pub node: NodeId,
+    look: TextLook,
+    tip: Tip,
+}
+
+impl OneLine {
+    // Plants the line, which takes the pointer itself so its tip can show.
+    pub fn plant(cx: &mut Cx, parent: NodeId, look: TextLook) -> OneLine {
+        let Some(scene) = cx.scene() else {
+            return OneLine { node: parent, look, tip: Tip::new(parent, HintProps::default()) };
+        };
+        let node = scene.add(parent, Content::Text(look.clone()));
+        scene.set_style(node, Style { shrink: 1.0, min: (Dim::Px(0.0), Dim::Auto), ..flow() });
+        scene.set_input(node, Input { hit: Hit::Box, ..Input::default() });
+        OneLine { node, look, tip: Tip::new(node, HintProps::default()) }
+    }
+
+    // Shows the tip while the pointer is over another node, letting clicks on the line reach that node.
+    pub fn tip_over(&mut self, cx: &mut Cx, anchor: NodeId) {
+        if let Some(scene) = cx.scene() {
+            scene.set_input(self.node, Input { hit: Hit::None, ..Input::default() });
+        }
+        (self.tip.anchor, self.tip.focus) = (anchor, anchor);
+    }
+
+    // Draws new words or a new look, doing nothing when they are unchanged.
+    pub fn set(&mut self, cx: &mut Cx, look: TextLook) {
+        if look == self.look {
+            return;
+        }
+        if let Some(scene) = cx.scene() {
+            scene.set_content(self.node, Content::Text(look.clone()));
+        }
+        self.look = look;
+    }
+
+    // Shows the whole words as a tip on hover while they are cut, telling whether the event was its own.
+    pub fn event(&mut self, cx: &mut Cx, event: &Event) -> bool {
+        if let Event::Hover { node, on: true } = event {
+            if *node == self.tip.anchor {
+                let tip = is_cut(cx, self.node, &self.look).then(|| self.look.text.clone());
+                self.tip.set(cx, HintProps { tip, placement: Placement::Bottom, wrap: Some(WRAPPED) });
+            }
+        }
+        self.tip.event(cx, event)
+    }
+
+    // Hides the tip, for a line whose row fades out with it.
+    pub fn hide(&mut self, cx: &mut Cx) {
+        self.tip.hide(cx);
+    }
+
+    // Hides the tip and removes the line from the scene.
+    pub fn remove(mut self, cx: &mut Cx) {
+        self.tip.hide(cx);
+        if let Some(scene) = cx.scene() {
+            scene.remove(self.node);
+        }
+    }
+}
+
 // ------------ Icon Button ------------
 // A button showing an icon, its tooltip the label unless another tip is given, and its screen reader name the label
 // unless an aria label is. The caller picks its look: size, corners, fill and ink at rest and on hover, press scale.
@@ -1420,6 +1509,8 @@ struct Row {
     node: NodeId,
     highlight: NodeId,
     label: NodeId,
+    look: TextLook,
+    tip: Tip,
 }
 
 struct List {
@@ -1508,14 +1599,26 @@ impl Select {
         }
         if let Some(scene) = cx.scene() {
             self.dress(scene, props);
-            if reworded {
-                self.relist(scene);
-            }
+        }
+        if reworded {
+            self.relist(cx);
         }
     }
 
     // Handles an event and returns the newly picked value, if the user picked a different one.
     pub fn event(&mut self, cx: &mut Cx, event: &Event) -> Option<String> {
+        for row in self.list.iter_mut().flat_map(|list| list.rows.iter_mut()) {
+            if let Event::Hover { node, on: true } = event {
+                if *node == row.node {
+                    let tip = is_cut(cx, row.label, &row.look).then(|| row.look.text.clone());
+                    let middle = window::client(cx.ui, cx.window).w / 2.0;
+                    let right = cx.scene().and_then(|scene| scene.exact_bounds(*node)).is_some_and(|at| at.x > middle);
+                    let placement = if right { Placement::Left } else { Placement::Right };
+                    row.tip.set(cx, HintProps { tip, placement, wrap: Some(WRAPPED) });
+                }
+            }
+            row.tip.event(cx, event);
+        }
         if let Some(list) = self.list.as_mut() {
             let sized = matches!(event, Event::Sized { node, .. } if *node == list.fold.body);
             match list.fold.event(cx, event) {
@@ -1818,7 +1921,8 @@ impl Select {
         if !layout.flip_up {
             head = Some(plant_head(scene, pane.inner, layout.row_h));
         }
-        let fold = Fold::plant(scene, pane.inner);
+        let mut fold = Fold::plant(scene, pane.inner);
+        fold.set_upwards(layout.flip_up);
         let (head, head_highlight, head_label, chevron) =
             head.unwrap_or_else(|| plant_head(scene, pane.inner, layout.row_h));
         let scroll = scene.add(fold.body, Content::Scroll(LIST_SCROLL));
@@ -1892,6 +1996,9 @@ impl Select {
             return;
         };
         list.fold.stop(cx);
+        for row in &mut list.rows {
+            row.tip.hide(cx);
+        }
         if let Some(scene) = cx.scene() {
             layer::close_layer(scene, list.layer);
             let props = self.props.clone();
@@ -1900,8 +2007,14 @@ impl Select {
     }
 
     // Replants the open list's rows after the options or value changed, keeping the active row in range.
-    fn relist(&mut self, scene: &mut Scene) {
+    fn relist(&mut self, cx: &mut Cx) {
         let Some(list) = self.list.as_mut() else {
+            return;
+        };
+        for row in &mut list.rows {
+            row.tip.hide(cx);
+        }
+        let Some(scene) = cx.scene() else {
             return;
         };
         for row in list.rows.drain(..) {
@@ -1962,9 +2075,8 @@ fn plant_head(scene: &mut Scene, parent: NodeId, height: f32) -> (NodeId, NodeId
 // Plants one option row, with a check mark when it is the picked one.
 fn plant_row(scene: &mut Scene, parent: NodeId, text: &str, picked: bool) -> Row {
     let node = scene.add(parent, Content::Box(plate(white(0.0), None, 0.0)));
-    let mut look = label(text, super::sans(13.0, 400), ROW_INK.drawn(true));
-    look.trim = Trim::Ellipsis;
-    let label = scene.add(node, Content::Text(look));
+    let look = one_line(text, super::sans(13.0, 400), ROW_INK.drawn(true));
+    let label = scene.add(node, Content::Text(look.clone()));
     let style = Style {
         direction: Direction::Row,
         align: Align::Center,
@@ -1983,7 +2095,7 @@ fn plant_row(scene: &mut Scene, parent: NodeId, text: &str, picked: bool) -> Row
         scene.set_input(check, Input { hit: Hit::None, ..Input::default() });
     }
     let highlight = plant_highlight(scene, node, Edges { top: 1.0, right: 4.0, bottom: 1.0, left: 4.0 });
-    Row { node, highlight, label }
+    Row { node, highlight, label, look, tip: Tip::new(node, HintProps::default()) }
 }
 
 // ------------ Expand Up ------------
@@ -3549,8 +3661,9 @@ mod tests {
         assert_eq!(surface.border, Some(hairline(GLASS_BORDER)));
         assert_eq!(menu_panel().shadows, vec![SHADOW_2XL]);
         assert_eq!(menu_panel().blur, 20.0);
-        assert_eq!(fold_style(Dim::Px(0.0), false).display, Display::None);
-        assert_eq!(fold_style(Dim::Auto, true).size, (Dim::Auto, Dim::Auto));
+        assert_eq!(fold_style(Dim::Px(0.0), false, false).display, Display::None);
+        assert_eq!(fold_style(Dim::Auto, true, false).size, (Dim::Auto, Dim::Auto));
+        assert_eq!(fold_style(Dim::Px(40.0), true, true).justify, Align::End);
     }
 
     // ------------ Tooltip Tests ------------

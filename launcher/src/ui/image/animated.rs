@@ -1130,13 +1130,14 @@ mod tests {
     #[test]
     fn the_overall_budget_lets_older_spare_films_go_and_refuses_what_cannot_fit() {
         let films = [(100 * MIB, true, 5), (50 * MIB, true, 1), (10 * MIB, false, 0)];
-        assert_eq!(making_room(&films, 40 * MIB), Some(vec![1]));
-        assert_eq!(making_room(&films, 0), Some(Vec::new()));
-        assert_eq!(making_room(&films, 100 * MIB), Some(vec![1, 0]));
-        assert_eq!(making_room(&films, 151 * MIB), None);
-        assert_eq!(making_room(&[(150 * MIB, false, 0)], 20 * MIB), None);
-        assert_eq!(making_room(&[], 160 * MIB), Some(Vec::new()));
-        assert_eq!(making_room(&[], 160 * MIB + 1), None);
+        assert_eq!(making_room(&films, 40 * MIB, 160 * MIB), Some(vec![1]));
+        assert_eq!(making_room(&films, 0, 160 * MIB), Some(Vec::new()));
+        assert_eq!(making_room(&films, 100 * MIB, 160 * MIB), Some(vec![1, 0]));
+        assert_eq!(making_room(&films, 151 * MIB, 160 * MIB), None);
+        assert_eq!(making_room(&[(150 * MIB, false, 0)], 20 * MIB, 160 * MIB), None);
+        assert_eq!(making_room(&[], 160 * MIB, 160 * MIB), Some(Vec::new()));
+        assert_eq!(making_room(&[], 160 * MIB + 1, 160 * MIB), None);
+        assert_eq!(making_room(&films, 40 * MIB, 80 * MIB), Some(vec![1, 0]), "half the budget on shared memory");
     }
 
     #[test]

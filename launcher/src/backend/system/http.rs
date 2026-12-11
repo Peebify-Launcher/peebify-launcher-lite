@@ -26,6 +26,7 @@ pub fn builder() -> reqwest::ClientBuilder {
 }
 
 // Returns a fresh client builder with the system's own lookups, installing the TLS crypto provider the first time.
+#[allow(deprecated)]
 fn plain_builder() -> reqwest::ClientBuilder {
     static PROVIDER: std::sync::Once = std::sync::Once::new();
     PROVIDER.call_once(|| {
@@ -576,6 +577,12 @@ pub fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
         .ok()
 }
 
+// Returns a random wait from zero up to the given length, so launchers told the same news don't all ask at once.
+pub fn jitter(max: Duration) -> Duration {
+    let ms = max.as_millis().min(u128::from(u64::MAX - 1)) as u64;
+    Duration::from_millis((uuid::Uuid::new_v4().as_u128() % u128::from(ms + 1)) as u64)
+}
+
 // ------------ DNS Fallback ------------
 // Looks host names up through Windows first and, when that lookup fails, asks Cloudflare and then Quad9 over HTTPS by
 // their IP addresses, so no lookup is needed to reach them. Each answer is kept for its time to live.
@@ -767,6 +774,14 @@ fn skip_name(reply: &[u8], mut at: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_jitter_stays_within_its_length() {
+        assert_eq!(jitter(Duration::ZERO), Duration::ZERO);
+        for _ in 0..200 {
+            assert!(jitter(Duration::from_secs(30)) <= Duration::from_secs(30));
+        }
+    }
 
     // ------------ HTTP and Network Helpers Tests ------------
 

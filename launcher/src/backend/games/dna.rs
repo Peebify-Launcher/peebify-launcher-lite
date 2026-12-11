@@ -29,7 +29,7 @@ pub const VERSION_FILE: &str = "GameVersion.json";
 pub const PATCH_DIR: &str = "PeebifyPatch";
 pub const HPATCHZ: &str = "hpatchz.exe";
 
-// Returns the profile's CDN mirrors, or the server's override for them, without trailing slashes, keeping https ones.
+// Returns the profile's CDN mirrors without trailing slashes, keeping https ones.
 pub fn cdns(profile: &Value) -> Vec<String> {
     game_profiles::endpoint_list(profile, "dnaCdns")
         .into_iter()

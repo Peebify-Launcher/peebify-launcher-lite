@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 const TAG: &str = "build-installer";
 const PAYLOAD_SOURCE: &str = include_str!("../../installer/src/payload.rs");
 const FOOTER_LAYOUT_LEN: usize = 80;
+const XZ_ARGS: &[&str] = &["a", "-txz", "-mx=9", "-mf=BCJ", "-m0=LZMA2:fb=273:mc=10000", "-mmt=1", "-bso0", "-bsp0"];
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Format {
@@ -177,7 +178,7 @@ pub fn pack_installer(p: &Packing) {
     std::fs::write(&tar_file, tar(p.dir, &files).unwrap_or_else(|e| fail(e)))
         .unwrap_or_else(|e| fail(format!("could not write {} ({e})", tar_file.display())));
     let mut seven = Command::new(p.seven_zip);
-    seven.args(["a", "-txz", "-mx=9", "-mf=BCJ", "-mmt=1", "-bso0", "-bsp0"]).arg(&xz_file).arg(&tar_file);
+    seven.args(XZ_ARGS).arg(&xz_file).arg(&tar_file);
     crate::run(TAG, seven);
     let compressed = std::fs::read(&xz_file).unwrap_or_else(|e| fail(format!("could not read {} ({e})", xz_file.display())));
     let _ = std::fs::remove_dir_all(p.work);

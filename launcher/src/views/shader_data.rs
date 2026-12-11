@@ -9,7 +9,7 @@ use crate::views::ipc::{
     vocab, CloudState, CloudStatus, ShaderBackground, ShaderCache, ShaderCacheLimit, ShaderCacheMode, ShaderCoverage,
     ShaderFailureCode, ShaderFinishedItem, ShaderFinishedScan, ShaderGameStatus, ShaderJob, ShaderJobKind,
     ShaderOutcome, ShaderPhase, ShaderQueueItem, ShaderQueueSource, ShaderQueueState, ShaderReason, ShaderRecordBlock,
-    ShaderRecorderPhase, ShaderStatusCode, ShaderVendor, ShaderWaitingFor, ShaderWhy,
+    ShaderRecorderPhase, ShaderStatusCode, ShaderTraversalBlock, ShaderVendor, ShaderWaitingFor, ShaderWhy,
 };
 use crate::views::text::{fmt_bytes, fmt_number, percent_text, t, tv, Arg};
 
@@ -126,7 +126,15 @@ pub fn recorder_busy(game: &ShaderGameStatus) -> bool {
 pub fn shows_recording_card(game: &ShaderGameStatus) -> bool {
     game.recordable
         || game.recording_bytes > 0.0
-        || matches!(game.record_block, Some(ShaderRecordBlock::Gpu | ShaderRecordBlock::Blocked))
+        || matches!(
+            game.record_block,
+            Some(ShaderRecordBlock::Gpu | ShaderRecordBlock::Blocked | ShaderRecordBlock::Protected)
+        )
+}
+
+// Tells whether the game's row shows the traversal fix card: a Direct3D 12 game, also when the fix is blocked.
+pub fn shows_traversal_card(game: &ShaderGameStatus) -> bool {
+    game.traversal_block != Some(ShaderTraversalBlock::NotDx12)
 }
 
 // Tells whether a game can compile, with shaders on and the game enabled and supported.
@@ -577,6 +585,9 @@ fn reason_status(game: &ShaderGameStatus, master: bool, sharing: bool) -> Option
             ..ShaderRowStatus::told(ShaderTone::Idle, "shaders.status.notDirectX", "shaders.status.notDirectXDetail")
         },
         ShaderReason::NeedsRecording if master => needs_status(game, sharing),
+        ShaderReason::Gpu if game.api == "vulkan" => {
+            ShaderRowStatus::told(ShaderTone::Idle, "shaders.status.gpuVulkan", "shaders.status.gpuVulkanDetail")
+        }
         ShaderReason::Gpu => ShaderRowStatus::new(ShaderTone::Bad, "shaders.status.gpu"),
         ShaderReason::CacheOff => {
             ShaderRowStatus::told(ShaderTone::Warn, "shaders.status.cacheOff", "shaders.status.cacheOffDetail")
@@ -712,6 +723,7 @@ pub fn failure_key(code: Option<&str>) -> &'static str {
         Some(ShaderFailureCode::PlanTime) => "shaders.failure.planTime",
         Some(ShaderFailureCode::PlanMemory) => "shaders.failure.planMemory",
         Some(ShaderFailureCode::NothingToCompile) => "shaders.failure.nothingToCompile",
+        Some(ShaderFailureCode::NoCacheFile) => "shaders.failure.noCacheFile",
         Some(ShaderFailureCode::Other) | None => "shaders.failure.other",
     }
 }
@@ -1153,14 +1165,6 @@ pub fn cloud_line(cloud: &CloudStatus, now_ms: f64) -> CloudLine {
     }
 }
 
-// Tells whether the sharing state is trouble worth showing, such as offline, paused or an error.
-pub fn sharing_trouble(cloud: &CloudStatus) -> bool {
-    matches!(
-        cloud.state,
-        CloudState::Offline | CloudState::Error | CloudState::Paused | CloudState::Waiting | CloudState::Unavailable
-    )
-}
-
 // Tells whether the sharing line should offer Check now.
 pub fn offers_check_now(cloud: &CloudStatus) -> bool {
     matches!(cloud.state, CloudState::Offline | CloudState::Error | CloudState::Synced)
@@ -1317,6 +1321,44 @@ pub fn cache_slices(games: &[ShaderGameStatus], used_bytes: f64) -> Vec<CacheSli
     slices
 }
 
+// Adds up every game's part of Windows' shader cache.
+pub fn windows_bytes(games: &[ShaderGameStatus]) -> f64 {
+    games.iter().map(|game| game.windows_cache_bytes.unwrap_or(0.0)).sum()
+}
+
+// ------------ Pipelines And Sources ------------
+// How many pipelines the games that can compile have compiled and have left, and where a game's shaders come from.
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PipelineTotals {
+    pub compiled: f64,
+    pub pending: f64,
+}
+
+// Adds up the compiled and pending pipelines of every game that can compile.
+pub fn pipeline_totals(games: &[ShaderGameStatus], master: bool) -> PipelineTotals {
+    let mut totals = PipelineTotals::default();
+    for game in games.iter().filter(|game| can_compile(game, master)) {
+        totals.compiled += game.compiled.max(0.0);
+        totals.pending += game.pending;
+    }
+    totals
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ShaderSources {
+    pub files: f64,
+    pub recorded: f64,
+    pub shared: f64,
+    pub total: f64,
+}
+
+// Counts a game's shaders by where they came from: its files, its recording and other players.
+pub fn shader_sources(game: &ShaderGameStatus) -> ShaderSources {
+    let (files, recorded, shared) = (game.shaders.max(0.0), game.recorded.max(0.0), game.shared.max(0.0));
+    ShaderSources { files, recorded, shared, total: files + recorded + shared }
+}
+
 // ------------ Speed ------------
 // A compile's speed sampled at most every two seconds, the last thirty kept, and forgotten once its game leaves the
 // queue. Both return whether the history changed.
@@ -1455,6 +1497,43 @@ pub fn ordered_queue(queue: &ShaderQueueState, ids: &[String]) -> ShaderQueueSta
 // Tells whether two queue states are the same in every field.
 pub fn same_queue(a: &ShaderQueueState, b: &ShaderQueueState) -> bool {
     a == b
+}
+
+// Tells whether a compile in the queue has no plan yet, so the total time leaves it out.
+pub fn unplanned_in_queue(items: &[ShaderQueueItem]) -> bool {
+    items.iter().any(|item| compiles(item) && item.estimate_secs.is_none())
+}
+
+// ------------ Selection ------------
+// Picking several waiting games: Ctrl-click adds or drops one, Shift-click takes the range from the last one picked
+// (with Ctrl it adds the range), and a plain click lets go of them all.
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Selection {
+    pub selected: Vec<String>,
+    pub anchor: Option<String>,
+}
+
+// Works out the picked games after a click on one, kept in the list's order.
+pub fn next_selection(ids: &[String], now: &Selection, id: &str, ctrl: bool, shift: bool) -> Selection {
+    let in_order = |picked: &dyn Fn(&String) -> bool| ids.iter().filter(|x| picked(x)).cloned().collect();
+    if shift {
+        let from = now.anchor.clone().filter(|anchor| ids.contains(anchor)).unwrap_or_else(|| id.to_string());
+        let at = |x: &str| ids.iter().position(|y| y == x);
+        let (Some(a), Some(b)) = (at(&from), at(id)) else {
+            return now.clone();
+        };
+        let (low, high) = (a.min(b), a.max(b));
+        let range = &ids[low..=high];
+        let selected = in_order(&|x| range.contains(x) || (ctrl && now.selected.contains(x)));
+        return Selection { selected, anchor: Some(from) };
+    }
+    if ctrl {
+        let had = now.selected.iter().any(|x| x == id);
+        let selected = in_order(&|x| if x == id { !had } else { now.selected.contains(x) });
+        return Selection { selected, anchor: Some(id.to_string()) };
+    }
+    Selection::default()
 }
 
 // ------------ Running Compile ------------
@@ -1842,6 +1921,15 @@ mod tests {
     }
 
     #[test]
+    fn shows_the_traversal_card_for_direct3d_12_games_also_when_the_fix_is_blocked() {
+        let cut = |block| with(|g| g.traversal_block = block);
+        assert!(shows_traversal_card(&cut(None)));
+        assert!(shows_traversal_card(&cut(Some(ShaderTraversalBlock::Gpu))));
+        assert!(shows_traversal_card(&cut(Some(ShaderTraversalBlock::Blocked))));
+        assert!(!shows_traversal_card(&cut(Some(ShaderTraversalBlock::NotDx12))));
+    }
+
+    #[test]
     fn tells_an_amd_card_what_an_nvidia_card_is_told_about_a_game_without_a_recording() {
         let blocked = ShaderGameStatus { recordable: false, record_block: Some(ShaderRecordBlock::Blocked), ..needs() };
         let amd = on(&blocked, Vendor::Amd);
@@ -1974,6 +2062,8 @@ mod tests {
         let cannot = |reason| with(|g| (g.supported, g.reason) = (false, Some(reason)));
         assert_eq!(row(&cannot(Reason::NeedsRecording)).tone, Info);
         assert_eq!(row(&cannot(Reason::Gpu)), ShaderRowStatus::new(Bad, "shaders.status.gpu"));
+        let vulkan = row(&ShaderGameStatus { api: "vulkan".into(), ..cannot(Reason::Gpu) });
+        assert_eq!(brief(&vulkan), (Idle, "gpuVulkan", "gpuVulkanDetail", ""), "Vulkan waits for NVIDIA");
         let s = row(&ShaderGameStatus { api: "vulkan".into(), ..cannot(Reason::NotDirectX) });
         assert_eq!(brief(&s), (Idle, "notDirectX", "notDirectXDetail", ""));
         assert_eq!(s.vars, [("api", Arg::Text("Vulkan".into()))]);
@@ -2292,7 +2382,7 @@ mod tests {
 
     #[test]
     fn translates_every_failure_code_and_falls_back_for_an_unknown_or_old_one() {
-        assert_eq!(ShaderFailureCode::ALL.len(), 20);
+        assert_eq!(ShaderFailureCode::ALL.len(), 21);
         for code in ShaderFailureCode::ALL.iter().map(|code| code.as_str()) {
             let key = format!("shaders.failure.{code}");
             assert_eq!(
@@ -2948,18 +3038,6 @@ mod cache_tests {
     }
 
     #[test]
-    fn shows_sharing_only_when_it_is_in_trouble() {
-        let trouble =
-            [CloudState::Offline, CloudState::Error, CloudState::Paused, CloudState::Waiting, CloudState::Unavailable];
-        for state in trouble {
-            assert!(sharing_trouble(&cloud(state)), "{state:?}");
-        }
-        for state in [CloudState::Synced, CloudState::Checking, CloudState::Off] {
-            assert!(!sharing_trouble(&cloud(state)), "{state:?}");
-        }
-    }
-
-    #[test]
     fn stays_calm_offline_with_the_shaders_still_in_use_and_when_it_checks_again() {
         let offline = retry(CloudState::Offline, Some(NOW + 5.0 * MIN));
         assert_eq!(cloud_line(&offline, NOW).tone, ShaderTone::Idle);
@@ -3218,5 +3296,45 @@ mod queue_tests {
             (starting.stage.clone(), starting.text.clone(), starting.counted, starting.percent),
             (t("shaders.queue.starting"), t("shaders.queue.starting"), false, 0.0)
         );
+    }
+
+    // ------------ Selection And Totals ------------
+
+    #[test]
+    fn ctrl_toggles_one_game_shift_takes_a_range_and_a_plain_click_lets_go() {
+        let list = strings(&["a", "b", "c", "d", "e"]);
+        let none = Selection::default();
+        let one = next_selection(&list, &none, "b", true, false);
+        assert_eq!((one.selected.clone(), one.anchor.clone()), (strings(&["b"]), Some("b".to_string())));
+        let two = next_selection(&list, &one, "d", true, false);
+        assert_eq!(two.selected, strings(&["b", "d"]), "kept in the list's order");
+        assert_eq!(next_selection(&list, &two, "b", true, false).selected, strings(&["d"]));
+        let range = next_selection(&list, &one, "d", false, true);
+        assert_eq!((range.selected.clone(), range.anchor.clone()), (strings(&["b", "c", "d"]), Some("b".into())));
+        let back = next_selection(&list, &range, "a", false, true);
+        assert_eq!(back.selected, strings(&["a", "b"]), "the range runs from the same anchor");
+        let joined = next_selection(&list, &Selection { anchor: Some("e".into()), ..two }, "e", true, true);
+        assert_eq!(joined.selected, strings(&["b", "d", "e"]), "Ctrl and Shift add the range");
+        let fresh = next_selection(&list, &none, "c", false, true);
+        assert_eq!(fresh.selected, strings(&["c"]), "with no anchor the range starts at the click");
+        assert_eq!(next_selection(&list, &range, "c", false, false), Selection::default());
+    }
+
+    #[test]
+    fn totals_count_only_games_that_can_compile_and_sources_add_up() {
+        let ready = ShaderGameStatus { compiled: 30.0, pending: 10.0, status: ShaderStatusCode::Ready, ..game() };
+        let off = ShaderGameStatus { enabled: false, compiled: 99.0, pending: 99.0, ..game() };
+        assert_eq!(pipeline_totals(&[ready.clone(), off], true), PipelineTotals { compiled: 30.0, pending: 10.0 });
+        assert_eq!(pipeline_totals(&[ready], false), PipelineTotals::default());
+        let windows = ShaderGameStatus { windows_cache_bytes: Some(5.0), ..game() };
+        assert_eq!(windows_bytes(&[windows.clone(), game(), windows]), 10.0);
+        let mixed = ShaderGameStatus { shaders: 100.0, recorded: 20.0, shared: -3.0, ..game() };
+        let sources = shader_sources(&mixed);
+        assert_eq!((sources.files, sources.recorded, sources.shared, sources.total), (100.0, 20.0, 0.0, 120.0));
+        let planned = ShaderQueueItem { estimate_secs: Some(60.0), ..item("a") };
+        assert!(!unplanned_in_queue(&[planned.clone()]));
+        assert!(unplanned_in_queue(&[planned, item("b")]));
+        let scan = ShaderQueueItem { kind: ShaderJobKind::Scan, ..item("c") };
+        assert!(!unplanned_in_queue(&[scan]), "a scan alone builds no plan");
     }
 }

@@ -5,6 +5,8 @@
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::collections::HashMap;
 use std::io::Write;
+use std::path::Path;
+use std::sync::Arc;
 
 use peebify_helpers::common::{json_escape, wide};
 use peebify_helpers::shaders;
@@ -25,8 +27,8 @@ use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
 use windows_sys::Win32::System::Memory::{VirtualProtect, PAGE_READWRITE};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
-use super::supervise::{self, Run, Signal};
-use super::{d3d11, d3d12};
+use super::supervise::{self, Keeper, Run, Signal};
+use super::{d3d11, d3d12, vulkan};
 
 // ------------ Agility SDK Exports ------------
 // The two data exports the system d3d12.dll reads to load a staged runtime from .\D3D12\: the version starts at 0 (the
@@ -170,36 +172,33 @@ fn pick_adapter(luid: Option<u64>, ids: Option<(u32, u32, u32)>) -> Result<(IDXG
 pub enum Backend {
     D11(d3d11::Replayer),
     D12(d3d12::Replayer),
+    Vk(vulkan::Replayer),
 }
 
 impl Backend {
-    // Creates the Direct3D 11 or 12 replayer for the adapter.
-    pub fn new(
-        direct3d12: bool,
-        adapter: &IDXGIAdapter1,
-        below_normal: bool,
-        ags: Option<&'static d3d12::Ags>,
-    ) -> Result<Backend, String> {
-        if direct3d12 {
-            d3d12::Replayer::new(adapter, below_normal, ags).map(Backend::D12)
-        } else {
-            d3d11::Replayer::new(adapter, below_normal).map(Backend::D11)
+    // Creates the run's replayer: on its Vulkan device, or Direct3D 12's or 11's for the adapter.
+    pub fn new(run: &Run) -> Result<Backend, String> {
+        match (&run.vulkan, run.pipelines) {
+            (Some(context), _) => Ok(Backend::Vk(vulkan::Replayer::new(Arc::clone(context), run.below_normal))),
+            (None, true) => d3d12::Replayer::new(&run.adapter, run.below_normal, run.ags).map(Backend::D12),
+            (None, false) => d3d11::Replayer::new(&run.adapter, run.below_normal).map(Backend::D11),
         }
     }
 
-    // Replays one pack item on the Direct3D 11 or 12 replayer.
+    // Replays one pack item on the run's replayer.
     pub fn replay(&mut self, item: &Record, blobs: &HashMap<Key, &[u8]>) -> Replay {
         match self {
             Backend::D11(r) => r.replay(item, blobs),
             Backend::D12(r) => r.replay(item, blobs),
+            Backend::Vk(r) => r.replay(item, blobs),
         }
     }
 
-    // Waits for Direct3D 11 to confirm its compiles, returning a failure code, with nothing for Direct3D 12.
+    // Waits for Direct3D 11 to confirm its compiles, returning a failure code, with nothing for the others.
     pub fn confirm(&mut self, abandoned: &dyn Fn() -> bool) -> Option<u32> {
         match self {
             Backend::D11(r) => r.confirm(abandoned),
-            Backend::D12(_) => None,
+            Backend::D12(_) | Backend::Vk(_) => None,
         }
     }
 
@@ -208,6 +207,7 @@ impl Backend {
         match self {
             Backend::D11(r) => r.lost(),
             Backend::D12(r) => r.lost(),
+            Backend::Vk(r) => r.lost(),
         }
     }
 }
@@ -308,6 +308,36 @@ fn last_commit(keeper: &d3d12::Replayer, total: usize, stop: &[Signal], parent: 
     }
 }
 
+// ------------ Saving Unity's Cache File ------------
+// A Vulkan run saves its pipeline cache as Unity's own cache file while it compiles and once more at the end. A save
+// that fails at the end leaves the run counting as before.
+
+// Saves the pipeline cache once more at the end, telling whether it was written.
+fn last_save(context: &vulkan::Context, path: &Path, total: usize) -> bool {
+    match context.save(path) {
+        Ok(()) => {
+            emit(&format!(r#"{{"event":"written","at":{total}}}"#));
+            true
+        }
+        Err(why) => {
+            note(&format!("the pipeline cache couldn't be saved at the end: {why}"));
+            false
+        }
+    }
+}
+
+// Makes the Vulkan device the run compiles on, on the graphics card the adapter is.
+fn vulkan_context(
+    adapter: &IDXGIAdapter1,
+    items: &[Record],
+    blobs: &HashMap<Key, &[u8]>,
+    seeds: &[std::path::PathBuf],
+) -> Result<vulkan::Context, Fail> {
+    let desc = unsafe { adapter.GetDesc1() }.map_err(|e| Fail::Message(format!("DXGI can't describe the GPU: {e}")))?;
+    let luid = shaders::luid(desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart);
+    vulkan::Context::for_run(luid, items, blobs, seeds).map_err(Fail::Message)
+}
+
 // Reads the options and pack, compiles every item on the workers and tells whether the cache was saved.
 fn warm() -> Result<bool, Fail> {
     let logical = std::thread::available_parallelism().map_or(2, |n| n.get());
@@ -349,6 +379,11 @@ fn warm() -> Result<bool, Fail> {
         .unwrap_or_default();
     let direct3d12 =
         items.iter().any(|i| matches!(i, Record::Graphics12(_) | Record::Compute12(_) | Record::State12(_)));
+    let vulkan = items.iter().any(|i| matches!(i, Record::VkGraphics(_) | Record::VkCompute(_)));
+    let context = match vulkan {
+        true => Some(Arc::new(vulkan_context(&adapter, &items, &blobs, &options.pso_seeds)?)),
+        false => None,
+    };
     let no_flush = direct3d12
         && options.no_flush
         && hold_flushes()
@@ -372,10 +407,22 @@ fn warm() -> Result<bool, Fail> {
             None
         }
     });
-    let workers = supervise::workers(direct3d12, options.threads, total);
+    let workers = supervise::workers(direct3d12 || vulkan, options.threads, total);
     let states = StatesFile::create(&options.states, std::process::id(), total).map_err(Fail::Message)?;
     let keeper = (direct3d12 && amd && total > 0).then(|| keeper(&adapter, ags)).flatten();
+    let saving = context.as_ref().filter(|context| context.saves() && total > 0).zip(options.pso_out.as_deref());
+    let kept = match (&keeper, saving) {
+        (Some(keeper), _) => Some(Keeper::Commit(keeper.device().clone())),
+        (None, Some((context, path))) => Some(Keeper::Save(Arc::clone(context), path.to_path_buf())),
+        (None, None) => None,
+    };
+    let marking = kept.is_some();
     let registered = ags.map(|ags| format!(r#","ags":"{}""#, json_escape(ags.app()))).unwrap_or_default();
+    let runtime = match (vulkan, direct3d12) {
+        (true, _) => "vulkan",
+        (false, true) => "d3d12",
+        (false, false) => "d3d11",
+    };
     emit(&format!(
         concat!(
             r#"{{"event":"start","total":{},"adapter":"{}","exe":"{}","workers":{},"threads":{},"#,
@@ -386,9 +433,9 @@ fn warm() -> Result<bool, Fail> {
         json_escape(&exe),
         workers,
         options.threads,
-        if direct3d12 { "d3d12" } else { "d3d11" },
+        runtime,
         options.sdk_version,
-        keeper.is_some(),
+        marking,
         registered
     ));
 
@@ -399,7 +446,8 @@ fn warm() -> Result<bool, Fail> {
         items,
         blobs,
         adapter,
-        direct3d12,
+        pipelines: direct3d12 || vulkan,
+        vulkan: context.clone(),
         workers,
         eased: options.eased,
         memory_mb: options.memory_mb,
@@ -409,7 +457,7 @@ fn warm() -> Result<bool, Fail> {
         ags,
         hung_ms: options.hung_ms,
     };
-    let outcome = supervise::run(run, &stop, keeper.as_ref().map(|keeper| keeper.device().clone()));
+    let outcome = supervise::run(run, &stop, kept);
     flush_again();
     let finish = |keeper: Option<d3d12::Replayer>| {
         drop(keeper);
@@ -447,11 +495,15 @@ fn warm() -> Result<bool, Fail> {
         outcome.budget_mb,
         outcome.allowed,
         no_flush,
-        keeper.is_some(),
+        marking,
         top.join(","),
         first.join(",")
     ));
-    let saved = keeper.as_ref().is_none_or(|keeper| last_commit(keeper, total, &stop[..events], &stop[events..]));
+    let saved = match (&keeper, saving) {
+        (Some(keeper), _) => last_commit(keeper, total, &stop[..events], &stop[events..]),
+        (None, Some((context, path))) => last_save(context, path, total),
+        (None, None) => true,
+    };
     finish(keeper);
     Ok(saved)
 }

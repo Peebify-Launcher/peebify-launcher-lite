@@ -13,7 +13,9 @@ use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 
-use crate::backend::downloads::engine::JobKind;
+use peebify_transfer::Sealed;
+
+use crate::backend::downloads::engine::{JobCore, JobKind};
 use crate::backend::downloads::install::{merge_parts, offline_or, Preview};
 use crate::backend::downloads::manifest::{
     Base, Cx, Delta, Entry, Hash, Manifest, Patch, Policy, Publisher, Segment, Source,
@@ -33,6 +35,7 @@ const CONTAINER_HEADER_LEN: usize = 16;
 const CRYPTO_IV: &[u8; 16] = b"PatcherSDK000000";
 const BASE_TAG: &str = "baseTag";
 const LAUNCHER_DIR: &str = "NTEGlobal";
+const PATCHER_RECORD: &str = "UserData/Patcher/PatcherSDK";
 const MAX_LIST_BYTES: u64 = 64 * 1024 * 1024;
 
 const MAX_BRANCH_HOPS: usize = 3;
@@ -55,7 +58,7 @@ pub fn tag_language(tag: &str) -> Option<&'static str> {
     }
 }
 
-// Returns the profile's resource root URLs, or the server's override for them, without trailing slashes.
+// Returns the profile's resource root URLs without trailing slashes.
 fn res_roots(profile: &Value) -> Vec<String> {
     trimmed_urls(game_profiles::endpoint_list(profile, "nteResUrls"))
 }
@@ -70,12 +73,12 @@ fn bases_of(roots: &[String], branch: &str) -> Vec<String> {
     roots.iter().map(|root| format!("{root}/{branch}")).collect()
 }
 
-// Returns the profile's feed branch, or the server's override for it, defaulting to publish_PC.
+// Returns the profile's feed branch, defaulting to publish_PC.
 fn branch(profile: &Value) -> String {
     game_profiles::endpoint(profile, "nteBranch").unwrap_or_else(|| "publish_PC".to_string())
 }
 
-// Returns the profile's app id, or the server's override for it, defaulting to the global one.
+// Returns the profile's app id, defaulting to the global one.
 fn app_id(profile: &Value) -> String {
     game_profiles::endpoint(profile, "nteAppId").unwrap_or_else(|| "3000001".to_string())
 }
@@ -548,7 +551,7 @@ fn tags(xml: &str) -> Vec<(&str, &str, bool, bool)> {
 // The global game also needs a few launcher runtime files published on a separate feed (Version.ini plus a manifest).
 // Each is a zip of one file, installed with the game; an entry that names no such feed installs the game alone.
 
-// Returns the profile's launcher feed URLs, or the server's override for them, without trailing slashes.
+// Returns the profile's launcher feed URLs without trailing slashes.
 fn launcher_bases(profile: &Value) -> Vec<String> {
     trimmed_urls(game_profiles::endpoint_list(profile, "nteLauncherUrls"))
 }
@@ -689,6 +692,36 @@ async fn installed_groups(dir: &Path) -> Option<Vec<String>> {
     (!groups.is_empty()).then_some(groups)
 }
 
+// Deletes the official launcher's own record of the installed files, returning how many were found.
+fn forget_patcher_record(dir: &Path) -> usize {
+    let Ok(children) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut forgotten = 0;
+    for child in children.flatten() {
+        let record = child.path().join(PATCHER_RECORD);
+        if !record.is_dir() {
+            continue;
+        }
+        forgotten += 1;
+        match std::fs::remove_dir_all(&record) {
+            Ok(()) => log::info!("nte: removed {} so the official launcher checks the files again", record.display()),
+            Err(e) => log::warn!("nte: could not remove {} ({e}); the official launcher may delete files", record.display()),
+        }
+    }
+    forgotten
+}
+
+// Returns the resource version the official launcher's file record names, if it has one.
+fn patcher_record_version(dir: &Path) -> Option<String> {
+    std::fs::read_dir(dir).ok()?.flatten().find_map(|child| {
+        let config = std::fs::read_to_string(child.path().join(PATCHER_RECORD).join("config.xml")).ok()?;
+        let start = config.find("<ResVersion>")? + "<ResVersion>".len();
+        let end = start + config[start..].find("</ResVersion>")?;
+        Some(config[start..end].trim().to_string())
+    })
+}
+
 pub struct Nte;
 
 impl Publisher for Nte {
@@ -730,6 +763,34 @@ impl Publisher for Nte {
     // Always wants the latest version and keeps install records.
     fn policy(&self, _dir: &Path) -> Policy {
         Policy { latest: true, records: true, ..Policy::default() }
+    }
+
+    // Writes the version file, then drops the official launcher's file record so it checks the new files itself.
+    fn after_seal<'a>(
+        &'a self,
+        _job: &'a Arc<JobCore>,
+        dir: &'a Path,
+        manifest: &'a Manifest,
+        sealed: &'a Sealed,
+    ) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async move {
+            validator::update_game_config_file(sealed, dir, &manifest.version)?;
+            // NetEase's patcher deletes, unread, any file whose recorded version differs from the feed.
+            let dir = dir.to_path_buf();
+            let _ = host::spawn_blocking(move || forget_patcher_record(&dir)).await;
+            Ok(true)
+        })
+    }
+
+    // Drops the official launcher's file record when it names another version than the one installed.
+    fn before_launch(&self, _profile: &Value, root: &Path) {
+        let (Some(recorded), Some(installed)) = (patcher_record_version(root), self.installed_version(root)) else {
+            return;
+        };
+        if recorded != installed {
+            log::info!("nte: the official launcher's record says {recorded} but {installed} is installed");
+            forget_patcher_record(root);
+        }
     }
 }
 
@@ -1338,5 +1399,41 @@ mod nte_tests {
         assert_eq!(fetch_launcher(china).await, Ok(Vec::new()));
         assert_eq!(app_id(china), "1289");
         assert_eq!(&crypto_key(china)[..13], b"1289@Patcher0");
+    }
+
+    #[test]
+    fn only_the_official_launchers_file_record_is_forgotten() {
+        let dir = crate::backend::system::fs_util::TempDir::new("nte-patcher-record");
+        dir.write("NTEGlobal/UserData/Patcher/PatcherSDK/config.xml", b"<config/>");
+        dir.write("NTEGlobal/UserData/Patcher/PatcherSDK/tmp/client.xml", b"x");
+        dir.write("NTEGlobal/UserData/Config/Config.ini", b"x");
+        dir.write("NTEGlobal/UserData/Log/Patcher/log/PC_150.log", b"x");
+        dir.write("Client/WindowsNoEditor/HT/Binaries/Win64/HTGame.exe", b"x");
+        assert_eq!(forget_patcher_record(dir.path()), 1);
+        let root = dir.path();
+        assert!(!root.join("NTEGlobal/UserData/Patcher/PatcherSDK").exists());
+        assert!(root.join("NTEGlobal/UserData/Patcher").is_dir());
+        assert!(root.join("NTEGlobal/UserData/Config/Config.ini").is_file());
+        assert!(root.join("NTEGlobal/UserData/Log/Patcher/log/PC_150.log").is_file());
+        assert!(root.join("Client/WindowsNoEditor/HT/Binaries/Win64/HTGame.exe").is_file());
+        assert_eq!(forget_patcher_record(dir.path()), 0);
+        assert_eq!(forget_patcher_record(&root.join("missing")), 0);
+    }
+
+    #[test]
+    fn a_launch_forgets_only_a_record_of_another_version() {
+        let dir = crate::backend::system::fs_util::TempDir::new("nte-stale-record");
+        let config = "NTEGlobal/UserData/Patcher/PatcherSDK/config.xml";
+        dir.write("launcherDownloadConfig.json", br#"{ "version": "1.5.8" }"#);
+        dir.write(config, b"<config>\n    <ResVersion>1.5.8</ResVersion>\n</config>");
+        assert_eq!(patcher_record_version(dir.path()).as_deref(), Some("1.5.8"));
+        Nte.before_launch(&Value::Null, dir.path());
+        assert!(dir.path().join(config).is_file());
+
+        dir.write(config, b"<config>\n    <ResVersion>1.5.5</ResVersion>\n</config>");
+        Nte.before_launch(&Value::Null, dir.path());
+        assert!(!dir.path().join("NTEGlobal/UserData/Patcher/PatcherSDK").exists());
+        assert_eq!(patcher_record_version(dir.path()), None);
+        Nte.before_launch(&Value::Null, dir.path());
     }
 }

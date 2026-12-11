@@ -362,10 +362,13 @@ fn perform_update(
             registered.as_deref().map(|p| p.display().to_string()).unwrap_or_default()
         );
     }
+    let on_trial = UpdateTrial::begin(dir, &from_version, &payload.manifest.version);
     let _ = std::fs::remove_file(&marker_path);
 
     plan.report(sink, Step::Finish, 0.3);
-    let _ = std::fs::remove_dir_all(&backup);
+    if !on_trial {
+        let _ = std::fs::remove_dir_all(&backup);
+    }
     plan.report(sink, Step::Finish, 0.8);
     let _ = std::fs::remove_dir_all(&staged);
     install::remove_webview_profile();
@@ -411,7 +414,11 @@ fn prepare_update(
         restore_backup(dir, backup)?;
         let _ = std::fs::remove_file(marker_path);
     }
+    let _ = std::fs::remove_file(dir.join(consts::UPDATE_TRIAL_NAME));
     let _ = std::fs::remove_dir_all(backup);
+    if backup.exists() {
+        return Err(format!("could not clear the old backup in {}", backup.display()).into());
+    }
 
     let files = match prestaged_files(payload, staged) {
         Some(files) => {
@@ -563,6 +570,162 @@ fn should_register(has_manifest: bool, registered: Option<&Path>, dir: &Path) ->
     has_manifest || registered.is_none_or(|r| paths::same_path(r, dir))
 }
 
+// ------------ Rolling Back A Failing Update ------------
+// Setup keeps .backup after an update until the new launcher has run cleanly. When it keeps failing to start, the
+// launcher runs a copy of setup with --recover --failed-update, which puts the old version back and reopens it.
+
+const AFTER_RECOVERY_FLAG: &str = "--after-recovery";
+const RECOVER_INSTANCE_WAIT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateTrial {
+    from: String,
+    to: String,
+    starts: u32,
+    #[serde(default)]
+    healthy: bool,
+}
+
+impl UpdateTrial {
+    // Reads the trial record from the install folder, or nothing when it is missing or unreadable.
+    fn load(dir: &Path) -> Option<Self> {
+        let bytes = std::fs::read(dir.join(consts::UPDATE_TRIAL_NAME)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    // Tells whether this trial can be rolled back: not healthy, still installed, and a whole backup of the old version.
+    fn can_roll_back(&self, dir: &Path) -> bool {
+        let backup = dir.join(consts::BACKUP_DIR_NAME);
+        let version_in = |folder: &Path| InstallManifest::load(folder).ok().map(|m| m.version);
+        !self.healthy
+            && version_in(dir).as_deref() == Some(self.to.as_str())
+            && backup.join(consts::MAIN_BINARY).is_file()
+            && version_in(&backup).as_deref() == Some(self.from.as_str())
+    }
+
+    // Puts a fresh update on trial so .backup stays until the new launcher marks itself healthy, telling whether it is.
+    fn begin(dir: &Path, from: &str, to: &str) -> bool {
+        let trial = Self { from: from.to_string(), to: to.to_string(), starts: 0, healthy: false };
+        let written = serde_json::to_vec(&trial)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| std::fs::write(dir.join(consts::UPDATE_TRIAL_NAME), bytes).map_err(|e| e.to_string()));
+        match written {
+            Ok(()) => {
+                ilog!("update: v{to} is on trial, the previous version stays in .backup until it starts cleanly");
+                true
+            }
+            Err(e) => {
+                ilog!("update: could not put v{to} on trial ({e}), dropping the backup");
+                false
+            }
+        }
+    }
+}
+
+// Rolls back a version that kept failing to start and marks it failed, returning OK, or FAILED keeping the state file.
+fn roll_back_failed_update(dir: &Path) -> i32 {
+    let trial_path = dir.join(consts::UPDATE_TRIAL_NAME);
+    let backup = dir.join(consts::BACKUP_DIR_NAME);
+    let Some(trial) = UpdateTrial::load(dir) else {
+        ilog!("recover: no update on trial, nothing to roll back");
+        return exit::OK;
+    };
+    if !trial.can_roll_back(dir) {
+        ilog!("recover: v{} is healthy, no longer installed or has no whole backup, dropping its trial", trial.to);
+        let _ = std::fs::remove_file(&trial_path);
+        return exit::OK;
+    }
+    consts::mark_update_failed(&trial.to);
+    let marker_path = dir.join(consts::UPDATE_STATE_NAME);
+    if let Err(e) = std::fs::write(&marker_path, b"{}") {
+        ilog!("recover: could not write the update state file ({e}), not rolling back");
+        return exit::FAILED;
+    }
+    let new_manifest = InstallManifest::load(dir).ok();
+    let installed: Vec<PathBuf> = replaceable_names(new_manifest.as_ref(), &[])
+        .into_iter()
+        .map(|name| dir.join(name))
+        .filter(|path| path.exists())
+        .collect();
+    if let Err(e) = roll_back_swap(dir, &backup, &installed) {
+        ilog!("recover: rolling back v{} failed ({e}), the state file stays for the next update", trial.to);
+        return exit::FAILED;
+    }
+    let _ = std::fs::remove_file(&marker_path);
+    let _ = std::fs::remove_file(&trial_path);
+    let restored = InstallManifest::load(dir).map(|m| m.version).unwrap_or_else(|_| trial.from.clone());
+    if win::registered_install_location().is_some_and(|registered| paths::same_path(&registered, dir)) {
+        win::set_uninstall_version(&restored);
+    }
+    ilog!("recover: v{} kept failing to start, v{restored} is back and v{} is marked failed", trial.to, trial.to);
+    exit::OK
+}
+
+// Tells whether a helper still runs or a hook DLL is still loaded from the install.
+fn install_in_use(dir: &Path) -> bool {
+    let helper_running = consts::helper_names().any(|name| !win::pids_by_exe_name_under(name, dir).is_empty());
+    let hook_loaded = [dir.to_path_buf(), dir.join(consts::BACKUP_DIR_NAME)].iter().any(|root| {
+        consts::HOOK_DLLS.iter().any(|name| win::file_in_use(&root.join(consts::RESOURCES_DIR_NAME).join(name)))
+    });
+    helper_running || hook_loaded
+}
+
+// Deletes this setup copy after it exits when it runs from a temp run folder.
+fn clean_up_recover_run_dir() {
+    let exe = std::env::current_exe().ok();
+    let in_run_dir = exe.as_deref().and_then(Path::parent).is_some_and(install::is_run_dir);
+    if in_run_dir {
+        install::schedule_self_delete();
+    }
+}
+
+// Rolls back a version that kept failing to start when nothing is in the way, then reopens the launcher.
+pub fn recover_main(args: &[String]) -> i32 {
+    let Some(dir) = value_of(args, "install-dir").map(PathBuf::from).or_else(win::registered_install_location) else {
+        ilog!("recover: no install folder");
+        clean_up_recover_run_dir();
+        return exit::BAD_USAGE;
+    };
+    if let Some(pid) = value_of(args, "pid").and_then(|v| v.parse::<u32>().ok()) {
+        win::wait_for_pid_exit(pid, Duration::from_secs(20));
+    }
+    let instance = win::claim_single_instance().or_else(|| {
+        ilog!("recover: another setup is running, waiting briefly");
+        wait_for_single_instance(RECOVER_INSTANCE_WAIT)
+    });
+    let launcher_running = !win::pids_by_exe_name_under(consts::MAIN_BINARY, &dir).is_empty();
+    let hard_refusal =
+        matches!(paths::validate_install_dir(&dir), Err(paths::Refusal::NotSpecific | paths::Refusal::SystemOwned));
+    let code = if launcher_running {
+        ilog!("recover: the launcher is running again, leaving {} alone", dir.display());
+        exit::OK
+    } else if instance.is_none() {
+        ilog!("recover: another setup is still running, not rolling back");
+        exit::ALREADY_RUNNING
+    } else if hard_refusal {
+        ilog!("recover: {} is not a folder setup may change, not rolling back", dir.display());
+        exit::FAILED
+    } else if install_in_use(&dir) {
+        ilog!("recover: a Peebify helper or hook is still in use in {}, not rolling back", dir.display());
+        exit::FAILED
+    } else if flag(args, "failed-update") {
+        roll_back_failed_update(&dir)
+    } else {
+        ilog!("recover: nothing to roll back without --failed-update");
+        exit::BAD_USAGE
+    };
+    drop(instance);
+    if !launcher_running {
+        ilog!("recover: reopening the launcher from {}", dir.display());
+        if let Err(e) = win::spawn_detached(&dir.join(consts::MAIN_BINARY), &[AFTER_RECOVERY_FLAG], Some(&dir)) {
+            ilog!("recover: relaunch failed: {e}");
+        }
+    }
+    clean_up_recover_run_dir();
+    code
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -651,5 +814,65 @@ mod tests {
         assert!(should_register(false, None, dir));
         assert!(should_register(false, Some(Path::new(r"d:\portable\peebify\")), dir));
         assert!(!should_register(false, Some(other), dir));
+    }
+
+    #[test]
+    fn a_failing_update_on_trial_is_rolled_back_to_the_backup() {
+        let dir = std::env::temp_dir().join(format!("peebify-lite-trial-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let backup = dir.join(consts::BACKUP_DIR_NAME);
+        std::fs::create_dir_all(&backup).unwrap();
+        let manifest = |version: &str, files: &[&str]| InstallManifest {
+            version: version.into(),
+            main_binary: consts::MAIN_BINARY.into(),
+            installed_at: String::new(),
+            desktop_shortcut: false,
+            created_dir: true,
+            files: files.iter().map(|f| f.to_string()).collect(),
+        };
+        manifest("0.0.1-trial-old", &[consts::MAIN_BINARY]).save(&backup).unwrap();
+        std::fs::write(backup.join(consts::MAIN_BINARY), b"old").unwrap();
+        manifest("0.0.2-trial-new", &[consts::MAIN_BINARY, "extra/new.dll"]).save(&dir).unwrap();
+        std::fs::write(dir.join(consts::MAIN_BINARY), b"new").unwrap();
+        std::fs::create_dir_all(dir.join("extra")).unwrap();
+        std::fs::write(dir.join("extra").join("new.dll"), b"new").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"mine").unwrap();
+
+        assert!(UpdateTrial::begin(&dir, "0.0.1-trial-old", "0.0.2-trial-new"));
+        assert_eq!(roll_back_failed_update(&dir), exit::OK);
+
+        assert_eq!(std::fs::read(dir.join(consts::MAIN_BINARY)).unwrap(), b"old");
+        assert_eq!(InstallManifest::load(&dir).unwrap().version, "0.0.1-trial-old");
+        assert!(!dir.join("extra").exists());
+        assert!(dir.join("notes.txt").exists());
+        assert!(!backup.exists());
+        assert!(!dir.join(consts::UPDATE_TRIAL_NAME).exists());
+        assert!(!dir.join(consts::UPDATE_STATE_NAME).exists());
+        assert_eq!(roll_back_failed_update(&dir), exit::OK, "nothing left on trial");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_trial_without_a_whole_backup_is_dropped_without_a_rollback() {
+        let dir = std::env::temp_dir().join(format!("peebify-lite-trial-stale-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(consts::BACKUP_DIR_NAME)).unwrap();
+        std::fs::write(dir.join(consts::MAIN_BINARY), b"current").unwrap();
+        assert!(UpdateTrial::begin(&dir, "1", "2"));
+        assert_eq!(roll_back_failed_update(&dir), exit::OK);
+        assert!(!dir.join(consts::UPDATE_TRIAL_NAME).exists());
+        assert_eq!(std::fs::read(dir.join(consts::MAIN_BINARY)).unwrap(), b"current");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_rollback_flags_and_names_are_the_ones_the_launcher_uses() {
+        let launcher = include_str!("../../launcher/src/lib.rs");
+        assert!(launcher.contains(&format!("const AFTER_RECOVERY_FLAG: &str = \"{AFTER_RECOVERY_FLAG}\";")));
+        assert!(launcher.contains("\"--failed-update\""));
+        assert!(launcher.contains(&format!("const RECOVER_RUN_PREFIX: &str = \"{}\";", install::RECOVER_RUN_PREFIX)));
+        assert!(launcher.contains(&format!("const UPDATE_TRIAL_NAME: &str = \"{}\";", consts::UPDATE_TRIAL_NAME)));
+        let recover = args(&["--recover", "--failed-update", "--pid", "1", "--install-dir", "x"]);
+        assert!(crate::validate_args(&recover).is_ok());
     }
 }

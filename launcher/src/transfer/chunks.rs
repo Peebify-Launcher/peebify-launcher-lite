@@ -410,9 +410,36 @@ pub async fn download_stream<F: FnMut(u64, u64)>(
     refusal: Refusal<'_>,
     on_progress: &mut F,
 ) -> Result<u64, String> {
+    download_from(rt, hooks, url, dest, refusal, None, on_progress).await
+}
+
+// Downloads one body to a file after the bytes it already holds; the caller must check the whole file's hash after.
+pub async fn download_stream_resuming<F: FnMut(u64, u64)>(
+    rt: &Arc<TransferRuntime>,
+    hooks: &dyn JobHooks,
+    url: &str,
+    dest: &Path,
+    refusal: Refusal<'_>,
+    on_progress: &mut F,
+) -> Result<u64, String> {
+    let kept = tokio::fs::metadata(dest).await.map_or(0, |meta| meta.len());
+    let start = (kept > 0).then(|| (kept, String::new()));
+    download_from(rt, hooks, url, dest, refusal, start, on_progress).await
+}
+
+// Downloads one body with retries, starting from the given point and validator when there is one.
+async fn download_from<F: FnMut(u64, u64)>(
+    rt: &Arc<TransferRuntime>,
+    hooks: &dyn JobHooks,
+    url: &str,
+    dest: &Path,
+    refusal: Refusal<'_>,
+    start: Option<(u64, String)>,
+    on_progress: &mut F,
+) -> Result<u64, String> {
     let net_wait = NetWait::default();
     let mut attempt = 0u32;
-    let mut resume: Option<(u64, String)> = None;
+    let mut resume = start;
     loop {
         let epoch = hooks.gate().transfer_epoch();
         match fetch_once(rt, hooks, url, dest, refusal, &mut resume, on_progress).await {
@@ -452,9 +479,10 @@ async fn fetch_once<F: FnMut(u64, u64)>(
     };
     let mut request = rt.client_for(&host).get(url);
     if let Some((from, validator)) = resume.as_ref() {
-        request = request
-            .header(reqwest::header::RANGE, format!("bytes={from}-"))
-            .header(reqwest::header::IF_RANGE, validator.as_str());
+        request = request.header(reqwest::header::RANGE, format!("bytes={from}-"));
+        if !validator.is_empty() {
+            request = request.header(reqwest::header::IF_RANGE, validator.as_str());
+        }
     }
     let response = request
         .send()
@@ -476,6 +504,10 @@ async fn fetch_once<F: FnMut(u64, u64)>(
             *from
         }
         (200, _) => 0,
+        (416, Some(_)) => {
+            *resume = None;
+            return Err(again(format!("Stream error: the kept part does not fit {url}, starting over")));
+        }
         _ => return Err(again(format!("HTTP Error: {status} for URL {url}"))),
     };
     let announced = response.content_length().map_or(0, |len| from + len);

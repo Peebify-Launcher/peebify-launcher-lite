@@ -36,6 +36,7 @@ use crate::backend::system::host::{self, App};
 use crate::backend::system::tray;
 use crate::backend::{ok_response, ok_with, BackendState};
 use crate::views::assets::Phase;
+use crate::views::text::t;
 
 static BACKGROUNDED: AtomicBool = AtomicBool::new(false);
 static RESTING: AtomicBool = AtomicBool::new(false);
@@ -52,9 +53,7 @@ pub(crate) const SCALE_SETTLE: std::time::Duration = std::time::Duration::from_m
 pub(crate) const SCALE_TAIL: std::time::Duration = std::time::Duration::from_millis(40);
 pub(crate) const SCALE_FADE: std::time::Duration = std::time::Duration::from_millis(110);
 const QUIT_WHEN_IDLE_POLL: std::time::Duration = std::time::Duration::from_secs(2);
-const KEEP_IN_TRAY_LABEL: &str = "Keep running in tray";
-const QUIT_ANYWAY_LABEL: &str = "Quit anyway";
-const CANCEL_QUIT_LABEL: &str = "Cancel";
+pub(crate) const QUIT_ASK_EVENT: &str = "quit-confirm";
 const DRAG_STRIP_LOGICAL: f64 = 32.0;
 
 type Timer = parking_lot::Mutex<Option<std::time::Instant>>;
@@ -160,6 +159,18 @@ impl WindowManager {
             return;
         }
         tray::update(self.state());
+    }
+
+    // Sets the tray icon's tooltip to the launcher's live fact when the icon is up.
+    pub fn update_tray_tip(&self) {
+        if self.tray_active.load(Ordering::SeqCst) {
+            tray::refresh_tip(self.state());
+        }
+    }
+
+    // Tells whether the launcher waits in the tray to quit once its work is done.
+    pub fn quit_pending(&self) -> bool {
+        self.quit_when_idle.load(Ordering::SeqCst)
     }
 
     // Removes the tray icon when it is up.
@@ -272,10 +283,14 @@ impl WindowManager {
         });
     }
 
-    // Asks whether to quit, keep running in the tray or cancel while risky work runs, once at a time.
+    // Asks whether to quit, keep running in the tray or cancel while risky work runs, asking again on a repeat.
     fn confirm_quit(self: &Arc<Self>, work: RiskyWork) {
+        let in_app = hwnd().is_some() && self.renderer_signaled();
         if self.quit_prompt_open.swap(true, Ordering::SeqCst) {
-            focus();
+            self.bring_forward();
+            if in_app {
+                self.ask_views(&work);
+            }
             return;
         }
         log::info!(
@@ -283,37 +298,62 @@ impl WindowManager {
             work.op.label(),
             work.game_id.as_deref().unwrap_or("launcher")
         );
+        if !in_app {
+            self.confirm_quit_natively(work);
+            return;
+        }
+        self.bring_forward();
+        self.ask_views(&work);
+    }
+
+    // Asks the views to open the launcher's own quit prompt for the risky work.
+    fn ask_views(&self, work: &RiskyWork) {
+        let ask = json!({ "kind": work.op.kind(), "gameId": work.game_id });
+        let _ = self.app.emit(QUIT_ASK_EVENT, ask);
+    }
+
+    // Shows and focuses the main window from the tray or taskbar, or just focuses it when already shown.
+    fn bring_forward(self: &Arc<Self>) {
+        if shown_main().is_some() {
+            focus();
+        } else {
+            self.show_window();
+        }
+    }
+
+    // Carries out the answer to the launcher's own quit prompt and lets the next quit ask again.
+    pub fn answer_quit(self: &Arc<Self>, answer: QuitAnswer) {
+        self.quit_prompt_open.store(false, Ordering::SeqCst);
+        match answer {
+            QuitAnswer::Quit => {
+                log::info!("Quit confirmed while risky work runs.");
+                self.quit_app();
+            }
+            QuitAnswer::Tray => self.hide_window(),
+            QuitAnswer::Cancel => log::info!("Quit cancelled."),
+        }
+    }
+
+    // Asks through a Windows dialog, for when the views are not there to ask.
+    fn confirm_quit_natively(self: &Arc<Self>, work: RiskyWork) {
         use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
-        let name = work
-            .game_id
-            .as_deref()
-            .map(|id| game_profiles::display_name(game_profiles::profile(id)).to_string());
+        let (keep, quit) = (t("app.quit.keepInTray"), t("app.quit.quitAnyway"));
         let mut dialog = AsyncMessageDialog::new()
-            .set_title("Quit Peebify?")
-            .set_description(work.op.warning(name.as_deref().unwrap_or("The game")))
+            .set_title(t("app.quit.title"))
+            .set_description(crate::views::events::quit_warning(work.op.kind(), work.game_id.as_deref()))
             .set_level(MessageLevel::Warning)
-            .set_buttons(MessageButtons::YesNoCancelCustom(
-                KEEP_IN_TRAY_LABEL.to_string(),
-                QUIT_ANYWAY_LABEL.to_string(),
-                CANCEL_QUIT_LABEL.to_string(),
-            ));
+            .set_buttons(MessageButtons::YesNoCancelCustom(keep.clone(), quit.clone(), t("common.cancel")));
         if let Some(hwnd) = shown_main() {
             dialog = dialog.set_parent(&Owner(hwnd));
         }
         let me = Arc::clone(self);
         std::thread::spawn(move || {
-            let result = host::runtime().block_on(dialog.show());
-            me.quit_prompt_open.store(false, Ordering::SeqCst);
-            match result {
-                MessageDialogResult::Custom(choice) if choice == QUIT_ANYWAY_LABEL => {
-                    log::info!("Quit confirmed during a {}.", work.op.label());
-                    me.quit_app();
-                }
-                MessageDialogResult::Custom(choice) if choice == KEEP_IN_TRAY_LABEL => {
-                    me.hide_window();
-                }
-                _ => log::info!("Quit cancelled."),
-            }
+            let answer = match host::runtime().block_on(dialog.show()) {
+                MessageDialogResult::Custom(choice) if choice == quit => QuitAnswer::Quit,
+                MessageDialogResult::Custom(choice) if choice == keep => QuitAnswer::Tray,
+                _ => QuitAnswer::Cancel,
+            };
+            me.answer_quit(answer);
         });
     }
 
@@ -333,6 +373,7 @@ impl WindowManager {
         if self.quit_when_idle.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.update_tray_menu();
         let me = Arc::clone(self);
         host::spawn(async move {
             loop {
@@ -365,6 +406,10 @@ impl WindowManager {
     pub fn perform_launch_action(self: &Arc<Self>) {
         let action = self.behavior("launchAction");
         let action = action.as_str().unwrap_or("minimize");
+        if self.tray_active() && action != "close" {
+            log::info!("Skipping the post-launch action \"{action}\": the launcher is already in the tray.");
+            return;
+        }
         log::info!("Performing post-launch action: \"{action}\"");
         match action {
             "tray" => self.hide_window(),
@@ -580,10 +625,9 @@ impl WindowManager {
 pub(crate) struct MainView {
     pub(crate) visible: Option<bool>,
     pub(crate) minimized: Option<bool>,
-    pub(crate) focused: Option<bool>,
 }
 
-// Gives whether the main window is visible, minimized and focused.
+// Gives whether the main window is visible and minimized.
 pub(crate) fn main_view() -> Option<MainView> {
     native_main_view()
 }
@@ -658,24 +702,32 @@ impl RiskyOp {
         }
     }
 
-    // Gives the warning the quit prompt shows for this risky job.
-    fn warning(self, name: &str) -> String {
+    // Names the risky job for the views, which word its warning.
+    fn kind(self) -> &'static str {
         match self {
-            RiskyOp::Move => format!(
-                "{name} is still being moved. If you quit now, the move is undone and has to start over."
-            ),
-            RiskyOp::Uninstall => format!(
-                "{name} is still being uninstalled. If you quit now, its folder is left partly removed."
-            ),
-            RiskyOp::Unpack => format!(
-                "{name} is still being unpacked. If you quit now, the unpack has to start over."
-            ),
-            RiskyOp::Patch => format!(
-                "{name} is still being updated. If you quit now, it can't be played until the update finishes."
-            ),
-            RiskyOp::Repair => format!(
-                "{name} is still being repaired. If you quit now, it can't be played until the repair finishes."
-            ),
+            RiskyOp::Move => "move",
+            RiskyOp::Uninstall => "uninstall",
+            RiskyOp::Unpack => "unpack",
+            RiskyOp::Patch => "patch",
+            RiskyOp::Repair => "repair",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuitAnswer {
+    Quit,
+    Tray,
+    Cancel,
+}
+
+impl QuitAnswer {
+    // Reads the views' answer, taking anything unknown as Cancel.
+    pub fn from_word(word: &str) -> QuitAnswer {
+        match word {
+            "quit" => QuitAnswer::Quit,
+            "tray" => QuitAnswer::Tray,
+            _ => QuitAnswer::Cancel,
         }
     }
 }
@@ -765,6 +817,12 @@ fn manager(app: &App) -> Arc<WindowManager> {
 // Minimizes the main window for the title bar button.
 pub(in crate::backend) async fn minimize_window(app: &App) -> Result<Value, String> {
     manager(app).minimize_window();
+    Ok(ok_response())
+}
+
+// Carries out the answer the views' quit prompt gave.
+pub(in crate::backend) async fn quit_prompt_answer(app: &App, args: &[Value]) -> Result<Value, String> {
+    manager(app).answer_quit(QuitAnswer::from_word(args.first().and_then(Value::as_str).unwrap_or_default()));
     Ok(ok_response())
 }
 
@@ -1039,11 +1097,6 @@ fn maximized() -> bool {
     raw().is_some_and(|hwnd| unsafe { IsZoomed(hwnd) } != 0)
 }
 
-// Tells whether the main window is the foreground window.
-fn focused() -> bool {
-    raw().is_some_and(|hwnd| unsafe { GetForegroundWindow() } == hwnd)
-}
-
 // Returns the main window's outer rectangle in physical pixels, or nothing without a window.
 fn rect() -> Option<Bounds> {
     window_rect(raw()?)
@@ -1222,7 +1275,10 @@ fn hide_window(manager: &Arc<WindowManager>) {
         hide();
     } else {
         log::warn!("The tray icon is unavailable, so the launcher is minimized instead of hidden.");
-        on_main(|ui, main| frame::minimize(ui, main));
+        on_main(|ui, main| {
+            frame::minimize(ui, main);
+            frame::show(ui, main, false);
+        });
     }
     resting(manager, true);
     manager.notify_power_save(true);
@@ -1287,10 +1343,10 @@ fn toggle_maximize() -> bool {
     now
 }
 
-// Returns whether the main window is visible, minimised and focused, or nothing without a window.
+// Returns whether the main window is visible and minimised, or nothing without a window.
 fn native_main_view() -> Option<MainView> {
     hwnd()?;
-    Some(MainView { visible: Some(visible()), minimized: Some(minimized()), focused: Some(focused()) })
+    Some(MainView { visible: Some(visible()), minimized: Some(minimized()) })
 }
 
 // Returns whether the window is maximised and whether the launcher is in power save.
@@ -1844,6 +1900,21 @@ mod tests {
     }
 
     #[test]
+    fn each_risky_job_names_its_own_quit_warning_and_answers_read_safely() {
+        let ops = [RiskyOp::Move, RiskyOp::Uninstall, RiskyOp::Unpack, RiskyOp::Patch, RiskyOp::Repair];
+        let kinds: std::collections::HashSet<&str> = ops.iter().map(|op| op.kind()).collect();
+        assert_eq!(kinds.len(), ops.len());
+        for op in ops {
+            assert!(crate::views::events::quit_warning_key(op.kind()).is_some(), "{op:?}");
+        }
+        assert_eq!(QuitAnswer::from_word("quit"), QuitAnswer::Quit);
+        assert_eq!(QuitAnswer::from_word("tray"), QuitAnswer::Tray);
+        for other in ["cancel", "", "Quit anyway"] {
+            assert_eq!(QuitAnswer::from_word(other), QuitAnswer::Cancel, "{other}");
+        }
+    }
+
+    #[test]
     fn moves_and_repairs_always_ask_before_quitting() {
         assert_eq!(risky_job("move", "move", None), Some(RiskyOp::Move));
         assert_eq!(
@@ -1881,7 +1952,7 @@ mod tests {
     #[test]
     fn with_no_window_the_questions_answer_no() {
         assert!(hwnd().is_none() && raw().is_none());
-        assert!(!visible() && !minimized() && !maximized() && !focused());
+        assert!(!visible() && !minimized() && !maximized());
         assert!(rect().is_none() && native_main_view().is_none());
         assert_eq!(window_state()["maximized"], json!(false));
         hide();

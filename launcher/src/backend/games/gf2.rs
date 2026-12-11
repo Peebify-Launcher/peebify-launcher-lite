@@ -109,7 +109,7 @@ fn voice_language(name: &str) -> Option<String> {
     looks_like_pack.then(|| prefix.to_string())
 }
 
-// Returns the profile's launcher config URL, or the server's override for it, or an error when it has none.
+// Returns the profile's launcher config URL, or an error when it has none.
 fn config_url(profile: &Value) -> Result<String, String> {
     game_profiles::endpoint(profile, "gf2ConfigUrl").ok_or_else(|| "no gf2ConfigUrl for profile".to_string())
 }

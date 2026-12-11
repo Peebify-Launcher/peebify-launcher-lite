@@ -19,6 +19,8 @@ use crate::backend::library::playtime::local_day_key;
 use crate::backend::system::host::{self, App};
 use crate::backend::system::{fs_util, http, process};
 use crate::backend::{err_response, ok_with};
+use crate::backend::system::platform::{notify, open_link, Toast};
+use crate::views::text::{t, tv, Arg};
 
 impl GameManager {
     // Compares a game's installed version with its server's latest, answering from a fresh cache when allowed.
@@ -85,6 +87,7 @@ impl GameManager {
             Ok(config) => config,
             Err(e) => {
                 log::warn!("Game update check failed ({game_id}, {reason}, via {feed}): {e}");
+                crate::backend::system::remote_config::endpoints_wanted();
                 return err_response(e);
             }
         };
@@ -95,6 +98,7 @@ impl GameManager {
             log::error!("Game update check failed ({game_id}, {reason}, via {feed}): {msg}");
             return err_response(msg);
         };
+        note_early_keys(&profile_id, remote_version, &game_config);
 
         let update_available = local_version
             .as_deref()
@@ -104,7 +108,9 @@ impl GameManager {
 
         let dir = Path::new(game_path.as_str().unwrap_or(""));
         let (predownload, too_old) = match (&local_version, update_available) {
-            (Some(_), false) => (crate::backend::downloads::engine::offer(&self.app, profile, dir).await, Value::Null),
+            (Some(_), false) => {
+                (crate::backend::downloads::engine::offer(&self.app, profile, dir, remote_version).await, Value::Null)
+            }
             (Some(_), true) => (Value::Null, crate::backend::downloads::engine::patch_gap(&self.app, profile, dir).await),
             _ => (Value::Null, Value::Null),
         };
@@ -145,9 +151,66 @@ impl GameManager {
     }
 }
 
+// ------------ Early Feed Keys ------------
+// Only some publishers are known to offer pre-downloads. Any feed key that sounds like one is logged once per game
+// and version, so a real capture can show where another publisher announces it.
+
+const EARLY_WORDS: [&str; 5] = ["predownload", "pre_download", "preload", "advance", "reserve"];
+const EARLY_DEPTH: usize = 6;
+const EARLY_MAX: usize = 12;
+
+static EARLY_NOTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+// Tells whether a feed key sounds like a pre-download, preload, advance or reservation window.
+fn looks_early(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    EARLY_WORDS.iter().any(|word| key.contains(word))
+}
+
+// Collects the paths of feed keys that sound early and hold something, down to a few levels.
+fn early_keys(value: &Value, path: &str, depth: usize, found: &mut Vec<String>) {
+    if depth > EARLY_DEPTH || found.len() >= EARLY_MAX {
+        return;
+    }
+    match value {
+        Value::Object(map) => {
+            for (key, inner) in map {
+                let at = if path.is_empty() { key.clone() } else { format!("{path}.{key}") };
+                let empty = matches!(inner, Value::Null | Value::Bool(false)) || inner.as_str() == Some("");
+                if looks_early(key) && !empty && found.len() < EARLY_MAX {
+                    found.push(at.clone());
+                }
+                early_keys(inner, &at, depth + 1, found);
+            }
+        }
+        Value::Array(items) => {
+            for (index, inner) in items.iter().enumerate().take(EARLY_MAX) {
+                early_keys(inner, &format!("{path}[{index}]"), depth + 1, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+// Logs once per game and version the feed keys that sound like an early download window.
+fn note_early_keys(game_id: &str, version: &str, feed: &Value) {
+    let mut found = Vec::new();
+    early_keys(feed, "", 0, &mut found);
+    if found.is_empty() {
+        return;
+    }
+    let seen = format!("{game_id}@{version}");
+    let mut noted = EARLY_NOTED.lock();
+    if noted.contains(&seen) {
+        return;
+    }
+    noted.push(seen);
+    log::info!("{game_id}: the feed for {version} names {}, which may announce a pre-download.", found.join(", "));
+}
+
 // ------------ Game Auto Updater ------------
-// Checks once an hour whether a game is due for its daily or weekly update check, and queues the update if auto update is on. If it is off, it only sends a notification.
-// It waits for the game to be closed first, and does a first sweep shortly after Peebify starts.
+// Checks each game daily or weekly, and hourly while a finished pre-download waits, which also counts as consent.
+// Checks run while games play; an update waits for its game, staged meanwhile; nothing starts on a metered connection.
 
 const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 const STARTUP_DELAY: std::time::Duration = std::time::Duration::from_secs(20);
@@ -159,6 +222,7 @@ const BUSY_LAUNCHING: &str = "launching";
 const BUSY_EXTERNAL: &str = "external";
 const BUSY_OTHER_SESSION: &str = "session";
 const PREDOWNLOAD: &str = "predownload";
+const STAGED: &str = "staged";
 
 // Returns why a game cannot update now: running, launching, open outside Peebify or another session.
 pub(in crate::backend) async fn busy_reason(app: &App, game_id: &str) -> Option<&'static str> {
@@ -176,6 +240,17 @@ pub(in crate::backend) async fn busy_reason(app: &App, game_id: &str) -> Option<
         return Some(BUSY_OTHER_SESSION);
     }
     None
+}
+
+// Tells whether Windows reports the connection as metered, read off the async thread.
+async fn metered() -> bool {
+    host::spawn_blocking(crate::backend::system::platform::connection_metered).await.unwrap_or(false)
+}
+
+// Tells whether the game folder holds a finished pre-download, read off the async thread.
+async fn holds_finished_staging(dir: &Path) -> bool {
+    let dir = dir.to_path_buf();
+    host::spawn_blocking(move || crate::backend::downloads::engine::holds_finished_staging(&dir)).await.unwrap_or(false)
 }
 
 // Returns the reason a deferred update check runs again under, keeping startup ones apart.
@@ -198,6 +273,7 @@ pub struct GameUpdater {
     startup_skipped: AtomicBool,
     deferred: Mutex<HashMap<String, &'static str>>,
     watching: Mutex<HashSet<String>>,
+    staged_tried: Mutex<HashSet<String>>,
 }
 
 impl GameUpdater {
@@ -209,6 +285,7 @@ impl GameUpdater {
             startup_skipped: AtomicBool::new(false),
             deferred: Mutex::new(HashMap::new()),
             watching: Mutex::new(HashSet::new()),
+            staged_tried: Mutex::new(HashSet::new()),
         })
     }
 
@@ -249,19 +326,23 @@ impl GameUpdater {
         let key = format!("games.{game_id}.predownloadNotified");
         if self.config().get(&key).as_str() != Some(version) {
             crate::backend::system::config::set_config_value(&self.app, &key, json!(version));
-            crate::backend::system::platform::notify_if_backgrounded(
-                &self.app,
-                &format!("{name} pre-download is available"),
-                &format!("Version {version} can be downloaded ahead of its release."),
-            );
+            let title = tv("app.toast.predownloadTitle", &[("game", Arg::Text(name.to_string()))]);
+            let body = tv("home.startBar.predownloadTip", &[("version", Arg::Text(version.to_string()))]);
+            let open = open_link("downloads", Some(game_id));
+            notify(&self.app, Toast::new(format!("update-{game_id}"), title, body).opens(open));
             let _ = self.app.emit("update-available", result.clone());
         }
         if !start || self.app.backend().engine.queue.has_op_for(game_id, PREDOWNLOAD) {
             return;
         }
-        log::info!("Auto-update: {name} {version} is open for pre-download, queuing it.");
         let (me, game_id) = (Arc::clone(self), game_id.to_string());
+        let (name, version) = (name.to_string(), version.to_string());
         host::spawn(async move {
+            if metered().await {
+                log::info!("Auto-update: {name} {version} is open for pre-download, but the connection is metered.");
+                return;
+            }
+            log::info!("Auto-update: {name} {version} is open for pre-download, queuing it.");
             let args = [json!({ "gameId": game_id, "versionType": PREDOWNLOAD })];
             match crate::backend::downloads::commands::start_download(&me.app, &args).await {
                 Ok(outcome) if outcome.get("success") == Some(&Value::Bool(false)) => log::warn!(
@@ -323,22 +404,25 @@ impl GameUpdater {
         });
     }
 
-    // Checks one game and queues its update when one is out and nothing keeps it busy.
+    // Checks one game and queues its update when one is out, staging it meanwhile while that game itself runs.
     async fn maybe_update_game(self: &Arc<Self>, game_id: &str, reason: &str) {
-        if !self.auto_update_enabled(game_id) {
-            return;
-        }
-        if reason.starts_with("startup")
-            && self.game_key(game_id, "autoUpdateOnStartup") == Value::Bool(false)
-        {
-            return;
-        }
         let profile = game_profiles::profile(game_id);
         if !game_profiles::is_managed(profile) {
             return;
         }
         let game_path = self.game_key(game_id, "gamePath");
-        if game_path.as_str().map(str::is_empty).unwrap_or(true) {
+        let Some(dir) = game_path.as_str().filter(|path| !path.is_empty()).map(std::path::PathBuf::from) else {
+            return;
+        };
+        if !self.auto_update_enabled(game_id) {
+            if holds_finished_staging(&dir).await {
+                self.notify_update(game_id).await;
+            }
+            return;
+        }
+        if reason.starts_with("startup")
+            && self.game_key(game_id, "autoUpdateOnStartup") == Value::Bool(false)
+        {
             return;
         }
         if self.already_queued(game_id).await {
@@ -348,11 +432,14 @@ impl GameUpdater {
         if !http::is_online_cached() {
             return;
         }
-        if let Some(busy) = busy_reason(&self.app, game_id).await {
-            self.defer(game_id, busy, reason);
+        let busy = busy_reason(&self.app, game_id).await;
+        if busy == Some(BUSY_LAUNCHING) {
+            self.defer(game_id, BUSY_LAUNCHING, reason);
             return;
         }
-        self.deferred.lock().remove(game_id);
+        if busy.is_none() {
+            self.deferred.lock().remove(game_id);
+        }
 
         let state = self.app.backend();
         let result = state
@@ -381,12 +468,41 @@ impl GameUpdater {
             );
             return;
         }
+        if let Some(busy) = busy {
+            if matches!(busy, BUSY_RUNNING | BUSY_EXTERNAL) {
+                self.stage_while_playing(game_id, &result);
+            }
+            self.defer(game_id, busy, reason);
+            return;
+        }
+        if metered().await {
+            log::info!(
+                "Auto-update: {} has an update, which waits off a metered connection ({reason}).",
+                game_profiles::display_name(profile)
+            );
+            crate::backend::system::config::set_config_value(&self.app, &stamp_key, previous_stamp);
+            return;
+        }
+        if reason == STAGED && !self.first_staged_try(game_id, &result) {
+            return;
+        }
         log::info!(
             "Auto-update: {} {} -> {}, queuing download ({reason}).",
             game_profiles::display_name(profile),
             result["currentVersion"].as_str().unwrap_or("?"),
             result["latestVersion"].as_str().unwrap_or("?")
         );
+        self.queue_update(game_id, reason, stamp_key, previous_stamp);
+    }
+
+    // Tells whether this is the session's first try at the released version a finished pre-download waited for.
+    fn first_staged_try(&self, game_id: &str, result: &Value) -> bool {
+        let version = result["latestVersion"].as_str().unwrap_or("");
+        self.staged_tried.lock().insert(format!("{game_id}@{version}"))
+    }
+
+    // Queues the game's update, deferring it and putting the check's stamp back when the game became busy first.
+    fn queue_update(self: &Arc<Self>, game_id: &str, reason: &str, stamp_key: String, previous_stamp: Value) {
         let me = Arc::clone(self);
         let game_id = game_id.to_string();
         let reason = reason.to_string();
@@ -395,6 +511,8 @@ impl GameUpdater {
             match crate::backend::downloads::commands::start_download(&me.app, &args).await {
                 Ok(outcome) => {
                     if let Some(busy) = outcome.get("deferredBusy").and_then(Value::as_str) {
+                        let tried = format!("{game_id}@");
+                        me.staged_tried.lock().retain(|key| !key.starts_with(&tried));
                         crate::backend::system::config::set_config_value(
                             &me.app,
                             &stamp_key,
@@ -417,16 +535,59 @@ impl GameUpdater {
         });
     }
 
-    // Checks a game with auto update off and only tells the UI when an update or a pre-download is out.
+    // Stages an update that came out while its game runs, so closing the game only has to move the files in.
+    fn stage_while_playing(self: &Arc<Self>, game_id: &str, result: &Value) {
+        let name = game_profiles::display_name(game_profiles::profile(game_id)).to_string();
+        if self.app.backend().engine.queue.has_op_for(game_id, PREDOWNLOAD) {
+            return;
+        }
+        if crate::backend::downloads::engine::packaged_update(game_id) != Some(false) {
+            log::info!("Auto-update: {name}'s update comes in packages, so it is fetched once the game closes.");
+            return;
+        }
+        let version = result["latestVersion"].as_str().unwrap_or("?").to_string();
+        let (me, game_id) = (Arc::clone(self), game_id.to_string());
+        host::spawn(async move {
+            if metered().await {
+                log::info!("Auto-update: {name} {version} came out while it runs, but the connection is metered.");
+                return;
+            }
+            log::info!("Auto-update: {name} {version} came out while it runs, so it is staged until the game closes.");
+            let args = [json!({ "gameId": game_id, "versionType": PREDOWNLOAD, "stageUpdate": true })];
+            match crate::backend::downloads::commands::start_download(&me.app, &args).await {
+                Ok(outcome) if outcome.get("success") == Some(&Value::Bool(false)) => log::info!(
+                    "Auto-update: staging {game_id}'s update did not run: {}",
+                    outcome.get("error").and_then(Value::as_str).unwrap_or("(no detail)")
+                ),
+                Ok(_) => {}
+                Err(e) => log::warn!("Auto-update: staging {game_id}'s update failed: {e}"),
+            }
+        });
+    }
+
+    // Shows one Windows toast per version for a game update that waits because auto update is off.
+    fn toast_update(&self, game_id: &str, name: &str, version: &str) {
+        let key = format!("games.{game_id}.updateNotified");
+        if version.is_empty() || self.config().get(&key).as_str() == Some(version) {
+            return;
+        }
+        crate::backend::system::config::set_config_value(&self.app, &key, json!(version));
+        let title = t("actions.game.updateAvailable.title");
+        let body = tv("actions.game.updateAvailable.text", &[("game", Arg::Text(name.to_string()))]);
+        let open = open_link("home", Some(game_id));
+        notify(&self.app, Toast::new(format!("update-{game_id}"), title, body).opens(open));
+    }
+
+    // Checks a game with auto update off and tells the UI what is out, installing an update it pre-downloaded.
     async fn notify_update(self: &Arc<Self>, game_id: &str) {
         let profile = game_profiles::profile(game_id);
         if !game_profiles::is_managed(profile) {
             return;
         }
         let game_path = self.game_key(game_id, "gamePath");
-        if game_path.as_str().map(str::is_empty).unwrap_or(true) {
+        let Some(dir) = game_path.as_str().filter(|path| !path.is_empty()).map(std::path::PathBuf::from) else {
             return;
-        }
+        };
         if !http::is_online_cached() {
             return;
         }
@@ -435,20 +596,44 @@ impl GameUpdater {
         if result["success"] != Value::Bool(true) {
             return;
         }
+        let stamp_key = format!("games.{game_id}.lastUpdateNotifyCheck");
+        let previous_stamp = self.config().get(&stamp_key);
         crate::backend::system::config::set_config_value(
             &self.app,
-            &format!("games.{game_id}.lastUpdateNotifyCheck"),
+            &stamp_key,
             json!(chrono::Utc::now().timestamp_millis()),
         );
-        if result["updateAvailable"] == Value::Bool(true) {
-            log::info!(
-                "Update available for {} with auto-update off, notifying only.",
-                game_profiles::display_name(profile)
-            );
-            let _ = self.app.emit("update-available", result);
-        } else {
+        if result["updateAvailable"] != Value::Bool(true) {
             self.offer_predownload(game_id, &result, false);
+            return;
         }
+        let _ = self.app.emit("update-available", result.clone());
+        let name = game_profiles::display_name(profile);
+        let latest = result["latestVersion"].as_str().unwrap_or("").to_string();
+        let staged = {
+            let (dir, latest) = (dir.clone(), latest.clone());
+            host::spawn_blocking(move || crate::backend::downloads::engine::staged_done(&dir, &latest))
+                .await
+                .unwrap_or(false)
+        };
+        if !staged || !result["tooOldToPatch"].is_null() || self.already_queued(game_id).await {
+            log::info!("Update available for {name} with auto-update off, notifying only.");
+            self.toast_update(game_id, name, &latest);
+            return;
+        }
+        if let Some(busy) = busy_reason(&self.app, game_id).await {
+            self.defer(game_id, busy, STAGED);
+            return;
+        }
+        if metered().await {
+            log::info!("{name} {latest} was pre-downloaded, and its install waits off a metered connection.");
+            return;
+        }
+        if !self.first_staged_try(game_id, &result) {
+            return;
+        }
+        log::info!("{name} {latest} was pre-downloaded, so it is installed now although auto-update is off.");
+        self.queue_update(game_id, STAGED, stamp_key, previous_stamp);
     }
 
     // Runs the auto update check for every game once, noting a startup sweep skipped while offline.
@@ -501,7 +686,15 @@ impl GameUpdater {
         }
     }
 
-    // Starts the startup sweep and the hourly loop that runs daily or weekly checks.
+    // Tells whether the game holds a finished pre-download that waits for its version to be released.
+    async fn waits_for_release(&self, game_id: &str) -> bool {
+        match self.game_key(game_id, "gamePath").as_str().filter(|path| !path.is_empty()) {
+            Some(path) => holds_finished_staging(std::path::Path::new(path)).await,
+            None => false,
+        }
+    }
+
+    // Starts the startup sweep and the hourly loop that runs daily or weekly checks, and hourly ones for pre-downloads.
     pub fn start(self: &Arc<Self>) {
         if self.any_enabled() {
             let me = Arc::clone(self);
@@ -517,6 +710,10 @@ impl GameUpdater {
                 tokio::time::sleep(POLL_INTERVAL).await;
                 let now = chrono::Utc::now().timestamp_millis();
                 for game_id in game_profiles::GAME_IDS {
+                    if me.waits_for_release(game_id).await {
+                        me.maybe_update_game(game_id, STAGED).await;
+                        continue;
+                    }
                     if !me.auto_update_enabled(game_id) {
                         let last_ts = me
                             .game_key(game_id, "lastUpdateNotifyCheck")

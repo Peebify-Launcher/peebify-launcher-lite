@@ -11,12 +11,13 @@ use crate::install::InstallManifest;
 use crate::paths;
 use crate::win;
 
-// Tells whether a top level entry must never be moved: staging, backup, update state or games.
+// Tells whether a top level entry must never be moved: staging, backup, update state, update trial or games.
 fn is_preserved(name: &std::ffi::OsStr) -> bool {
     let n = name.to_string_lossy();
     n == consts::STAGED_DIR_NAME
         || n == consts::BACKUP_DIR_NAME
         || n == consts::UPDATE_STATE_NAME
+        || n == consts::UPDATE_TRIAL_NAME
         || n.eq_ignore_ascii_case(consts::GAMES_DIR_NAME)
 }
 

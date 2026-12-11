@@ -12,24 +12,9 @@ name = "peebify_helpers"
 crate-type = ["rlib"]
 
 [[bin]]
-name = "peebify-fps-helper"
-path = "src/bin/fps.rs"
-test = false
-
-[[bin]]
-name = "peebify-mod-loader"
-path = "src/bin/mods.rs"
-test = false
-
-[[bin]]
-name = "peebify-launch-shim"
-path = "src/bin/shim.rs"
+name = "peebify-elevated"
+path = "src/bin/elevated/main.rs"
 required-features = ["launch-shim"]
-test = false
-
-[[bin]]
-name = "peebify-gpu-tool"
-path = "src/bin/gpu.rs"
 test = false
 
 [[bin]]
@@ -58,12 +43,13 @@ test = false
 default = ["overlay-runtime", "shader-warm", "launch-shim"]
 stub = []
 overlay-runtime = []
-shader-warm = ["dep:windows"]
+shader-warm = ["dep:windows", "dep:ash"]
 launch-shim = ["dep:windows"]
 
 [dependencies]
 sha1 = "0.11"
 memchr = "2"
+ash = { version = "0.38", optional = true, default-features = false, features = ["loaded"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
@@ -73,6 +59,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
@@ -85,6 +72,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows = { version = "0.62", optional = true, features = [

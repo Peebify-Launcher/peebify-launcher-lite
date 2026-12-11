@@ -31,7 +31,7 @@ use crate::views::ipc::{
     ContentPackList, DiskSpace, InstallPreview, InstallPreviewResult, LocateResult, QualitySize, ResourceQualityInfo,
     VoicePackLanguage, DEFAULT_RESOURCE_QUALITY, DEFAULT_VOICE_PACK, RESOURCE_QUALITY_OPTIONS, VOICE_PACK_OPTIONS,
 };
-use crate::views::menus::{Hint, HintProps, Select, SelectProps, WRAPPED};
+use crate::views::menus::{one_line, Hint, HintProps, Select, SelectProps, WRAPPED};
 use crate::views::store::{self, Changed, ConfigSection, Modal, Notice, NotifType, Stores};
 use crate::views::text::{fmt_bytes, now_ms, t, tv, Arg};
 use crate::views::widgets::{
@@ -370,10 +370,10 @@ impl InstallModalBody {
             return None;
         }
         state.starting = true;
-        let name = game(self.id).name;
+        let (id, name) = (self.id, game(self.id).name);
         let on_queued = Box::new(move |cx: &mut Cx<'_>, _: &mut Screens| {
             let title = tv("install.toast.installingTitle", &[("game", Arg::Text(name.to_string()))]);
-            notify(cx.stores, NotifType::Progress, title, t("install.toast.installingText"));
+            store::job_working(cx.stores, id, title, t("install.toast.installingText"));
         });
         let path = state.path.clone();
         start_download(cx, &path, self.id, Some(on_queued));
@@ -711,7 +711,7 @@ fn plant_folder(cx: &mut Cx, pane: NodeId) -> Option<Folder> {
     let parent = words(scene, field, label("", super::sans(12.5, 400), white(0.45)));
     scene.set_style(parent, Style { shrink: 1.0, min: (Dim::Px(0.0), Dim::Auto), ..flow() });
     let leaf = words(scene, field, label("", super::sans(12.5, 400), white(0.9)));
-    scene.set_style(leaf, Style { shrink: 0.0, ..flow() });
+    scene.set_style(leaf, Style { shrink: 0.0, max: (Dim::Pct(100.0), Dim::Auto), ..flow() });
     let rest = card();
     let browse = scene.add(row, Content::Box(rest.clone()));
     let style = Style { align: Align::Center, gap: (7.0, 0.0), padding: pad(13.0, 10.0), shrink: 0.0, ..flow() };
@@ -891,7 +891,7 @@ impl Managed {
         };
         parent.trim = Trim::Ellipsis;
         scene.set_content(folder.parent, Content::Text(parent));
-        scene.set_content(folder.leaf, Content::Text(label(&leaf, super::sans(12.5, 400), white(0.9))));
+        scene.set_content(folder.leaf, Content::Text(one_line(&leaf, super::sans(12.5, 400), white(0.9))));
         if folder.drawn.as_ref().is_none_or(|old| old.2 != state.detecting) {
             scene.remove(folder.detect_icon);
             let shape = if state.detecting { LOADER_2 } else { SCAN_SEARCH };

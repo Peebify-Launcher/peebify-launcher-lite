@@ -2277,7 +2277,7 @@ mod i18n_tests {
     type Strings = HashMap<String, String>;
 
     // ------------ Sources ------------
-    // The views' code above its tests, the launcher's lib.rs and the HUD's file.
+    // The views' code above its tests, the launcher's lib.rs and the backend's files.
 
     fn src() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
@@ -2322,7 +2322,7 @@ mod i18n_tests {
         assert!(paths.len() >= 20, "the views folder was not found");
         paths.push(src().join("lib.rs"));
         paths.push(src().join("views").join("mod.rs"));
-        paths.push(src().join("backend").join("overlay").join("hud.rs"));
+        files_under(&src().join("backend"), &rust, &mut paths);
         paths
             .into_iter()
             .map(|path| {

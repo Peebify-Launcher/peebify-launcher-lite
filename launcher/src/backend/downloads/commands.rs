@@ -490,7 +490,8 @@ pub(in crate::backend) async fn start_download(app: &App, args: &[Value]) -> Res
     }
 
     if version_type == PREDOWNLOAD {
-        return Ok(start_predownload(app, profile, start_paused).await);
+        let live = opts.get("stageUpdate") == Some(&Value::Bool(true));
+        return Ok(start_predownload(app, profile, start_paused, live).await);
     }
 
     if pools(app).queue.has_download_for(&profile_id) {
@@ -763,25 +764,11 @@ pub(in crate::backend) async fn start_download(app: &App, args: &[Value]) -> Res
             }),
         );
         app.backend().shaders.on_game_updated(&profile_id);
-        crate::backend::system::platform::notify_if_backgrounded(
-            app,
-            &format!("{} is ready", game_profiles::display_name(profile)),
-            "Download complete. The game is ready to play.",
-        );
-    } else {
-        let error = result
-            .get("error")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let cancelled = result.get("cancelled") == Some(&Value::Bool(true));
-        if !cancelled && !error.is_empty() {
-            crate::backend::system::platform::notify_if_backgrounded(
-                app,
-                &format!("{} download failed", game_profiles::display_name(profile)),
-                &error,
-            );
+        if was_installed {
+            crate::backend::mods::after_game_update(app, &profile_id);
         }
+    } else {
+        let cancelled = result.get("cancelled") == Some(&Value::Bool(true));
         if cancelled && !ran.load(Ordering::SeqCst) {
             if !was_installed {
                 if let Some(path) = previous_pending.get("path").and_then(Value::as_str).filter(|p| !p.is_empty()) {
@@ -809,8 +796,8 @@ pub(in crate::backend) async fn start_download(app: &App, args: &[Value]) -> Res
     Ok(result)
 }
 
-// Queues a pre-download of the next version into the installed game's staging folder and waits for it.
-async fn start_predownload(app: &App, profile: &'static Value, start_paused: bool) -> Value {
+// Queues a pre-download of the next version, or with live of the released update, into the staging and waits for it.
+async fn start_predownload(app: &App, profile: &'static Value, start_paused: bool, live: bool) -> Value {
     let profile_id = game_profiles::profile_id(profile).to_string();
     let pools = pools(app);
     if pools.queue.has_op_for(&profile_id, PREDOWNLOAD) {
@@ -834,18 +821,20 @@ async fn start_predownload(app: &App, profile: &'static Value, start_paused: boo
             if start_paused {
                 manager.gate.pause();
             }
-            manager.predownload_game(&dir).await
+            manager.predownload_game(&dir, live).await
         }
     });
-    let restart = json!({ "gameId": profile_id, "versionType": PREDOWNLOAD, "startPaused": start_paused });
+    let restart =
+        json!({ "gameId": profile_id, "versionType": PREDOWNLOAD, "startPaused": start_paused, "stageUpdate": live });
     let result =
         run_queued(app, &profile_id, PREDOWNLOAD, PREDOWNLOAD, "download-progress", Some(restart), run).await;
-    if result["success"] == Value::Bool(true) && result.get("alreadyQueued").is_none() {
-        crate::backend::system::platform::notify_if_backgrounded(
-            app,
-            &format!("{} is pre-downloaded", game_profiles::display_name(profile)),
-            "The next version is ready to install on its release day.",
-        );
+    if result["success"] == Value::Bool(true) && result.get("alreadyQueued").is_none() && !live {
+        use crate::backend::system::platform::{notify, open_link, Toast};
+        use crate::views::text::{t, tv, Arg};
+        let game = [("game", Arg::Text(game_profiles::display_name(profile).to_string()))];
+        let title = tv("app.jobDone.title.predownload", &game);
+        let toast = Toast::new(format!("job-{profile_id}"), title, t("app.jobDone.text.predownload"));
+        notify(app, toast.opens(open_link("downloads", Some(&profile_id))));
     }
     let check = app.backend().game.check_for_updates(false, Some(&profile_id), "predownload").await;
     if check["success"] == Value::Bool(true) {

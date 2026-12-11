@@ -78,6 +78,7 @@ pub struct Caps {
     pub nt_heap: bool,
     pub keep_aside: bool,
     pub stencil_ref: bool,
+    pub vulkan: bool,
 }
 
 impl Caps {
@@ -128,6 +129,7 @@ const NO_CAPS: Caps = Caps {
     nt_heap: false,
     keep_aside: false,
     stencil_ref: true,
+    vulkan: false,
 };
 
 // Returns what shader pre-compilation can do on a vendor's cards, and nothing at all for unknown vendors.
@@ -154,6 +156,7 @@ pub fn caps(vendor: Vendor) -> Caps {
             nt_heap: false,
             keep_aside: false,
             stencil_ref: false,
+            vulkan: true,
         },
         Vendor::Amd => Caps {
             compile_files_dx11: true,
@@ -478,8 +481,8 @@ pub fn forget_cache_limit() {
 }
 
 // ------------ Changing NVIDIA's Settings ------------
-// peebify-gpu-tool.exe changes the cache limit and Windows' disk cleanup as administrator, leaving a one-line result.
-pub(in crate::backend) const GPU_TOOL: &str = "peebify-gpu-tool.exe";
+// The elevated helper's gpu job changes the cache limit and Windows' disk cleanup as administrator, leaving a result.
+pub(in crate::backend) const GPU_TOOL: &str = peebify_helpers::common::ELEVATED_EXE;
 const TOOL_WAIT: Duration = Duration::from_secs(60);
 const DECLINED: u32 = 1223;
 const CACHE_ADMIN: &str = "Changing the cache size needs administrator rights.";
@@ -541,6 +544,7 @@ fn result_path() -> PathBuf {
 fn run_tool(helper: &std::path::Path, mut arguments: Vec<String>, needs_admin: &str) -> Result<(), String> {
     let dir = helper.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
     let result = result_path();
+    arguments.insert(0, peebify_helpers::common::MODE_GPU.to_string());
     arguments.extend(["--result".to_string(), result.to_string_lossy().into_owned()]);
     let outcome = run_elevated_helper(helper, &arguments, &dir, TOOL_WAIT);
     let text = std::fs::read_to_string(&result).ok();
@@ -877,7 +881,7 @@ mod tests {
         assert_eq!(limit_outcome(exited(1), Some(r#"{"ok":false,"message":""}"#)), Err("The GPU tool failed (exit code 1).".to_string()));
         assert_eq!(limit_outcome(exited(3), Some(r#"{"ok":"#)).unwrap_err(), "Changing the cache size needs administrator rights.");
         assert!(limit_outcome(Ok(HelperOutcome::TimedOut), None).unwrap_err().contains("still running"));
-        let refused = "peebify-gpu-tool.exe does not match this version of Peebify.".to_string();
+        let refused = "peebify-elevated.exe does not match this version of Peebify.".to_string();
         assert_eq!(limit_outcome(Ok(HelperOutcome::Refused(refused.clone())), None), Err(refused));
         assert_eq!(limit_outcome(Err(1223), None), Err("You declined the Windows prompt.".to_string()));
         assert!(limit_outcome(Err(2), None).unwrap_err().starts_with("Windows could not start the GPU tool"));

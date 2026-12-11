@@ -390,10 +390,15 @@ pub(super) fn prepare_install_dir(install_path: &Path, game_id: &str) -> Result<
         "startedAt": chrono::Utc::now().to_rfc3339(),
     });
     let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
-    match std::fs::write(&marker, text) {
-        Ok(()) => {}
-        Err(e) if crate::backend::system::fs_util::is_access_denied(&e) => return Err(not_writable(&e)),
-        Err(e) => log::warn!("Could not write install marker {}: {e}", marker.display()),
+    let tmp = crate::backend::system::fs_util::tmp_sibling(&marker);
+    let written =
+        std::fs::write(&tmp, text).and_then(|()| crate::backend::system::fs_util::replace_retrying(&tmp, &marker));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        if crate::backend::system::fs_util::is_access_denied(&e) {
+            return Err(not_writable(&e));
+        }
+        log::warn!("Could not write install marker {}: {e}", marker.display());
     }
     Ok(())
 }

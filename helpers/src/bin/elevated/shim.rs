@@ -1,11 +1,9 @@
-#![windows_subsystem = "windows"]
-
 // ------------ Launch Shim ------------
-// peebify-launch-shim.exe, run as administrator. Starts a game as the child of a stand-in (the publisher's own launcher
-// exe, created suspended so it never runs), or with --front-end drives the publisher's launcher out of sight.
+// The shim job, as administrator: starts a game as the child of a stand-in (the publisher's own launcher exe, created
+// suspended so it never runs), or with --front-end drives it out of sight; --env passes variables on.
 
 #[cfg(windows)]
-mod shim {
+pub mod shim {
     use std::fs::File;
     use std::io::Write;
     use std::path::{Path, PathBuf};
@@ -42,6 +40,7 @@ mod shim {
         mode: Mode,
         log: Option<PathBuf>,
         game_arguments: Vec<String>,
+        env: Vec<(String, String)>,
     }
 
     struct Log(Option<File>);
@@ -67,11 +66,17 @@ mod shim {
         }
     }
 
+    // Splits NAME=VALUE into its name and value, refusing an empty name.
+    fn variable(text: &str) -> Option<(String, String)> {
+        let (name, value) = text.split_once('=')?;
+        (!name.is_empty()).then(|| (name.to_string(), value.to_string()))
+    }
+
     // Reads the command line into stand-in or front-end options, naming the first missing value.
     fn parse_options(arguments: &[String]) -> Result<Options, String> {
         let (mut parent, mut game, mut log) = (None, None, None);
         let (mut launcher, mut client, mut ready_log, mut ready_line, mut button) = (None, None, None, None, None);
-        let mut game_arguments = Vec::new();
+        let (mut game_arguments, mut env) = (Vec::new(), Vec::new());
         let mut rest = arguments.iter();
         while let Some(argument) = rest.next() {
             let mut value = || {
@@ -88,6 +93,7 @@ mod shim {
                 "--ready-log" => ready_log = Some(PathBuf::from(value()?)),
                 "--ready-line" => ready_line = Some(value()?),
                 "--button" => button = Some(value()?),
+                "--env" => env.push(variable(&value()?).ok_or("--env needs NAME=VALUE")?),
                 "--" => {
                     game_arguments.extend(rest.cloned());
                     break;
@@ -113,6 +119,7 @@ mod shim {
             mode,
             log,
             game_arguments,
+            env,
         })
     }
 
@@ -297,7 +304,7 @@ mod shim {
 
     // Reads the options, opens the log and runs the stand-in or front-end mode, returning the exit code.
     pub fn main() -> i32 {
-        let arguments: Vec<String> = std::env::args().skip(1).collect();
+        let arguments: Vec<String> = std::env::args().skip(crate::JOB_ARGUMENTS).collect();
         let options = match parse_options(&arguments) {
             Ok(options) => options,
             Err(error) => {
@@ -311,6 +318,10 @@ mod shim {
             }
         };
         let mut log = Log(options.log.as_deref().and_then(|p| create_log_file(p).ok()));
+        for (name, value) in &options.env {
+            std::env::set_var(name, value);
+            log.line(&format!("the game starts with {name}={value}"));
+        }
         match &options.mode {
             Mode::StandIn { parent, game } => run_stand_in(parent, game, &options.game_arguments, &mut log),
             Mode::FrontEnd(plan) => front_end::run(plan, &mut |text| log.line(text)),
@@ -318,14 +329,3 @@ mod shim {
     }
 }
 
-// Runs the launch shim and exits with its result code.
-#[cfg(windows)]
-fn main() {
-    std::process::exit(shim::main());
-}
-
-// Exits with a failure code, since the launch shim only works on Windows.
-#[cfg(not(windows))]
-fn main() {
-    std::process::exit(1);
-}

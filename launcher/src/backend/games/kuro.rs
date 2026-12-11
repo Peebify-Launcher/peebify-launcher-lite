@@ -20,8 +20,8 @@ use crate::backend::downloads::engine::{JobCore, JobKind};
 use crate::backend::downloads::extract::Extracted;
 use crate::backend::downloads::install::{combine_url, file_url, resource_list_preview, Preview};
 use crate::backend::downloads::manifest::{
-    json_u64, Base, Before, Container, Cx, Delta, Entry, Hash, Leftover, Leftovers, Manifest, Patch, PatchFile,
-    PatchJob, Patched, Patcher, Policy, Publisher, Unpacked, Unpacker,
+    json_u64, Base, Before, Container, Cx, Delta, Entry, Hash, Leftover, Leftovers, Manifest, OfficialLauncher, Patch,
+    PatchFile, PatchJob, Patched, Patcher, Policy, Publisher, Unpacked, Unpacker,
 };
 use crate::backend::downloads::members;
 use crate::backend::downloads::validator::{write_game_config, GAME_CONFIG_FILE};
@@ -210,6 +210,11 @@ impl Publisher for Kuro {
     // Clears the pending quality switch note.
     fn forget_pending(&self, app: &App, profile_id: &str) {
         forget_quality_switch(app, profile_id);
+    }
+
+    // Names Kuro Games' launcher, which sits in the folder that holds the game folder.
+    fn official_launcher(&self) -> Option<OfficialLauncher> {
+        Some(OfficialLauncher { name: "Kuro Games' launcher", process: "launcher.exe", beside_game: true })
     }
 
     // Tells the engine to keep the local index of installed files for Arknights.
@@ -1032,7 +1037,7 @@ fn write_pack_records(install_path: &Path, packs: &[String], version: &str) -> R
     Ok(())
 }
 
-// Returns the numeric app id from the game config URL, the server's override first, or None when it has none.
+// Returns the numeric app id from the game config URL, or None when it has none.
 pub(super) fn app_id(profile: &Value) -> Option<String> {
     let url = game_profiles::endpoint(profile, "gameConfigUrl")?;
     url.split('/').find_map(|segment| {

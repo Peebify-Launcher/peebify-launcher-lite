@@ -153,7 +153,7 @@ mod channels {
     use serde_json::{json, Map, Value};
 
     use crate::backend::system::host::{self, App};
-    use crate::backend::{arg_str, err_response, games::{hypergryph, yostar}, ok_with, resolve_profile, system::http};
+    use crate::backend::{arg_str, err_response, games::{hypergryph, silverpalace, yostar}, ok_with, resolve_profile, system::http};
     use super::super::game_profiles;
 
     const NEWS_CACHE_TTL: Duration = Duration::from_secs(60 * 10);
@@ -164,47 +164,41 @@ mod channels {
 
     const SAVED_NEWS_NAME: &str = "news-cache.json";
 
-    static SAVED: Mutex<Option<Map<String, Value>>> = Mutex::new(None);
+    static SAVING: Mutex<()> = Mutex::new(());
 
     // Returns where the last good news of every game is saved on disk.
     fn saved_path(app: &App) -> std::path::PathBuf {
         app.backend().user_data.join(SAVED_NEWS_NAME)
     }
 
-    // Returns a game's last good news from disk, loading the saved file once on first use.
+    // Reads every game's saved news from the file, or an empty map when it is missing or damaged.
+    fn read_saved(path: &std::path::Path) -> Map<String, Value> {
+        std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Map<String, Value>>(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    // Returns a game's last good news from disk, keeping none of the file in memory.
     async fn saved_news(app: &App, game_id: &str) -> Option<Value> {
-        if SAVED.lock().is_none() {
-            let path = saved_path(app);
-            let read = host::spawn_blocking(move || {
-                std::fs::read(path)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<Map<String, Value>>(&bytes).ok())
-                    .unwrap_or_default()
-            })
-            .await
-            .unwrap_or_default();
-            SAVED.lock().get_or_insert(read);
-        }
-        SAVED.lock().as_ref()?.get(game_id).cloned()
+        let (path, game_id) = (saved_path(app), game_id.to_string());
+        host::spawn_blocking(move || read_saved(&path).remove(&game_id)).await.ok().flatten()
     }
 
     // Saves a game's news as its last good copy in the background, skipping unchanged news.
     fn save_news(app: &App, game_id: &str, news: &Value) {
-        let bytes = {
-            let mut saved = SAVED.lock();
-            let map = saved.get_or_insert_with(Map::new);
-            if map.get(game_id) == Some(news) {
+        let (path, game_id, news) = (saved_path(app), game_id.to_string(), news.clone());
+        host::spawn_blocking(move || {
+            let _one_writer = SAVING.lock();
+            let mut map = read_saved(&path);
+            if map.get(&game_id) == Some(&news) {
                 return;
             }
-            map.insert(game_id.to_string(), news.clone());
-            serde_json::to_vec(map)
-        };
-        let Ok(bytes) = bytes else {
-            return;
-        };
-        let path = saved_path(app);
-        host::spawn_blocking(move || {
-            if let Err(e) = crate::backend::system::fs_util::write_atomic(&path, &bytes) {
+            map.insert(game_id, news);
+            let written = serde_json::to_vec(&map)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| crate::backend::system::fs_util::write_atomic(&path, &bytes));
+            if let Err(e) = written {
                 log::debug!("news: could not save the copy on disk: {e}");
             }
         });
@@ -288,6 +282,7 @@ mod channels {
             (Some("bd2"), _) => ("Brown Dust II", super::get_bd2_news(profile).await),
             (Some("dna"), _) => ("Duet Night Abyss", crate::backend::games::dna::get_news(profile).await),
             (Some("yostar"), _) => ("Yostar", yostar::get_news(profile).await),
+            (Some("silverpalace"), _) => ("Silver Palace", silverpalace::get_news(profile).await),
             (_, Some("nexon")) => ("Nexon forum", super::get_news(profile).await),
             (_, Some("pgr")) => ("PGR", super::get_pgr_news().await),
             (_, Some("steam")) => ("Steam", super::get_steam_news(profile).await),

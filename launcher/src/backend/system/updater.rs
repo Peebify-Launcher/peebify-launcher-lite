@@ -25,10 +25,16 @@ const API_VERSION: &str = "2022-11-28";
 const SETUP_PREFIX: &str = "Peebify-Launcher-Lite-Setup-";
 const SIGNING_PAYLOAD_VERSION: &str = "peebify-release-v1";
 
-const RELEASE_PUBLIC_KEYS: &[&str] = &["SpPx/B4bxbSFiDTpL3IHWx3EsTBX78oth2KKurFwZ/I="];
+const RELEASE_PUBLIC_KEYS: &[&str] = &[
+    "SpPx/B4bxbSFiDTpL3IHWx3EsTBX78oth2KKurFwZ/I=",
+    "aCiVSk5aqsypqVMOydr/uIqpapuDOomlpuc0DONghms=",
+];
 
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(20);
+const FIRST_CHECK_SPREAD: Duration = Duration::from_secs(40);
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const CHECK_SPREAD: Duration = Duration::from_secs(30 * 60);
+const BUSY_RECHECK: Duration = Duration::from_secs(60);
 const API_TIMEOUT: Duration = Duration::from_secs(20);
 const API_MAX_BYTES: u64 = 2 * 1024 * 1024;
 const SIG_MAX_BYTES: u64 = 4 * 1024;
@@ -46,6 +52,7 @@ const STAGE_STAMP_NAME: &str = "stage.json";
 const INSTALL_MANIFEST_NAME: &str = "install-manifest.json";
 const STAGE_TIMEOUT: Duration = Duration::from_secs(120);
 const ATTEMPT_MARKER_NAME: &str = "update-attempt.json";
+const WHATS_NEW_NAME: &str = "whats-new.json";
 const AUTO_INSTALL_ATTEMPTS: u32 = 1;
 const GATE_REVEAL_GRACE: Duration = Duration::from_secs(2);
 
@@ -67,6 +74,7 @@ static SESSION_CHECKED: AtomicBool = AtomicBool::new(false);
 static INSTALL_SPAWNED: AtomicBool = AtomicBool::new(false);
 static NOT_INSTALLED_LOGGED: AtomicBool = AtomicBool::new(false);
 static STARTUP_UPDATE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static WAITING_FOR_IDLE: AtomicBool = AtomicBool::new(false);
 
 // ------------ Releases ------------
 // The version comes from the tag, the setup is the setup exe asset and its signature the same name plus .sig.
@@ -91,6 +99,8 @@ struct GhRelease {
     #[serde(default)]
     html_url: String,
     #[serde(default)]
+    body: String,
+    #[serde(default)]
     assets: Vec<GhAsset>,
 }
 
@@ -104,6 +114,8 @@ struct Release {
     size: u64,
     sha256_hex: Option<String>,
     sig_url: Option<String>,
+    #[serde(default)]
+    notes: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -160,6 +172,7 @@ fn release_of(gh: &GhRelease) -> Option<Release> {
         size: setup.size,
         sha256_hex: setup.digest.as_deref().and_then(sha256_of_digest),
         sig_url: sig_of(setup).map(|sig| sig.browser_download_url.clone()),
+        notes: gh.body.clone(),
     })
 }
 
@@ -328,7 +341,7 @@ fn drop_unannounced_offer(ready: &Ready) {
     }
 }
 
-// Holds the update as the offer and tells the window, marking a rollback as one.
+// Holds the update as the offer and tells the window, marking a rollback as one, and Windows while put away.
 fn offer(app: &App, ready: Ready) {
     let is_downgrade = order_of(&ready) == VersionOrder::RemoteOlder;
     let mut info = json!({
@@ -341,9 +354,18 @@ fn offer(app: &App, ready: Ready) {
         info["rollbackAllowed"] = json!(true);
     }
     log::info!("Offering launcher {} v{}.", if is_downgrade { "rollback to" } else { "update" }, ready.release.version);
+    let version = ready.release.version.clone();
+    let failed_before = updates_dir(app).is_some_and(|dir| auto_attempts_exhausted(&dir, &ready));
     *OFFER.write() = Some(ready);
     *LAST_ERROR.write() = None;
     let _ = app.emit("launcher-update-available", info);
+    if !is_downgrade && !failed_before {
+        use super::platform::{notify, open_link, Toast};
+        use crate::views::text::{t, tv, Arg};
+        let title = tv("layout.autoRestart.updateReady", &[("version", Arg::Text(version))]);
+        let toast = Toast::new("launcher-update", title, t("layout.autoRestart.restartToInstall"));
+        notify(app, toast.opens(open_link("home", None)));
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -434,10 +456,21 @@ async fn check(app: &App, at_start: bool) -> Result<(), CheckError> {
     }
     let ready = match ready_on_disk(&dir).filter(|ready| ready.release == release) {
         Some(ready) if still_whole(&dir, &ready).await => ready,
-        _ => download(&dir, &release).await?,
+        _ => {
+            if let Some(why) = auto_install_blocker(app) {
+                log::info!("Launcher update v{} is downloaded later, as {why}.", release.version);
+                check_when_idle(app);
+                return Ok(());
+            }
+            download(&dir, &release).await?
+        }
     };
-    if let Some(install) = install_dir() {
-        stage(&setup_path(&dir, &ready), &install).await;
+    match (install_dir(), auto_install_blocker(app)) {
+        (Some(install), None) => {
+            stage(&setup_path(&dir, &ready), &install).await;
+        }
+        (Some(_), Some(why)) => log::info!("Launcher update v{} is not unpacked ahead, as {why}.", release.version),
+        (None, _) => {}
     }
     if GENERATION.load(Ordering::SeqCst) != generation {
         discard(&dir);
@@ -474,6 +507,26 @@ fn spawn_check(app: &App, reason: &'static str) {
     host::spawn(async move { run_check(&app, reason, false).await });
 }
 
+// Checks again once no game or download runs, so an update held back by one is not left for the next interval.
+fn check_when_idle(app: &App) {
+    if WAITING_FOR_IDLE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    host::spawn(async move {
+        loop {
+            tokio::time::sleep(BUSY_RECHECK).await;
+            if auto_install_blocker(&app).is_none() {
+                break;
+            }
+        }
+        WAITING_FOR_IDLE.store(false, Ordering::SeqCst);
+        if checks_on(&app) && !INSTALL_SPAWNED.load(Ordering::SeqCst) {
+            run_check(&app, "a game or download finished", false).await;
+        }
+    });
+}
+
 // Runs the startup install when one is ready, then checks shortly after start and on every interval.
 pub(crate) fn start(app: &App) {
     let app = app.clone();
@@ -485,14 +538,16 @@ pub(crate) fn start(app: &App) {
                 return;
             }
         }
-        tokio::time::sleep(FIRST_CHECK_DELAY).await;
+        tokio::time::sleep(FIRST_CHECK_DELAY + super::http::jitter(FIRST_CHECK_SPREAD)).await;
         let mut at_start = true;
         loop {
             if checks_on(&app) && !INSTALL_SPAWNED.load(Ordering::SeqCst) {
                 run_check(&app, if at_start { "startup" } else { "scheduled" }, at_start).await;
             }
             at_start = false;
-            tokio::time::sleep(next_wait(crate::backend::now_ms(), BACKOFF_UNTIL.load(Ordering::SeqCst))).await;
+            let wait = next_wait(crate::backend::now_ms(), BACKOFF_UNTIL.load(Ordering::SeqCst));
+            let spread = if wait == CHECK_INTERVAL { super::http::jitter(CHECK_SPREAD) } else { Duration::ZERO };
+            tokio::time::sleep(wait + spread).await;
         }
     });
 }
@@ -838,38 +893,98 @@ async fn fetch_signature(url: &str) -> Result<String, String> {
     Ok(super::http::read_text_capped(response, url, SIG_MAX_BYTES).await?.trim().to_string())
 }
 
-// Streams the setup to a file, refusing more bytes than listed, and returns its length and hashes.
-async fn stream_to(url: &str, dest: &Path, size: u64) -> Result<(u64, Vec<u8>, Vec<u8>), String> {
+// Tells whether a ranged answer starts at the byte asked for, from its Content-Range header.
+fn range_starts_at(headers: &reqwest::header::HeaderMap, from: u64) -> bool {
+    headers
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|range| range.trim().strip_prefix("bytes "))
+        .and_then(|range| range.split('-').next())
+        .and_then(|start| start.trim().parse::<u64>().ok())
+        == Some(from)
+}
+
+// Streams the setup on from where a cut-off download stopped and returns the file's length.
+async fn stream_to(url: &str, dest: &Path, size: u64) -> Result<u64, String> {
     use futures::StreamExt;
     use tokio::io::AsyncWriteExt;
 
-    let response = client()
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("the setup download failed: {}", super::http::describe(&e)))?;
-    if !response.status().is_success() {
-        return Err(format!("the setup download answered HTTP {}", response.status().as_u16()));
+    let kept = std::fs::metadata(dest).map(|meta| meta.len()).unwrap_or(0);
+    if kept == size {
+        return Ok(kept);
     }
-    if let Some(announced) = response.content_length().filter(|announced| *announced != size) {
+    let from = if kept > size { 0 } else { kept };
+    let mut request = client().get(url);
+    if from > 0 {
+        request = request.header(reqwest::header::RANGE, format!("bytes={from}-"));
+    }
+    let response =
+        request.send().await.map_err(|e| format!("the setup download failed: {}", super::http::describe(&e)))?;
+    let status = response.status().as_u16();
+    if status == 416 {
+        let _ = std::fs::remove_file(dest);
+        return Err("the cut-off setup download no longer fits, it starts over next time".into());
+    }
+    if !response.status().is_success() {
+        return Err(format!("the setup download answered HTTP {status}"));
+    }
+    let start = if status == 206 && range_starts_at(response.headers(), from) { from } else { 0 };
+    if status == 206 && start == 0 {
+        let _ = std::fs::remove_file(dest);
+        return Err("GitHub answered a different range, the setup download starts over next time".into());
+    }
+    if let Some(announced) = response.content_length().filter(|announced| start + *announced != size) {
         return Err(format!("GitHub sent {announced} bytes for a setup it lists at {size}"));
     }
-    let mut file =
-        tokio::fs::File::create(dest).await.map_err(|e| format!("could not create {}: {e}", dest.display()))?;
-    let (mut sha512, mut sha256, mut len) = (Sha512::new(), Sha256::new(), 0u64);
+    let opened = if start > 0 {
+        tokio::fs::OpenOptions::new().append(true).open(dest).await
+    } else {
+        tokio::fs::File::create(dest).await
+    };
+    let mut file = opened.map_err(|e| format!("could not open {}: {e}", dest.display()))?;
+    let mut len = start;
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| format!("the setup download broke off: {}", super::http::describe(&e)))?;
         len += chunk.len() as u64;
         if len > size {
+            drop(file);
+            let _ = std::fs::remove_file(dest);
             return Err(format!("GitHub sent more than the {size} bytes it lists"));
         }
-        sha512.update(&chunk);
-        sha256.update(&chunk);
         file.write_all(&chunk).await.map_err(|e| format!("could not write the setup: {e}"))?;
     }
     file.flush().await.map_err(|e| format!("could not write the setup: {e}"))?;
+    Ok(len)
+}
+
+// Reads a file through and gives its length, sha512 and sha256.
+fn hashes_of(path: &Path) -> std::io::Result<(u64, Vec<u8>, Vec<u8>)> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let (mut sha512, mut sha256) = (Sha512::new(), Sha256::new());
+    let mut buf = vec![0u8; 1 << 20];
+    let mut len = 0u64;
+    loop {
+        let read = file.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        sha512.update(&buf[..read]);
+        sha256.update(&buf[..read]);
+        len += read as u64;
+    }
     Ok((len, sha512.finalize().to_vec(), sha256.finalize().to_vec()))
+}
+
+// Deletes everything in the download folder except the cut-off setup of this release.
+fn keep_only_part(folder: &Path, part: &Path) {
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path != part {
+            let _ = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+        }
+    }
 }
 
 // Downloads and checks a release's signature and setup, then records it as ready.
@@ -889,11 +1004,18 @@ async fn download(dir: &Path, release: &Release) -> Result<Ready, CheckError> {
     }
     let signature = fetch_signature(sig_url).await?;
     let folder = download_dir(dir);
-    let _ = std::fs::remove_dir_all(&folder);
-    std::fs::create_dir_all(&folder).map_err(|e| format!("could not create {}: {e}", folder.display()))?;
     let part = folder.join(format!("{}.part", release.setup_name));
+    keep_only_part(&folder, &part);
+    std::fs::create_dir_all(&folder).map_err(|e| format!("could not create {}: {e}", folder.display()))?;
     let started = Instant::now();
-    let fetched = stream_to(&release.setup_url, &part, release.size).await;
+    stream_to(&release.setup_url, &part, release.size).await.map_err(CheckError::Failed)?;
+    let hashing = part.clone();
+    let hashed = host::spawn_blocking(move || hashes_of(&hashing)).await;
+    let fetched = match hashed {
+        Ok(Ok(hashes)) => Ok(hashes),
+        Ok(Err(e)) => Err(format!("could not read the downloaded setup: {e}")),
+        Err(e) => Err(format!("could not read the downloaded setup: {e}")),
+    };
     let checked = fetched.map_err(CheckError::Failed).and_then(|(len, sha512, sha256)| {
         if len != release.size {
             return Err(refuse(format!("the setup is {len} bytes, but GitHub lists {}", release.size)));
@@ -1077,6 +1199,28 @@ fn auto_attempts_exhausted(dir: &Path, ready: &Ready) -> bool {
     read_attempts(dir).is_some_and(|marker| marker.covers(ready, host::VERSION) && marker.exhausted())
 }
 
+// Keeps the notes of the release being installed, so the updated launcher can show what is new once.
+fn keep_whats_new(dir: &Path, release: &Release) {
+    let note = json!({ "version": release.version, "notes": release.notes });
+    if let Err(e) = write_json(&dir.join(WHATS_NEW_NAME), &note) {
+        log::warn!("install-and-restart: could not keep the release notes for after the update: {e}");
+    }
+}
+
+// Returns the kept release notes once when they belong to this version, deleting the note either way.
+fn take_whats_new_from(dir: &Path, version: &str) -> Option<Value> {
+    let path = dir.join(WHATS_NEW_NAME);
+    let note: Value = serde_json::from_slice(&std::fs::read(&path).ok()?).unwrap_or(Value::Null);
+    let _ = std::fs::remove_file(&path);
+    (note["version"].as_str() == Some(version)).then_some(note)
+}
+
+// Hands the window what is new in this version once after an update, or nothing.
+pub(crate) async fn take_whats_new(app: &App) -> Result<Value, String> {
+    let note = updates_dir(app).and_then(|dir| take_whats_new_from(&dir, host::VERSION));
+    Ok(ok_with(json!({ "whatsNew": note })))
+}
+
 // Tells whether start-on-boot is on with a minimized or tray start.
 fn boot_action_hides_window(start_on_boot: &Value, action: &Value) -> bool {
     *start_on_boot == Value::Bool(true) && matches!(action.as_str(), Some("minimized") | Some("tray"))
@@ -1174,6 +1318,7 @@ async fn hand_off(app: &App, auto: bool) -> Result<InstallOutcome, String> {
     if let Err(e) = record_attempt(&dir, &ready, host::VERSION) {
         log::warn!("install-and-restart: could not record the update attempt: {e}");
     }
+    keep_whats_new(&dir, &ready.release);
     spawn_setup(&setup_path(&dir, &ready), setup_args(std::process::id(), &install, headless)).map_err(|e| {
         log::warn!("install-and-restart: {e}");
         SETUP_WONT_START.to_string()
@@ -1365,6 +1510,7 @@ mod tests {
             prerelease,
             html_url: format!("https://github.com/Peebify-Launcher/peebify-launcher-lite/releases/tag/{tag}"),
             assets: names.iter().map(|name| asset(name)).collect(),
+            body: String::new(),
         }
     }
 
@@ -1377,6 +1523,7 @@ mod tests {
             size: 1,
             sha256_hex: None,
             sig_url: None,
+            notes: String::new(),
         }
     }
 

@@ -40,7 +40,7 @@ use crate::views::data::{
 use crate::views::events::{accelerator_of, capture_hint, Keys, KeysProps, ShortcutCapture};
 use crate::views::ipc::{
     audio_track_label, channel_label, choose_capture_folder, discord_clients, get_loader_settings, get_overlay_config,
-    hotkey_label, open_capture_folder, open_logs_folder, reset_capture_folder, select_game_icon_file,
+    hotkey_label, open_capture_folder, open_logs_folder, reset_capture_folder, save_diagnostics, select_game_icon_file,
     select_wallpaper_file, set_loader_setting, set_overlay_hotkey, set_setting, toggled_audio_tracks,
     wipe_launcher_data, DiscordClient, LoaderSetting, LoaderSettingKind, MediaSlice, MediaType, OverlayAudioTrack,
     OverlayConfig,
@@ -1029,10 +1029,21 @@ fn clear_launcher_data(cx: &mut Cx<'_>) {
     wipe_launcher_data(cx, |cx, _, _| set_wiping(cx, false));
 }
 
+// Shows a toast once the diagnostics zip is saved; a failure is already told by the call.
+fn tell_diagnostics_saved(cx: &mut Cx<'_>, saved: bool) {
+    if !saved {
+        return;
+    }
+    let (title, text) = (t("settings.diagnostics.savedTitle"), t("settings.diagnostics.savedText"));
+    cx.stores.notifications.toast(Notice::new(NotifType::Success, title, text), now_ms());
+    cx.stores.changed.insert(Changed::NOTIFICATIONS);
+}
+
 // Runs a settings action button, asking for confirmation before clearing launcher data.
 fn on_action(cx: &mut Cx<'_>, id: &str) {
     match id {
         "openLogs" => open_logs_folder(cx),
+        "saveDiagnostics" => save_diagnostics(cx, |cx, _, saved| tell_diagnostics_saved(cx, saved)),
         CLEAR_DATA if !wiping(cx) => {
             let confirm = Confirm {
                 title: t("settings.clearData.confirmTitle"),
@@ -5370,7 +5381,7 @@ mod tests {
         let games = GameId::BASE.to_vec();
         assert_eq!(rail_window(&games, games[0]), games[..5].to_vec());
         assert_eq!(rail_window(&games, games[6]), games[4..9].to_vec());
-        assert_eq!(rail_window(&games, games[15]), games[11..16].to_vec());
+        assert_eq!(rail_window(&games, games[17]), games[13..18].to_vec());
         assert_eq!(rail_window(&games[..3], games[1]), games[..3].to_vec());
     }
 

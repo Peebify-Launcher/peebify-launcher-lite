@@ -494,7 +494,7 @@ impl Record {
     fn conceal(&mut self, scene: &mut Scene, id: NodeId) {
         if let Some(entry) = self.entries.get_mut(&id) {
             if entry.veiled.is_none() {
-                entry.veiled = Some(scene.node(id).map_or(1.0, |node| node.opacity.rest));
+                entry.veiled = Some(scene.node(id).map_or(1.0, |node| node.bound(Property::Opacity)));
                 scene.set(id, Property::Opacity, 0.0);
             }
         }
@@ -1249,6 +1249,23 @@ mod tests {
         scene.set_style(c, Style::default());
         laid_out(&mut scene);
         assert_eq!(scene.laid(c), None);
+    }
+
+    #[test]
+    fn a_node_hidden_before_its_fade_in_begins_comes_back_at_the_opacity_it_was_fading_to() {
+        let mut scene = fresh(1.0);
+        let root = scene.root();
+        let shown = Style { size: (px(50.0), px(20.0)), ..flow() };
+        let pane = styled(&mut scene, root, Content::Group, Style { display: Display::None, ..shown.clone() });
+        scene.set(pane, Property::Opacity, 0.0);
+        scene.ask(pane, &[(Property::Opacity, 0.4)], Motion::Instant, Duration::from_millis(50), false);
+        scene.ask(pane, &[(Property::Opacity, 1.0)], Motion::Instant, Duration::from_millis(100), false);
+        laid_out(&mut scene);
+        let now = Instant::now();
+        assert_eq!(scene.value(pane, Property::Opacity, now), 0.0);
+        scene.set_style(pane, shown);
+        laid_out(&mut scene);
+        assert_eq!(scene.value(pane, Property::Opacity, now), 1.0);
     }
 
     #[test]

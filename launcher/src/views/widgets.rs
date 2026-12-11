@@ -42,7 +42,7 @@ use crate::views::data::{base_of, GameId};
 use crate::views::dialogs::{InstallModalBody, InstallProps};
 use crate::views::ipc::open_external;
 use crate::views::menus::{Hint, HintProps, Placement};
-use crate::views::store::{self, Changed, Confirm, Modal as StoreModal};
+use crate::views::store::{self, Changed, Confirm, ConfirmExtra, Modal as StoreModal};
 use crate::views::text::{formatted, t, tv, Arg, Formatted, Span};
 use crate::views::{
     black, hairline, pill, text, white, InputLook, Recipe, ACCENT_B, BACKDROP, DANGER_SOFT, RADIUS_KEY, RADIUS_SMALL,
@@ -502,7 +502,9 @@ impl ActionButton {
         let rest = plate(skin.fill, Some((skin.border, skin.dashed)), radius);
         let hover = plate(skin.hover_fill, Some((skin.hover_border, skin.dashed)), radius);
         let press_scale = (!compact).then_some(PRESS);
+        let bare = props.label.is_empty() && props.icon.is_some();
         let (padding, height) = match props.size {
+            Size::Md if bare => (pad(11.0, 10.0), Dim::Auto),
             Size::Md => (pad(17.0, 10.0), Dim::Auto),
             Size::Sm => (pad(15.0, 1.0), Dim::Px(34.0)),
             Size::Compact => (pad(13.0, 8.0), Dim::Auto),
@@ -512,7 +514,7 @@ impl ActionButton {
             direction: if stacked { Direction::Column } else { Direction::Row },
             align: if stacked { Align::Start } else { Align::Center },
             justify: Align::Center,
-            gap: (if compact { 0.0 } else { 8.0 }, 0.0),
+            gap: (if compact || bare { 0.0 } else { 8.0 }, 0.0),
             padding,
             size: (Dim::Auto, height),
             shrink: if compact { 0.0 } else { 1.0 },
@@ -3003,8 +3005,8 @@ impl DialogButton {
 }
 
 // ------------ Confirm Body ------------
-// A question with a title, a message and Cancel beside the confirm button; with no cancel label it is a notice.
-// The confirm button takes the focus, except on a dangerous question, where Cancel does.
+// A question with a title, a message, Cancel, maybe a second choice, and the confirm button; with no cancel label it
+// is a notice. The confirm button takes the focus, except on a dangerous question, where Cancel does.
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ConfirmProps {
@@ -3014,6 +3016,7 @@ pub struct ConfirmProps {
     pub cancel_label: Option<Option<String>>,
     pub danger: bool,
     pub list: Vec<String>,
+    pub extra_label: Option<String>,
 }
 
 impl ConfirmProps {
@@ -3026,6 +3029,7 @@ impl ConfirmProps {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfirmOut {
     Confirmed,
+    Extra,
     Close,
 }
 
@@ -3038,6 +3042,7 @@ pub struct ConfirmBody {
     list: (NodeId, Option<NodeId>),
     buttons: NodeId,
     cancel: Option<DialogButton>,
+    extra: Option<DialogButton>,
     confirm: Option<DialogButton>,
     props: ConfirmProps,
 }
@@ -3056,6 +3061,12 @@ fn cancel_props(props: &ConfirmProps) -> Option<DialogButtonProps> {
         Some(Some(label)) => label.clone(),
         None => text::t("common.cancel"),
     };
+    Some(DialogButtonProps { label, tone: Tone::Secondary, icon: None, disabled: false })
+}
+
+// Returns the second choice's button props, or nothing when the question has none.
+fn extra_props(props: &ConfirmProps) -> Option<DialogButtonProps> {
+    let label = props.extra_label.clone()?;
     Some(DialogButtonProps { label, tone: Tone::Secondary, icon: None, disabled: false })
 }
 
@@ -3078,6 +3089,7 @@ impl ConfirmBody {
                 list: (node, None),
                 buttons: node,
                 cancel: None,
+                extra: None,
                 confirm: None,
                 props: ConfirmProps::default(),
             };
@@ -3110,6 +3122,7 @@ impl ConfirmBody {
             list: (list, None),
             buttons,
             cancel: None,
+            extra: None,
             confirm: None,
             props: ConfirmProps::default(),
         };
@@ -3139,10 +3152,13 @@ impl ConfirmBody {
         }
     }
 
-    // Returns Close for Cancel and Confirmed for the confirm button.
+    // Returns Close for Cancel, Extra for the second choice and Confirmed for the confirm button.
     pub fn event(&mut self, cx: &mut Cx, event: &Event) -> Option<ConfirmOut> {
         if self.cancel.as_mut().and_then(|button| button.event(cx, event)).is_some() {
             return Some(ConfirmOut::Close);
+        }
+        if self.extra.as_mut().and_then(|button| button.event(cx, event)).is_some() {
+            return Some(ConfirmOut::Extra);
         }
         self.confirm.as_mut().and_then(|button| button.event(cx, event)).map(|_| ConfirmOut::Confirmed)
     }
@@ -3177,7 +3193,7 @@ impl ConfirmBody {
         self.list = (frame, scroll);
     }
 
-    // Draws the title, message and warning sign and adds or drops the Cancel and confirm buttons.
+    // Draws the title, message and warning sign and adds or drops the Cancel, second choice and confirm buttons.
     fn dress(&mut self, cx: &mut Cx, props: ConfirmProps) {
         let Some(scene) = cx.scene() else {
             return;
@@ -3220,6 +3236,22 @@ impl ConfirmBody {
                 }
             }
         }
+        match (extra_props(&props), self.extra.as_mut()) {
+            (Some(wanted), Some(button)) => button.set(cx, wanted),
+            (Some(wanted), None) => {
+                let button = DialogButton::plant(cx, self.buttons, wanted);
+                let at = usize::from(self.cancel.is_some());
+                if let Some(scene) = cx.scene() {
+                    scene.reorder(button.node, at);
+                }
+                self.extra = Some(button);
+            }
+            (None, _) => {
+                if let Some(button) = self.extra.take() {
+                    button.remove(cx);
+                }
+            }
+        }
         match self.confirm.as_mut() {
             Some(button) => button.set(cx, confirm_props(&props)),
             None => self.confirm = Some(DialogButton::plant(cx, self.buttons, confirm_props(&props))),
@@ -3233,7 +3265,7 @@ impl ConfirmBody {
 // game's regions) stays and redraws. Anything else closes it and opens the new one, kept drawn until gone.
 
 enum Shown {
-    Confirm { body: ConfirmBody, run: store::Run },
+    Confirm { body: ConfirmBody, run: store::Run, extra: Option<ConfirmExtra> },
     Install(InstallModalBody),
 }
 
@@ -3279,8 +3311,8 @@ fn frame_of(wanted: &StoreModal) -> ModalProps {
     ModalProps { width, labelled_by: None, description, dismiss_on_backdrop, grow }
 }
 
-// Returns the confirm body props for a store confirm, with the list of lines shown under its message.
-fn confirm_of(confirm: &Confirm, list: &[String]) -> ConfirmProps {
+// Returns the confirm body props for a store confirm, with the lines under its message and any second choice.
+fn confirm_of(confirm: &Confirm, list: &[String], extra: Option<&ConfirmExtra>) -> ConfirmProps {
     ConfirmProps {
         title: confirm.title.clone(),
         message: confirm.message.clone(),
@@ -3288,6 +3320,7 @@ fn confirm_of(confirm: &Confirm, list: &[String]) -> ConfirmProps {
         cancel_label: confirm.cancel_label.clone(),
         danger: confirm.danger,
         list: list.to_vec(),
+        extra_label: extra.map(|extra| extra.label.clone()),
     }
 }
 
@@ -3310,6 +3343,7 @@ impl ModalRoot {
             self.refresh(cx, wanted);
             return;
         }
+        self.cancel_replaced(cx);
         self.dismiss(cx);
         if let Some(wanted) = wanted {
             self.show(cx, wanted);
@@ -3329,11 +3363,16 @@ impl ModalRoot {
         };
         let closing = modal.event(cx, event) == Some(ModalOut::Close);
         let closed = match shown {
-            Shown::Confirm { body, run } => {
+            Shown::Confirm { body, run, extra } => {
                 let out = if closing { Some(body.dismissed()) } else { body.event(cx, event) };
-                if out == Some(ConfirmOut::Confirmed) {
-                    let run = run.clone();
-                    cx.after(Duration::ZERO, move |cx, screens| run(cx, screens));
+                let then = match out {
+                    Some(ConfirmOut::Confirmed) => Some(run.clone()),
+                    Some(ConfirmOut::Extra) => extra.as_ref().map(|extra| extra.run.clone()),
+                    Some(ConfirmOut::Close) => extra.as_ref().map(|extra| extra.on_cancel.clone()),
+                    None => None,
+                };
+                if let Some(then) = then {
+                    cx.after(Duration::ZERO, move |cx, screens| then(cx, screens));
                 }
                 out.is_some()
             }
@@ -3379,8 +3418,9 @@ impl ModalRoot {
         let (title, first, shown) = match wanted {
             StoreModal::Confirm(confirm) => {
                 let list = cx.stores.modal.listed.clone();
-                let body = ConfirmBody::plant(cx, modal.body, confirm_of(&confirm, &list));
-                (body.title, body.first(), Shown::Confirm { body, run: confirm.on_confirm.clone() })
+                let extra = cx.stores.modal.extra.clone();
+                let body = ConfirmBody::plant(cx, modal.body, confirm_of(&confirm, &list, extra.as_ref()));
+                (body.title, body.first(), Shown::Confirm { body, run: confirm.on_confirm.clone(), extra })
             }
             StoreModal::Install(id) => {
                 let body = InstallModalBody::plant(cx, modal.body, InstallProps { id });
@@ -3390,6 +3430,14 @@ impl ModalRoot {
         modal.set(cx, ModalProps { labelled_by: Some(title), ..props });
         modal.trap(cx, first);
         self.open = Some((modal, shown));
+    }
+
+    // Runs the cancel of an open question with a second choice that another dialog or a close replaces.
+    fn cancel_replaced(&mut self, cx: &mut Cx) {
+        if let Some((_, Shown::Confirm { extra: Some(extra), .. })) = &self.open {
+            let then = extra.on_cancel.clone();
+            cx.after(Duration::ZERO, move |cx, screens| then(cx, screens));
+        }
     }
 
     // Starts closing the open dialog and keeps it drawn until it has gone.
@@ -4354,9 +4402,31 @@ mod tests {
         assert_eq!((confirm_props(&danger).tone, confirm_props(&danger).label.as_str()), (Tone::Primary, "Delete"));
         let notice = ConfirmProps { cancel_label: Some(None), ..props.clone() };
         assert!(notice.notice() && cancel_props(&notice).is_none());
-        let named = ConfirmProps { cancel_label: Some(Some("Keep".into())), ..props };
+        let named = ConfirmProps { cancel_label: Some(Some("Keep".into())), ..props.clone() };
         assert_eq!(cancel_props(&named).map(|button| button.label), Some("Keep".to_string()));
         assert!(!named.notice());
+        assert!(extra_props(&props).is_none());
+        let extra = ConfirmProps { extra_label: Some("Keep running in tray".into()), danger: true, ..props };
+        let button = extra_props(&extra).expect("a second choice");
+        assert_eq!((button.label.as_str(), button.tone), ("Keep running in tray", Tone::Secondary));
+        assert!(!extra.notice() && cancel_props(&extra).is_some(), "a second choice keeps Cancel");
+    }
+
+    #[test]
+    fn a_store_confirm_carries_its_second_choice_into_the_body() {
+        let confirm = Confirm {
+            title: "Quit?".into(),
+            message: "Work runs.".into(),
+            confirm_label: Some("Quit anyway".into()),
+            cancel_label: None,
+            danger: true,
+            on_confirm: Rc::new(|_, _| {}),
+        };
+        assert_eq!(confirm_of(&confirm, &[], None).extra_label, None);
+        let nothing: store::Run = Rc::new(|_, _| {});
+        let extra = ConfirmExtra { label: "Keep running in tray".into(), run: nothing.clone(), on_cancel: nothing };
+        let props = confirm_of(&confirm, &[], Some(&extra));
+        assert_eq!((props.extra_label.as_deref(), props.danger), (Some("Keep running in tray"), true));
     }
 
     #[test]

@@ -210,7 +210,8 @@ pub(super) fn view(service: &ShaderService, game_id: &str, dir: &Path, state: &G
     let windows = compiled_on_d3dscache(state);
     let staged = windows && staged_output(state) && !service.warm_busy(game_id, false);
     let waiting = windows && has_waiting(dir);
-    let running = || service.app.backend().game.is_game_active_id(game_id) || service.exe_running(game_id);
+    let held = service.inner.lock().launching.contains_key(game_id);
+    let running = || (!held && service.app.backend().game.is_game_active_id(game_id)) || service.exe_running(game_id);
     let running = (staged || waiting) && running();
     FoldView { damaged: state.d3dscache.damaged, waits: waits_of(staged, waiting, running, &state.d3dscache.refused) }
 }
@@ -656,9 +657,10 @@ impl ShaderService {
         compiling || inner.exiting.contains_key(game_id)
     }
 
-    // Tells whether the game runs or is starting, ignoring the launcher's own flag before a launch.
+    // Tells whether the game runs or is starting, ignoring the launcher's own flag while its launch waits on shaders.
     pub(super) fn game_running(&self, game_id: &str, when: When) -> bool {
-        let active = when != When::Launch && self.app.backend().game.is_game_active_id(game_id);
+        let held = when == When::Launch || self.inner.lock().launching.contains_key(game_id);
+        let active = !held && self.app.backend().game.is_game_active_id(game_id);
         active || self.exe_running_now(game_id)
     }
 

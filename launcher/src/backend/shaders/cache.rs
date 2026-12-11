@@ -24,7 +24,7 @@ use crate::backend::mods;
 use crate::backend::shaders::amd::fills;
 use crate::backend::shaders::gpu::{self, Caps, Gpu, Vendor};
 use crate::backend::shaders::jobs::Trigger;
-use crate::backend::shaders::status::{game_dir, load_state, update_state, GameState, Unsupported};
+use crate::backend::shaders::status::{game_dir, load_state, update_state, GameState, Reach, Unsupported};
 use crate::backend::shaders::unity::local_low;
 use crate::backend::shaders::{amd, d3dscache, unity, ShaderService};
 use crate::backend::system::host::{self, App};
@@ -93,9 +93,10 @@ impl Folder {
     }
 }
 
-// Returns the cache folder a vendor's driver uses for a graphics API, or nothing for other vendors.
+// Returns the cache folder a vendor's driver uses for a graphics API, or nothing for Vulkan and other vendors.
 pub(super) fn folder(vendor: Vendor, api: &str) -> Option<Folder> {
     match vendor {
+        _ if api == "vulkan" => None,
         Vendor::Nvidia => Some(Folder::Nvidia),
         Vendor::Amd if api == "dx11" => Some(Folder::AmdD3d11),
         Vendor::Amd => Some(Folder::AmdD3d12),
@@ -743,17 +744,25 @@ fn dx_loss(dir: &Path, state: &GameState, gpu: &Gpu) -> Option<CacheLoss> {
     loss(state, caps, limit, seen.as_ref().or(listing.as_deref()), used)
 }
 
+// Returns a Vulkan game's loss: the compile's copy of Unity's cache file gone after one was handed to the game.
+fn pso_loss(dir: &Path, state: &GameState) -> Option<CacheLoss> {
+    let handed = !state.pso.handed.is_empty();
+    (handed && !dir.join(unity::PSO_PENDING).is_file()).then_some(CacheLoss::Gone)
+}
+
 // Returns how a game's compiled cache was lost under the same driver, logging each new finding once.
 pub(super) fn cache_loss(game_id: &str, dir: &Path, state: &GameState, gpu: &Gpu) -> Option<CacheLoss> {
     let same_driver = gpu.driver_id.is_empty() || gpu.driver_id == state.driver;
     let (d3d12, dx_counts) = (d3dscache::decides(state), d3dscache::dx_counts(state));
-    if (state.warmed_files.is_empty() && !d3d12) || !same_driver {
+    let vulkan = state.api == "vulkan";
+    if (state.warmed_files.is_empty() && !d3d12 && !vulkan) || !same_driver {
         return None;
     }
-    let dx = (!d3d12 || dx_counts).then(|| dx_loss(dir, state, gpu)).flatten();
+    let dx = || (!d3d12 || dx_counts).then(|| dx_loss(dir, state, gpu)).flatten();
     let found = match d3d12 {
-        true => d3dscache::combined(d3dscache::d3d12_loss(game_id, dir, state), dx, dx_counts),
-        false => dx,
+        _ if vulkan => pso_loss(dir, state),
+        true => d3dscache::combined(d3dscache::d3d12_loss(game_id, dir, state), dx(), dx_counts),
+        false => dx(),
     };
     if changed(locked(&LOGGED).get_or_insert_default(), game_id, found) {
         if let Some(found) = found {
@@ -895,6 +904,11 @@ pub(super) fn is_directx(api: &str) -> bool {
     matches!(api, "dx11" | "dx12")
 }
 
+// Tells whether Peebify can compile shaders for an API: DirectX 11 or 12, or Vulkan.
+pub(super) fn can_compile(api: &str) -> bool {
+    is_directx(api) || api == "vulkan"
+}
+
 // Returns the API choice and arguments a launch would use right now, mods and player flags first.
 fn launch_now(app: &App, game_id: &str, profile: &Value) -> Launch {
     let forced = game_profiles::mod_force_dx11_args(profile);
@@ -962,7 +976,7 @@ pub(super) fn profile_apis(profile: &Value, current: &str) -> Vec<String> {
 
 // ------------ Noting Runs ------------
 // A launch notes its choice and arguments. After a session and before a Unity scan, a changed log is kept with its
-// launch and the build's renderers are read again; a last run on another API than planned is logged.
+// launch and the build's renderers are read again; a run on another API is logged; a Vulkan run judges the cache file.
 impl ShaderService {
     // Saves the API choice and arguments of the launch being made.
     pub(super) fn note_launch(&self, game_id: &str) {
@@ -981,17 +995,19 @@ impl ShaderService {
         let Ok((_, exe, _)) = self.locate(game_id).await else {
             return;
         };
-        let log = shaders.log.map(str::to_string);
+        let dir = game_dir(&self.app, game_id);
+        let (log, delivered) = (shaders.log.map(str::to_string), load_state(&dir).pso.delivered_ms);
         let read = host::spawn_blocking(move || {
             let data_dir = unity::data_dir(&exe)?;
-            Some((unity::last_run(&data_dir, log.as_deref()), unity::build_apis(&data_dir)))
+            let taken = delivered.and_then(|since| unity::pso_taken(&data_dir, log.as_deref(), since));
+            Some((unity::last_run(&data_dir, log.as_deref()), unity::build_apis(&data_dir), taken))
         });
-        let Ok(Some((ran, build))) = read.await else {
+        let Ok(Some((ran, build, taken))) = read.await else {
             return;
         };
         let build: Vec<String> = build.into_iter().map(str::to_string).collect();
         let mut noted = false;
-        let saved = update_state(&game_dir(&self.app, game_id), |state| {
+        let saved = update_state(&dir, |state| {
             let fresh = ran.filter(|(_, log)| state.api_seen.last_run.as_ref().is_none_or(|run| run.log != *log));
             noted = fresh.is_some();
             state.api_seen.build = build;
@@ -999,14 +1015,36 @@ impl ShaderService {
                 let launch = state.api_seen.launched.clone();
                 state.api_seen.last_run = Some(LastRun { api: api.to_string(), log, launch });
             }
+            if let Some(took) = taken.filter(|_| state.pso.delivered_ms == delivered) {
+                judge_pso(state, took);
+            }
         });
         let Ok(state) = saved else {
             return;
         };
+        match taken {
+            Some(true) => log::info!("shaders: {game_id} took the compiled Vulkan cache Peebify handed it"),
+            Some(false) => log::warn!(
+                "shaders: {game_id} refused the header of the Vulkan cache Peebify handed it and built its pipelines \
+                 itself, so that header isn't handed over again"
+            ),
+            None => {}
+        }
         let planned = api_for(&self.app, game_id, profile, &state);
         if let Some(run) = state.api_seen.last_run.as_ref().filter(|run| noted && run.api != planned) {
             log::info!("shaders: {game_id}'s last run used {}, but its shaders are planned for {planned}", run.api);
         }
+    }
+}
+
+// Notes whether the game took the cache file handed to it, keeping a refused header so it isn't handed over again.
+fn judge_pso(state: &mut GameState, took: bool) {
+    state.pso.delivered_ms = None;
+    if !took {
+        state.pso.refused = state.pso.header.clone();
+    }
+    if let Some(compile_ms) = state.complete_ms {
+        state.reach = Some(Reach { compile_ms, reached: took });
     }
 }
 
@@ -1881,5 +1919,33 @@ mod tests {
         assert_eq!(back.api_seen, state.api_seen);
         let older: GameState = serde_json::from_str(r#"{"driver":"d","api":"dx11"}"#).unwrap();
         assert_eq!(older.api_seen, ApiSeen::default());
+    }
+
+    #[test]
+    fn a_vulkan_games_cache_is_its_copy_of_unitys_file_and_its_next_run_judges_the_handover() {
+        let dir = temp_dir("pso");
+        let gpu = Gpu {
+            vendor: Vendor::Nvidia,
+            name: String::new(),
+            luid: 0,
+            ids: (0x10de, 0, 0),
+            memory: 0,
+            driver_id: "d".into(),
+            driver_version: String::new(),
+        };
+        let mut state = GameState { api: "vulkan".into(), driver: "d".into(), ..GameState::default() };
+        assert_eq!(cache_loss("v", &dir, &state, &gpu), None, "nothing was handed over yet");
+        state.pso.handed = "9:1".into();
+        assert_eq!(cache_loss("v", &dir, &state, &gpu), Some(CacheLoss::Gone), "the copy is gone");
+        std::fs::write(dir.join(unity::PSO_PENDING), b"pso").unwrap();
+        assert_eq!(cache_loss("v", &dir, &state, &gpu), None);
+        (state.pso.delivered_ms, state.pso.header, state.complete_ms) = (Some(7), "aa".into(), Some(5));
+        let mut refused = state.clone();
+        judge_pso(&mut refused, false);
+        assert_eq!((refused.pso.delivered_ms, refused.pso.refused.as_str()), (None, "aa"));
+        assert_eq!(refused.reach, Some(Reach { compile_ms: 5, reached: false }), "the page says it never reached");
+        judge_pso(&mut state, true);
+        assert_eq!((state.pso.refused.as_str(), state.reach.map(|reach| reach.reached)), ("", Some(true)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

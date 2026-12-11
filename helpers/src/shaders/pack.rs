@@ -8,6 +8,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use super::d3d12::{ComputePso, GraphicsPso, InputElement, StateObject, NONE};
+use super::vulkan;
 
 const MAGIC: &[u8; 8] = b"PBSHPACK";
 const VERSION: u32 = 1;
@@ -28,6 +29,9 @@ const TAG_GRAPHICS12: u8 = b'g';
 const TAG_COMPUTE12: u8 = b'c';
 pub const TAG_STATE12: u8 = b'r';
 pub const TAG_LAYOUT11: u8 = b'L';
+pub const TAG_VK_GRAPHICS: u8 = b'K';
+pub const TAG_VK_COMPUTE: u8 = b'k';
+const ITEM_TAGS: [u8; 6] = [TAG_GRAPHICS12, TAG_COMPUTE12, TAG_STATE12, TAG_LAYOUT11, TAG_VK_GRAPHICS, TAG_VK_COMPUTE];
 pub const TAG_SESSION: u8 = b'M';
 const SESSION_FORMAT: u8 = 1;
 const MAX_LABEL: usize = 32;
@@ -47,6 +51,8 @@ pub enum Record<'a> {
     Compute12(ComputePso),
     State12(Box<StateObject>),
     Layout11(Box<Layout11>),
+    VkGraphics(Box<vulkan::Graphics>),
+    VkCompute(Box<vulkan::Compute>),
     Other { tag: u8, payload: &'a [u8] },
 }
 
@@ -64,6 +70,8 @@ impl Record<'_> {
                 | Record::Compute12(_)
                 | Record::State12(_)
                 | Record::Layout11(_)
+                | Record::VkGraphics(_)
+                | Record::VkCompute(_)
         )
     }
 
@@ -79,6 +87,8 @@ impl Record<'_> {
             Record::Compute12(pso) => pso.keys(),
             Record::State12(object) => object.keys(),
             Record::Layout11(layout) => vec![layout.vs],
+            Record::VkGraphics(pipeline) => pipeline.keys(),
+            Record::VkCompute(pipeline) => pipeline.keys(),
             Record::Blob { .. } | Record::Other { .. } => Vec::new(),
         };
         let mut seen = HashSet::new();
@@ -91,6 +101,8 @@ impl Record<'_> {
             Record::Graphics12(pso) => vec![pso.root_signature],
             Record::Compute12(pso) => vec![pso.root_signature],
             Record::State12(object) => object.roots(),
+            Record::VkGraphics(pipeline) => pipeline.roots(),
+            Record::VkCompute(pipeline) => pipeline.roots(),
             Record::Vertex { .. }
             | Record::Pixel { .. }
             | Record::Compute { .. }
@@ -125,6 +137,8 @@ pub fn encode_into(out: &mut impl Write, record: &Record) -> std::io::Result<()>
         Record::Compute12(pso) => (TAG_COMPUTE12, Cow::Owned(pso.encode())),
         Record::State12(object) => (TAG_STATE12, Cow::Owned(object.encode())),
         Record::Layout11(layout) => (TAG_LAYOUT11, Cow::Owned(layout.encode())),
+        Record::VkGraphics(pipeline) => (TAG_VK_GRAPHICS, Cow::Owned(pipeline.encode())),
+        Record::VkCompute(pipeline) => (TAG_VK_COMPUTE, Cow::Owned(pipeline.encode())),
         Record::Other { tag, payload } => (*tag, Cow::Borrowed(payload)),
     };
     out.write_all(&[tag])?;
@@ -180,6 +194,8 @@ fn decode(tag: u8, payload: &[u8]) -> Option<Record<'_>> {
         TAG_COMPUTE12 => Record::Compute12(ComputePso::decode(payload)?),
         TAG_STATE12 if 5 + payload.len() <= MAX_ITEM_BYTES => Record::State12(Box::new(StateObject::decode(payload)?)),
         TAG_LAYOUT11 => Record::Layout11(Box::new(Layout11::decode(payload)?)),
+        TAG_VK_GRAPHICS => Record::VkGraphics(Box::new(vulkan::Graphics::decode(payload)?)),
+        TAG_VK_COMPUTE => Record::VkCompute(Box::new(vulkan::Compute::decode(payload)?)),
         TAG_VERTEX | TAG_PIXEL | TAG_COMPUTE | TAG_GEOMETRY | TAG_TESSELLATION | TAG_STATE12 => return None,
         other => Record::Other { tag: other, payload },
     })
@@ -469,8 +485,8 @@ pub fn walk(mut reader: impl Read + Seek, item_limit: usize, mut found: impl FnM
                 reader.seek_relative(len as i64 - 20)?;
                 found(Found::Blob { key, at: at + 25, len: len - 20 });
             }
-            TAG_GRAPHICS12 | TAG_COMPUTE12 | TAG_STATE12 | TAG_LAYOUT11 if 5 + len > MAX_ITEM_BYTES as u64 => break,
-            TAG_GRAPHICS12 | TAG_COMPUTE12 | TAG_STATE12 | TAG_LAYOUT11 if 5 + len <= item_limit as u64 => {
+            tag if ITEM_TAGS.contains(&tag) && 5 + len > MAX_ITEM_BYTES as u64 => break,
+            tag if ITEM_TAGS.contains(&tag) && 5 + len <= item_limit as u64 => {
                 let mut raw = record.to_vec();
                 raw.resize(5 + len as usize, 0);
                 if reader.read_exact(&mut raw[5..]).is_err() {
@@ -927,6 +943,29 @@ mod tests {
         file.extend(vec![0u8; MAX_ITEM_BYTES - 4]);
         assert_eq!(scan_pack(&mut std::io::Cursor::new(&file[..])).unwrap().good as usize, whole);
         assert!(parse(&file).is_err());
+    }
+
+    #[test]
+    fn vulkan_pipelines_are_items_every_reader_takes_with_their_blobs_as_roots() {
+        let graphics = crate::shaders::vulkan::sample_graphics();
+        let compute = crate::shaders::vulkan::Compute {
+            flags: 0,
+            device: graphics.device,
+            layout: graphics.layout,
+            stage: graphics.stages[0].clone(),
+        };
+        let records = [Record::VkGraphics(Box::new(graphics.clone())), Record::VkCompute(Box::new(compute))];
+        assert!(records.iter().all(Record::is_item));
+        assert_eq!(records[0].roots(), vec![graphics.layout, graphics.render_pass, graphics.device]);
+        assert_eq!(records[1].keys(), vec![[1; 20], graphics.layout, graphics.device]);
+
+        let mut file = header();
+        let raws: Vec<Vec<u8>> = records.iter().map(encode).collect();
+        assert_eq!((raws[0][0], raws[1][0]), (b'K', b'k'), "tags older builds pass over");
+        raws.iter().for_each(|raw| file.extend(raw));
+        assert_eq!(parse(&file).unwrap(), records);
+        let scan = scan_pack(&mut std::io::Cursor::new(&file[..])).unwrap();
+        assert_eq!(scan.items, raws.iter().map(|raw| sha1_of(raw)).collect());
     }
 
     fn element(name: &str, semantic_index: u32, format: u32, slot: u32, offset: u32) -> InputElement {

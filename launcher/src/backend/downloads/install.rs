@@ -294,10 +294,10 @@ impl GameDownloadManager {
         self.install_mirrors(manifest.mirrors.clone());
         prepare_install_dir(dir, &self.profile_id())?;
         manifest.containers.iter().for_each(|c| extract::remove_other_packages(dir, c));
-        engine::keep_only(dir, &manifest.version).await;
         let stage = Stage::at(dir, &manifest.version);
-        if engine::attach_chunks(&mut manifest, &stage) {
-            log::info!("{}: {} is pre-downloaded, so chunks come from disk first.", self.profile_id(), manifest.version);
+        let chunk_dirs = engine::staged_chunk_dirs(dir, &manifest.version);
+        if engine::attach_chunks(&mut manifest, chunk_dirs) {
+            log::info!("{}: chunks for {} come from the pre-download first.", self.profile_id(), manifest.version);
         }
         let placed = engine::place_patches(dir, &stage).await;
         if placed > 0 {
@@ -321,7 +321,7 @@ impl GameDownloadManager {
         let spoken_for = reuse_targets(&reuse, false);
         let patches = delta_plan(self, dir, &manifest, &before.record, &early, &spoken_for, &hashed).await?;
         if !fetch.is_empty() || !manifest.containers.is_empty() {
-            self.ensure_room(&manifest, &fetch, &reuse, &patches, dir).await?;
+            self.ensure_room(&manifest, &fetch, &reuse, &patches, dir, &stage).await?;
         }
         let mut patched = Patching::default();
         if !fetch.is_empty() {
@@ -367,6 +367,7 @@ impl GameDownloadManager {
         reuse: &[Reuse],
         patches: &[Planned<'_>],
         dir: &Path,
+        stage: &Stage,
     ) -> Result<(), String> {
         let (moved, patched) = (reuse_targets(reuse, true), patched_outputs(patches));
         let whole: Vec<Entry> = fetch
@@ -379,7 +380,7 @@ impl GameDownloadManager {
             .collect();
         let download: u64 = whole.iter().map(|f| f.size).sum();
         let (write_bytes, multiplier) = if manifest.containers.is_empty() {
-            (self.update_write_bytes(dir, &whole).await?, 1.0)
+            (self.update_write_bytes(dir, &whole, stage.files()).await?, 1.0)
         } else {
             let unpacked = manifest.listed.iter().map(|f| f.size).sum::<u64>() + manifest.containers.iter().map(|c| c.room).sum::<u64>();
             archive_space(download, unpacked)
@@ -393,11 +394,16 @@ impl GameDownloadManager {
         }
     }
 
-    // Works out on a worker thread how much disk space writing the files needs.
-    async fn update_write_bytes(&self, dir: &Path, files: &[Entry]) -> Result<u64, String> {
-        let (dir, files) = (dir.to_path_buf(), files.to_vec());
-        host::spawn_blocking(move || write_bytes(&dir, &files, peebify_transfer::ledger::CHECKPOINT_BYTES))
-            .await
+    // Works out on a worker thread how much disk space writing the files needs, leaving out pre-downloaded ones.
+    async fn update_write_bytes(&self, dir: &Path, files: &[Entry], staged: PathBuf) -> Result<u64, String> {
+        let (dir, mut files) = (dir.to_path_buf(), files.to_vec());
+        host::spawn_blocking(move || {
+            if staged.is_dir() {
+                files.retain(|entry| entry.chunked() || !whole_at(&staged, entry));
+            }
+            write_bytes(&dir, &files, peebify_transfer::ledger::CHECKPOINT_BYTES)
+        })
+        .await
             .map_err(|e| format!("disk space task panicked: {e}"))
     }
 
@@ -535,7 +541,7 @@ impl GameDownloadManager {
         if publisher.keeps_local_index() {
             validator::write_local_index(dir, &indexed(&manifest, files));
         }
-        engine::forget(dir).await;
+        engine::settle(dir, &manifest.version).await;
         self.report_finalizing(95.0);
         self.finish_completion(dir, &cleaned).await;
         let mut done = cleaned.payload();
@@ -1001,10 +1007,11 @@ pub(in crate::backend) async fn get_install_preview(app: &App, args: &[Value]) -
 }
 
 // ------------ Pre-download ------------
-// Fetches what the next version needs and the installed game cannot give into its staging folder, never into the game.
-// Patches, chunks and whole files are kept apart, and the staging is marked done once every one of them checks out.
+// Fetches what the next version (or an update out while the game runs) needs and the game cannot give into its
+// staging folder, never into the game. Patches, chunks and whole files are kept apart until every one checks out.
 
 const NONE_OFFERED: &str = "No pre-download is offered for this game right now.";
+const PACKAGED: &str = "This update comes in packages, so it is installed once the game is closed.";
 const CHECKING_STAGED: &str = "Checking the pre-downloaded files...";
 
 // Tells whether the folder holds the entry whole at its size, with no unfinished marker beside it.
@@ -1017,8 +1024,8 @@ fn whole_at(dir: &Path, entry: &Entry) -> bool {
 }
 
 impl GameDownloadManager {
-    // Runs the pre-download of the next version into the game's staging folder and returns its result.
-    pub async fn predownload_game(self: &Arc<Self>, dir: &Path) -> Value {
+    // Runs the pre-download of the next version, or the released update with live, into the staging folder.
+    pub async fn predownload_game(self: &Arc<Self>, dir: &Path, live: bool) -> Value {
         let Some(_power) = self.begin() else {
             return err_response("A download is already in progress.");
         };
@@ -1028,7 +1035,7 @@ impl GameDownloadManager {
         let result = if self.is_cancelled() {
             Err("Download aborted by user.".to_string())
         } else {
-            self.stage_next(dir).await
+            self.stage_next(dir, live).await
         };
         self.end();
         self.install_writes.end();
@@ -1041,20 +1048,29 @@ impl GameDownloadManager {
         }
     }
 
-    // Plans the next version against the installed files and fetches what is still missing into the staging folder.
-    async fn stage_next(self: &Arc<Self>, dir: &Path) -> Result<Value, String> {
+    // Plans the next or released version against the installed files and fetches what is missing into the staging.
+    async fn stage_next(self: &Arc<Self>, dir: &Path, live: bool) -> Result<Value, String> {
         let profile = self.profile();
         let publisher = manifest::publisher(profile);
         self.core.stage_round(None);
         self.send_progress(Phase::Scanning, status::FETCHING_CONFIG, json!({}));
         let cx = Cx { app: &self.app, profile, dir, purpose: JobKind::Install, job: self.transfer_job(dir) };
-        let manifest = self.cancellable(publisher.predownload(&cx)).await?.ok_or(NONE_OFFERED)?;
+        let manifest = match live {
+            true => self.cancellable(publisher.manifest(&cx)).await?,
+            false => self.cancellable(publisher.predownload(&cx)).await?.ok_or(NONE_OFFERED)?,
+        };
+        if !manifest.containers.is_empty() {
+            return Err(PACKAGED.to_string());
+        }
         let version = manifest.version.clone();
         let installed = publisher.installed_version(dir);
         if !installed.as_deref().is_some_and(|installed| is_version_newer(&version, installed)) {
             return Err(format!("Version {version} is not newer than the installed game, so nothing is fetched."));
         }
-        engine::keep_only(dir, &version).await;
+        match live {
+            true => engine::drop_reached(dir, installed).await,
+            false => engine::keep_only(dir, &version).await,
+        }
         let stage = Stage::at(dir, &version);
         if stage.is_done(&version) {
             log::info!("{}: version {version} is already pre-downloaded.", self.profile_id());
@@ -1082,6 +1098,8 @@ impl GameDownloadManager {
         };
         let (chunked, whole): (Vec<Entry>, Vec<Entry>) = fetch.into_iter().filter(wanted).partition(Entry::chunked);
 
+        let release_room = self.update_write_bytes(dir, &chunked, PathBuf::new()).await?
+            + apply_room(dir, &patches).await;
         let patch_files = self.unstaged(&stage.patches(), patch_entries(&patches)).await?;
         let whole = self.unstaged(&stage.files(), whole).await?;
         let chunk_dir = stage.chunks();
@@ -1090,8 +1108,8 @@ impl GameDownloadManager {
             .map_err(|e| format!("pre-download planning task panicked: {e}"))?;
         let everything: Vec<Entry> = [patch_files.as_slice(), whole.as_slice(), chunk_list.as_slice()].concat();
         let room: u64 = everything.iter().map(|entry| entry.size).sum();
-        ensure_disk_space(dir, room, 1.0, HEADROOM_INSTALL)?;
         if !everything.is_empty() {
+            ensure_disk_space(dir, room.saturating_add(release_room), 1.0, HEADROOM_INSTALL)?;
             log::info!(
                 "{}: pre-downloading {} patch(es), {} file(s) and {} chunk(s) for {version}, {:.2} GB.",
                 self.profile_id(),
@@ -1557,9 +1575,17 @@ pub(super) fn delta_bytes(deltas: &[(u64, u64, bool)]) -> u64 {
     growth.saturating_add(alone.max(together))
 }
 
-// Returns the disk space the planned patches need, the patch files included.
+// Returns the disk space the planned patches need, counting the patch files not already in place.
 pub(super) async fn patch_room(dir: &Path, planned: &[Planned<'_>]) -> u64 {
-    let patches: u64 = planned.iter().map(|plan| plan.delta.patch.size).sum();
+    let (path, listed) = (dir.to_path_buf(), patch_entries(planned));
+    let fetched = move || listed.iter().filter(|entry| !whole_at(&path, entry)).map(|entry| entry.size).sum::<u64>();
+    let whole: u64 = planned.iter().map(|p| p.delta.patch.size).sum();
+    let patches = host::spawn_blocking(fetched).await.unwrap_or(whole);
+    patches.saturating_add(apply_room(dir, planned).await)
+}
+
+// Returns the disk space applying the planned patches needs, without the patch files.
+pub(super) async fn apply_room(dir: &Path, planned: &[Planned<'_>]) -> u64 {
     let outputs: Vec<Vec<(String, u64)>> =
         planned.iter().map(|plan| plan.outputs.iter().map(|output| (output.path.to_string(), output.size)).collect()).collect();
     let dir = dir.to_path_buf();
@@ -1575,7 +1601,7 @@ pub(super) async fn patch_room(dir: &Path, planned: &[Planned<'_>]) -> u64 {
     })
     .await
     .unwrap_or_default();
-    patches.saturating_add(delta_bytes(&deltas))
+    delta_bytes(&deltas)
 }
 
 // ------------ Applying ------------

@@ -17,7 +17,7 @@ const PKCS8_PREFIX: [u8; 16] =
 const ED25519_OID: [u8; 5] = [0x06, 0x03, 0x2b, 0x65, 0x70];
 const SEED_HEADER: [u8; 4] = [0x04, 0x22, 0x04, 0x20];
 
-pub const TOOLING_MARKERS: &[&str] = &["PEEBIFY_LITE_SIGNING_KEY", ".peebify-signing", "peebify-lite-release.key"];
+pub const TOOLING_MARKERS: &[&str] = &["PEEBIFY_LITE_SIGNING_KEY", ".peebify-signing", "peebify-lite-release.key", "peebify-lite-endpoints.key"];
 
 // Returns the standard base64 alphabet that keys and signatures use.
 fn b64() -> base64::engine::GeneralPurpose {
@@ -27,6 +27,11 @@ fn b64() -> base64::engine::GeneralPurpose {
 // Returns where the signing key lives by default, in the user's .peebify-signing folder.
 pub fn default_key_path() -> PathBuf {
     crate::home_dir().join(".peebify-signing").join("peebify-lite-release.key")
+}
+
+// Returns where the backup signing key lives, beside the release key in the user's .peebify-signing folder.
+pub fn backup_key_path() -> PathBuf {
+    crate::home_dir().join(".peebify-signing").join("peebify-lite-release-backup.key")
 }
 
 // Returns the key to sign with: the path in the key variable, else the default one.
@@ -222,7 +227,7 @@ mod tests {
     #[test]
     fn the_key_lives_only_in_the_lite_places() {
         assert!(default_key_path().ends_with(r".peebify-signing\peebify-lite-release.key"));
-        for marker in [KEY_ENV, ".peebify-signing", "peebify-lite-release.key"] {
+        for marker in [KEY_ENV, ".peebify-signing", "peebify-lite-release.key", "peebify-lite-endpoints.key"] {
             assert!(TOOLING_MARKERS.contains(&marker), "{marker}");
         }
     }

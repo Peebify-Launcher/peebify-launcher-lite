@@ -1007,6 +1007,9 @@ mod tests {
         assert_eq!(kind(b"\0\0\0\x1cftypavis\0\0"), Kind::Avif);
         assert_eq!(kind(&PNG), Kind::Other);
         assert_eq!(kind(b"RIFF"), Kind::Other);
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
         let mut slot = None;
         let avif = b"\0\0\0\x1cftypavif\0\0\0\0";
         let refused = from_bytes(&mut slot, avif, &|| Arc::from(&avif[..]), &want((4, 4), Fit::Cover));

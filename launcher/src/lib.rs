@@ -114,7 +114,7 @@ fn fail_to_start(detail: &str) -> ! {
     std::process::exit(1);
 }
 
-// Logs each panic with its place and backtrace, and shows the failure box when it is fatal at startup.
+// Logs and saves each panic with its place and backtrace, and shows the failure box when it is fatal at startup.
 fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -133,13 +133,12 @@ fn install_panic_hook() {
         let thread = std::thread::current();
         let thread_name = thread.name().unwrap_or("unnamed").to_string();
 
+        let backtrace = std::backtrace::Backtrace::force_capture().to_string();
         backend::system::logger::append(
             "crash",
-            &format!(
-                "panic in thread '{thread_name}' at {location}: {message}\n{}",
-                std::backtrace::Backtrace::force_capture()
-            ),
+            &format!("panic in thread '{thread_name}' at {location}: {message}\n{backtrace}"),
         );
+        backend::system::remote_config::record_crash(&thread_name, &location, &message, &backtrace);
 
         let fatal = cfg!(panic = "abort") || thread_name == "main";
         if fatal && STARTUP_FAILURE_DIALOG.swap(false, Ordering::SeqCst) {
@@ -203,7 +202,7 @@ pub fn run() {
     exit(&host, code);
 }
 
-// Exits when another copy runs, after passing it the start, or when only asked to quit for an update.
+// Exits when another copy runs, after passing it the start, when only asked to quit for an update, or to roll back.
 fn claim_the_single_copy() {
     match backend::system::platform::claim() {
         backend::system::platform::Claim::Second => {
@@ -215,6 +214,10 @@ fn claim_the_single_copy() {
             std::process::exit(0);
         }
         backend::system::platform::Claim::First => {}
+    }
+    if hand_over_failed_update() {
+        backend::system::process::release_bound_helpers();
+        std::process::exit(0);
     }
 }
 
@@ -233,8 +236,11 @@ fn start_background_jobs(host: &App, state: &BackendState) {
         let app = host.clone();
         backend::system::host::spawn_blocking(move || backend::system::platform::heal_startup_registration(&app));
         backend::system::remote_config::start(host);
+        backend::system::remote_config::start_check_ins(host);
+        backend::system::remote_config::start_endpoints(host);
         backend::system::http::start_monitoring(host);
         backend::system::updater::start(host);
+        watch_update_trial(host);
         backend::system::window::start_cover_watch(host);
         backend::system::window::start_display_watch(host);
     }
@@ -303,6 +309,9 @@ fn exit(host: &App, code: i32) -> ! {
         state.window.finish_recording_before_exit();
         state.shaders.on_exit();
         state.config.flush();
+        if code == 0 && (state.window.renderer_signaled() || state.window.tray_active()) {
+            end_update_trial();
+        }
     }
     backend::system::tray::flush();
     backend::library::discord::shutdown();
@@ -311,6 +320,210 @@ fn exit(host: &App, code: i32) -> ! {
     backend::system::logger::end_session("exit");
     backend::system::host::relaunch_if_wanted();
     std::process::exit(code);
+}
+
+// ------------ Update On Trial ------------
+// Setup keeps .backup after an update until the new version has been up for a minute. Each start counts; after two
+// starts that never got there, the next one hands over to setup with --failed-update, which puts the old one back.
+
+const AFTER_RECOVERY_FLAG: &str = "--after-recovery";
+const FAILED_UPDATE_FLAG: &str = "--failed-update";
+const UPDATE_TRIAL_NAME: &str = ".update-trial.json";
+const UPDATE_STATE_NAME: &str = ".update-state.json";
+const UPDATE_BACKUP_DIR: &str = ".backup";
+const SETUP_STUB_NAME: &str = "uninstall.exe";
+const RECOVER_RUN_PREFIX: &str = "peebify-recover";
+const SETUP_RUNNING_MUTEX: &str = r"Local\PeebifyLauncherSetup";
+const UNINSTALL_RUN_EXE: &str = "peebify-uninstall.exe";
+const TRIAL_STARTS: u32 = 2;
+const HEALTHY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateTrial {
+    from: String,
+    to: String,
+    starts: u32,
+    #[serde(default)]
+    healthy: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum TrialStep {
+    Nothing,
+    Drop,
+    Count,
+    RollBack,
+}
+
+// Picks what this start does about an update on trial: nothing, drop a stale trial, count the start or roll back.
+fn trial_step(trial: &UpdateTrial, version: &str, backup: bool, state_file: bool, after_recovery: bool) -> TrialStep {
+    if state_file || after_recovery {
+        TrialStep::Nothing
+    } else if trial.healthy || trial.to != version || !backup {
+        TrialStep::Drop
+    } else if trial.starts >= TRIAL_STARTS {
+        TrialStep::RollBack
+    } else {
+        TrialStep::Count
+    }
+}
+
+// Tells whether setup or its uninstall copy is running, answering yes when it cannot tell.
+fn setup_running() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND};
+    use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+    let name = peebify_helpers::common::wide(SETUP_RUNNING_MUTEX);
+    let handle = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
+    if !handle.is_null() {
+        unsafe { CloseHandle(handle) };
+        return true;
+    }
+    if unsafe { GetLastError() } != ERROR_FILE_NOT_FOUND {
+        return true;
+    }
+    backend::system::process::snapshot_processes()
+        .is_none_or(|processes| processes.iter().any(|(name, _)| name == UNINSTALL_RUN_EXE))
+}
+
+// Returns the folder the running launcher exe is in.
+fn exe_dir() -> Option<std::path::PathBuf> {
+    std::env::current_exe().ok().and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
+}
+
+// Reads the update trial record beside the exe, deleting one that cannot be read.
+fn read_trial(dir: &std::path::Path) -> Option<UpdateTrial> {
+    let path = dir.join(UPDATE_TRIAL_NAME);
+    let bytes = std::fs::read(&path).ok()?;
+    let trial = serde_json::from_slice(&bytes).ok();
+    if trial.is_none() {
+        let _ = std::fs::remove_file(&path);
+    }
+    trial
+}
+
+// Copies setup's stub from the install folder into a fresh temp run folder, so the rollback can replace the original.
+fn copy_recover_stub(dir: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |age| age.as_nanos());
+    let run_dir = std::env::temp_dir().join(format!("{RECOVER_RUN_PREFIX}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&run_dir)?;
+    let stub = run_dir.join(SETUP_STUB_NAME);
+    if let Err(e) = std::fs::copy(dir.join(SETUP_STUB_NAME), &stub) {
+        let _ = std::fs::remove_dir_all(&run_dir);
+        return Err(e);
+    }
+    Ok(stub)
+}
+
+// Counts this start of an updated version on trial and hands one that keeps failing to setup, telling whether it did.
+fn hand_over_failed_update() -> bool {
+    let Some(dir) = exe_dir() else {
+        return false;
+    };
+    let Some(mut trial) = read_trial(&dir) else {
+        return false;
+    };
+    let trial_path = dir.join(UPDATE_TRIAL_NAME);
+    let backup = dir.join(UPDATE_BACKUP_DIR);
+    let after_recovery = std::env::args().any(|a| a == AFTER_RECOVERY_FLAG);
+    let state_file = dir.join(UPDATE_STATE_NAME).is_file();
+    let step = trial_step(&trial, backend::system::host::VERSION, backup.is_dir(), state_file, after_recovery);
+    if step == TrialStep::Drop {
+        drop_trial(&dir);
+        return false;
+    }
+    if step == TrialStep::Nothing {
+        return false;
+    }
+    trial.starts = trial.starts.saturating_add(1);
+    if let Err(e) = serde_json::to_vec(&trial).map_err(|e| e.to_string()).and_then(|bytes| {
+        backend::system::fs_util::write_atomic(&trial_path, &bytes)
+    }) {
+        log::warn!("startup: could not count this start of v{} on trial: {e}", trial.to);
+    }
+    if step == TrialStep::Count {
+        log::info!("startup: v{} is on trial after the update from v{}, start {}", trial.to, trial.from, trial.starts);
+        return false;
+    }
+    let note = format!(
+        "v{} did not start cleanly {} times after the update from v{}, handing it to setup to roll back",
+        trial.to,
+        trial.starts - 1,
+        trial.from
+    );
+    log::error!("startup: {note}");
+    if trial.starts == TRIAL_STARTS + 1 {
+        backend::system::logger::append("crash", &note);
+    }
+    let stub = match copy_recover_stub(&dir) {
+        Ok(stub) => stub,
+        Err(e) => {
+            log::warn!("startup: setup could not be copied to roll back the update: {e}");
+            return false;
+        }
+    };
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    let started = std::process::Command::new(&stub)
+        .args(["--recover", FAILED_UPDATE_FLAG, "--pid", &std::process::id().to_string(), "--install-dir"])
+        .arg(&dir)
+        .creation_flags(DETACHED_PROCESS)
+        .current_dir(stub.parent().unwrap_or(&dir))
+        .spawn();
+    match started {
+        Ok(_) => true,
+        Err(e) => {
+            log::warn!("startup: setup could not start to roll back the update: {e}");
+            if let Some(run_dir) = stub.parent() {
+                let _ = std::fs::remove_dir_all(run_dir);
+            }
+            false
+        }
+    }
+}
+
+// Ends this version's update trial once the window or tray has been up for a minute.
+fn watch_update_trial(host: &App) {
+    if !exe_dir().is_some_and(|dir| dir.join(UPDATE_TRIAL_NAME).is_file()) {
+        return;
+    }
+    let app = host.clone();
+    backend::system::host::spawn(async move {
+        while !app.try_backend().is_some_and(|s| s.window.renderer_signaled() || s.window.tray_active()) {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        tokio::time::sleep(HEALTHY_AFTER).await;
+        let _ = backend::system::host::spawn_blocking(end_update_trial).await;
+    });
+}
+
+// Marks this version healthy, then deletes its trial record and the kept backup.
+fn end_update_trial() {
+    let Some(dir) = exe_dir() else {
+        return;
+    };
+    let Some(mut trial) = read_trial(&dir).filter(|trial| trial.to == backend::system::host::VERSION) else {
+        return;
+    };
+    if !trial.healthy {
+        trial.healthy = true;
+        if let Ok(bytes) = serde_json::to_vec(&trial) {
+            let _ = backend::system::fs_util::write_atomic(&dir.join(UPDATE_TRIAL_NAME), &bytes);
+        }
+    }
+    drop_trial(&dir);
+    log::info!("update: v{} started cleanly after the update from v{}", trial.to, trial.from);
+}
+
+// Deletes the kept backup when no setup needs it, then the trial record once the backup is gone.
+fn drop_trial(dir: &std::path::Path) {
+    let backup = dir.join(UPDATE_BACKUP_DIR);
+    if backup.is_dir() && !dir.join(UPDATE_STATE_NAME).exists() && !setup_running() {
+        let _ = std::fs::remove_dir_all(&backup);
+    }
+    if !backup.exists() {
+        let _ = std::fs::remove_file(dir.join(UPDATE_TRIAL_NAME));
+    }
 }
 
 // ------------ Launcher Entry Tests ------------
@@ -363,5 +576,33 @@ mod tests {
         const PER_MONITOR_V2: isize = -4;
         let same = unsafe { AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), PER_MONITOR_V2) };
         assert_ne!(same, 0);
+    }
+
+    #[test]
+    fn an_update_on_trial_counts_two_starts_then_rolls_back() {
+        let trial = |to: &str, starts: u32| UpdateTrial { from: "1.0.0".into(), to: to.into(), starts, healthy: false };
+        assert_eq!(trial_step(&trial("2.0.0", 0), "2.0.0", true, false, false), TrialStep::Count);
+        assert_eq!(trial_step(&trial("2.0.0", 1), "2.0.0", true, false, false), TrialStep::Count);
+        assert_eq!(trial_step(&trial("2.0.0", 2), "2.0.0", true, false, false), TrialStep::RollBack);
+        assert_eq!(trial_step(&trial("2.0.0", 5), "2.0.0", true, false, true), TrialStep::Nothing);
+        assert_eq!(trial_step(&trial("2.0.0", 5), "2.0.0", true, true, false), TrialStep::Nothing);
+        assert_eq!(trial_step(&trial("2.0.0", 0), "1.0.0", true, false, false), TrialStep::Drop);
+        assert_eq!(trial_step(&trial("2.0.0", 0), "2.0.0", false, false, false), TrialStep::Drop);
+        let healthy = UpdateTrial { healthy: true, ..trial("2.0.0", 2) };
+        assert_eq!(trial_step(&healthy, "2.0.0", true, false, false), TrialStep::Drop);
+    }
+
+    #[test]
+    fn the_rollback_names_match_setup() {
+        let consts = include_str!("../../installer/src/consts.rs");
+        assert!(consts.contains(&format!("pub const UPDATE_TRIAL_NAME: &str = \"{UPDATE_TRIAL_NAME}\";")));
+        assert!(consts.contains(&format!("pub const UPDATE_STATE_NAME: &str = \"{UPDATE_STATE_NAME}\";")));
+        assert!(consts.contains(&format!("pub const BACKUP_DIR_NAME: &str = \"{UPDATE_BACKUP_DIR}\";")));
+        assert!(consts.contains(&format!("pub const UNINSTALLER_NAME: &str = \"{SETUP_STUB_NAME}\";")));
+        let win = include_str!("../../installer/src/win.rs");
+        assert!(win.contains(&format!("HSTRING::from(r\"{SETUP_RUNNING_MUTEX}\")")));
+        let install = include_str!("../../installer/src/install.rs");
+        let prefix = UNINSTALL_RUN_EXE.strip_suffix(".exe").unwrap();
+        assert!(install.contains(&format!("const UNINSTALL_RUN_PREFIX: &str = \"{prefix}\";")));
     }
 }

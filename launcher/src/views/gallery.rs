@@ -32,11 +32,11 @@ use crate::views::actions::{fmt_day_heading, group_by_day, today};
 use crate::views::app::{Cx, Screens};
 use crate::views::assets::{
     css, fade, icon_fallback, icon_src_for, tween, X, ARROW_LEFT, CHECK, CHEVRON_LEFT, CHEVRON_RIGHT, COPY, FADE_MS,
-    FILM, FOLDER_OPEN, HOVER_MS, IMAGE, IMAGES, LOADER_2, PAUSE, PLAY, REFRESH_CW, SETTINGS, STAR, TRASH_2, VOLUME_2,
-    VOLUME_X,
+    FILM, FOLDER_OPEN, HOVER_MS, IMAGE, IMAGES, LOADER_2, PAUSE, PLAY, REFRESH_CW, SCISSORS, SETTINGS, STAR, TRASH_2,
+    VOLUME_2, VOLUME_X,
 };
 use crate::views::data::{game, game_meta, GameId, SettingsCategory};
-use crate::views::ipc::{open_capture_folder, reveal_capture, CaptureDone, MediaItem, MediaKind, MediaSlice};
+use crate::views::ipc::{open_capture_folder, reveal_capture, trim_clip, CaptureDone, MediaItem, MediaKind, MediaSlice};
 use crate::views::menus::{Hint, HintProps, IconButton, IconButtonProps, IconLook, Placement};
 use crate::views::store::{self, Changed, Confirm, KindFilter, MediaStore, View};
 use crate::views::text::{fmt_bytes, fmt_date_time, fmt_duration, t, tv, Arg};
@@ -512,9 +512,9 @@ pub struct CapturesTab {
     keyed: Keyed,
 }
 
-// Returns the page frame's title.
-fn page_props() -> PageProps {
-    PageProps { title: t("common.gallery"), subtitle: None }
+// Returns the page frame's title, saying under it when only the newest captures are listed.
+fn page_props(truncated: bool) -> PageProps {
+    PageProps { title: t("common.gallery"), subtitle: truncated.then(|| t("gallery.truncated")) }
 }
 
 // Plants a grid of eight pulsing placeholder tiles shown while the captures load.
@@ -542,7 +542,7 @@ impl CapturesTab {
         if cx.scene().is_none() {
             return Err("the window has no scene to draw the gallery in".to_string());
         }
-        let page = GlassPage::plant(cx, parent, page_props());
+        let page = GlassPage::plant(cx, parent, page_props(cx.stores.media.truncated));
         if let Some(scene) = cx.scene() {
             scene.watch_size(page.node, true);
             scene.watch_size(page.body, true);
@@ -581,7 +581,7 @@ impl CapturesTab {
         let keyed = keyed_of(cx);
         let media = &cx.stores.media;
         let (hydrated, loading, error) = (media.hydrated, media.loading, media.error.clone());
-        let (selected, folder) = (media.selected.clone(), media.folder.clone());
+        let (selected, folder, truncated) = (media.selected.clone(), media.folder.clone(), media.truncated);
         let filters = Filters { kind: keyed.0, game: keyed.1.as_deref(), favourites: keyed.2 };
         self.visible = filtered(&media.items, filters);
         let active = keyed.1.as_deref().and_then(|id| id.parse::<GameId>().ok());
@@ -592,7 +592,7 @@ impl CapturesTab {
         if keyed != self.keyed {
             (self.limit, self.keyed) = (PAGE, keyed.clone());
         }
-        self.page.set(cx, page_props());
+        self.page.set(cx, page_props(truncated));
         let size = self.visible.iter().map(|item| item.size_bytes).sum();
         let icons = cx.stores.customization.game_icons.clone();
         let facts = BarFacts {
@@ -1328,6 +1328,7 @@ impl FilterBar {
 
 const CLIP_STILL_MS: u32 = 500;
 const NEAR_TILE: f32 = 200.0;
+const FAR_VIEWPORTS: f32 = 2.0;
 const ZOOM: f32 = 1.03;
 const ZOOM_MS: u32 = 300;
 const ZOOM_INSET: f32 = (1.0 - ZOOM) * 50.0;
@@ -1417,8 +1418,8 @@ pub(super) fn near(tile: Rect, view: Rect, margin: f32) -> bool {
 }
 
 // ------------ Tile Art ------------
-// A tile's picture layer, planted once the tile nears the viewport or at once when already decoded, then kept.
-// The hover zoom is a second picture decoded at the zoomed size, so a finished zoom draws it one to one.
+// A tile's picture layer, planted once the tile nears the viewport or at once when already decoded, and dropped again
+// once the tile is more than two viewports away. The hover zoom is a second picture decoded at the zoomed size.
 
 pub struct TileArt {
     pub node: NodeId,
@@ -1489,16 +1490,19 @@ impl TileArt {
         }
     }
 
-    // Shows the picture once the tile comes near the viewport and tells whether it did.
+    // Shows the picture once the tile comes near the viewport, drops it once far away, and tells whether it showed it.
     pub fn reveal(&mut self, cx: &mut Cx, view: Rect) -> bool {
-        if self.picture.is_some() {
-            return false;
-        }
         let Some(pick) = self.pick.clone() else {
             return false;
         };
-        let close =
-            cx.scene().and_then(|scene| scene.bounds(self.node)).is_some_and(|tile| near(tile, view, NEAR_TILE));
+        let bounds = cx.scene().and_then(|scene| scene.bounds(self.node));
+        if self.picture.is_some() {
+            if bounds.is_some_and(|tile| !near(tile, view, view.h * FAR_VIEWPORTS)) {
+                self.forget(cx);
+            }
+            return false;
+        }
+        let close = bounds.is_some_and(|tile| near(tile, view, NEAR_TILE));
         if !close {
             return false;
         }
@@ -1508,6 +1512,16 @@ impl TileArt {
         };
         self.show(scene, source);
         true
+    }
+
+    // Removes the picture and its zoom layer, so their decoded pixels can be let go until the tile comes back.
+    fn forget(&mut self, cx: &mut Cx) {
+        let gone = [self.picture.take(), self.zoomed.take()];
+        if let Some(scene) = cx.scene() {
+            for node in gone.into_iter().flatten() {
+                scene.remove(node);
+            }
+        }
     }
 
     // Swaps a picture that failed to load for the kind's mark and tells whether it handled the event.
@@ -1684,7 +1698,7 @@ impl FavButton {
 
 // ------------ Capture Tile ------------
 // One 16:9 capture with its picture, game icon, clip length and star, plus a tick box and buttons on hover.
-// The overlay's tile has no tick box and adds Delete, which turns red while it waits for a second press.
+// The overlay's has no tick box and adds Delete, red until pressed again. A game folder's has no Favourite or Delete.
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TileFacts {
@@ -1781,10 +1795,19 @@ fn tile_button_look() -> IconLook {
 // Plants the dark chip that holds one of a tile's buttons.
 fn chip_holder(scene: &mut Scene, parent: NodeId) -> NodeId {
     let node = scene.add(parent, Content::Box(plate(CHIP, Some((white(0.18), false)), RADIUS_KEY)));
-    let size = (Dim::Px(26.0), Dim::Px(26.0));
-    let style = Style { size, padding: Edges::all(1.0), align: Align::Center, justify: Align::Center, ..flow() };
-    scene.set_style(node, Style { shrink: 0.0, ..style });
+    scene.set_style(node, chip_style());
     node
+}
+
+// Returns the layout of the dark chip that holds one of a tile's buttons.
+fn chip_style() -> Style {
+    let size = (Dim::Px(26.0), Dim::Px(26.0));
+    Style { size, padding: Edges::all(1.0), align: Align::Center, justify: Align::Center, shrink: 0.0, ..flow() }
+}
+
+// Returns the layout of the holder of the viewer's Favourite or Delete, hidden for a capture in a game's folder.
+fn owned_style(shown: bool) -> Style {
+    displayed(Style { align: Align::Center, shrink: 0.0, ..flow() }, shown)
 }
 
 // Builds the props of a tile's Copy button.
@@ -1875,7 +1898,8 @@ impl MediaTile {
         scene.set_input(mark, Input { hit: Hit::None, ..Input::default() });
         let acts = put(scene, tile, Content::Group, displayed(acts_style(), false));
         let (copy_at, fav_at) = (chip_holder(scene, acts), chip_holder(scene, acts));
-        let delete_at = deletable.then(|| chip_holder(scene, acts));
+        scene.set_style(fav_at, displayed(chip_style(), !item.read_only));
+        let delete_at = (deletable && !item.read_only).then(|| chip_holder(scene, acts));
         let copy = IconButton::plant(cx, copy_at, copy_props());
         let fav = FavButton::plant(cx, fav_at, tile_button_look(), 13.0);
         let delete = delete_at.map(|at| IconButton::plant(cx, at, delete_props(false)));
@@ -2335,6 +2359,7 @@ struct Head {
     copy: IconButton,
     reveal: IconButton,
     remover: Remover,
+    owned: [NodeId; 2],
 }
 
 struct Warming {
@@ -2369,10 +2394,10 @@ pub struct MediaViewer {
     shown: bool,
 }
 
-// Builds the props of an icon button with an empty tooltip.
-fn quiet(label: String, shape: &'static [&'static str], size: f32, look: IconLook) -> IconButtonProps {
+// Builds the props of an icon button whose tooltip is its label.
+fn tipped(label: String, shape: &'static [&'static str], size: f32, look: IconLook) -> IconButtonProps {
     let icon = Some(Icon { shape, size, spin: false });
-    IconButtonProps { label, tip: Some(String::new()), icon, look, ..IconButtonProps::default() }
+    IconButtonProps { label, icon, look, ..IconButtonProps::default() }
 }
 
 // Returns the look of the header's icon buttons.
@@ -2400,7 +2425,7 @@ fn arrow_props(left: bool) -> IconButtonProps {
     let look = IconLook { ink: Ink::fixed(white(1.0)), ..look };
     let (label, shape) =
         if left { (t("gallery.viewer.previous"), CHEVRON_LEFT) } else { (t("common.next"), CHEVRON_RIGHT) };
-    quiet(label, shape, 18.0, look)
+    tipped(label, shape, 18.0, look)
 }
 
 // Adds a text node that may shrink below its content.
@@ -2441,6 +2466,7 @@ impl MediaViewer {
         let margin = Edges { right: Dim::Px(8.0), ..Edges::all(Dim::Px(0.0)) };
         let position = text(scene, header, Style { margin, shrink: 0.0, ..flow() });
         let actions = group(scene, header, Style { gap: (2.0, 0.0), ..row.clone() });
+        let favourite_at = group(scene, actions, owned_style(true));
         let (centre, least) = (Align::Center, (Dim::Px(0.0), Dim::Px(0.0)));
         let fill = Style { align: centre, justify: centre, padding: MEDIA_PAD, grow: 1.0, min: least, ..flow() };
         let area = group(scene, root, fill);
@@ -2450,15 +2476,17 @@ impl MediaViewer {
         scene.set(frame, Property::Opacity, 0.0);
         let film = Filmstrip::plant(scene, root);
         let back = IconButton::plant(cx, back_at, header_props(t("common.back"), ARROW_LEFT));
-        let favourite = FavButton::plant(cx, actions, header_look(), 16.0);
+        let favourite = FavButton::plant(cx, favourite_at, header_look(), 16.0);
         let copy = IconButton::plant(cx, actions, header_props(t("gallery.copy"), COPY));
         let reveal = IconButton::plant(cx, actions, header_props(t("gallery.showInFolder"), FOLDER_OPEN));
+        let delete_at = cx.scene().map_or(actions, |scene| group(scene, actions, owned_style(true)));
         let remover = if overlay {
-            Remover::Twice(IconButton::plant(cx, actions, twice_props(false)))
+            Remover::Twice(IconButton::plant(cx, delete_at, twice_props(false)))
         } else {
-            Remover::Confirm(DeleteButton::in_viewer(cx, actions))
+            Remover::Confirm(DeleteButton::in_viewer(cx, delete_at))
         };
-        let head = Head { back, icon: None, title, line, notice, position, favourite, copy, reveal, remover };
+        let owned = [favourite_at, delete_at];
+        let head = Head { back, icon: None, title, line, notice, position, favourite, copy, reveal, remover, owned };
         let mut viewer = MediaViewer {
             overlay,
             layer,
@@ -2594,6 +2622,7 @@ impl MediaViewer {
                     self.duration = Some(ms);
                     self.dress(cx);
                 }
+                Some(ClipOut::CannotPlay) => self.tell(cx, Some(t("gallery.viewer.cannotPlay"))),
                 None => {}
             }
         }
@@ -2691,6 +2720,9 @@ impl MediaViewer {
     fn keys(&mut self, cx: &mut Cx, key: &Key) -> Option<Option<ViewerOut>> {
         let (plain, ctrl) = (!key.mods.ctrl && !key.mods.alt && !key.mods.shift, key.mods.ctrl && !key.mods.alt);
         if key.vk == VK_DELETE && plain {
+            if self.place.as_ref().is_some_and(|place| place.item.read_only) {
+                return Some(None);
+            }
             return Some(match &mut self.head.remover {
                 Remover::Confirm(delete) => {
                     delete.ask(cx);
@@ -2732,7 +2764,7 @@ impl MediaViewer {
 
     // Marks the shown capture as a favourite or unmarks it.
     fn favour(&mut self, cx: &mut Cx) {
-        let Some(place) = self.place.as_ref() else {
+        let Some(place) = self.place.as_ref().filter(|place| !place.item.read_only) else {
             return;
         };
         let (path, on) = (place.item.path.clone(), !place.item.favourite);
@@ -2821,7 +2853,9 @@ impl MediaViewer {
             self.plant_poster(cx, &item, scale);
         }
         self.media = match item.kind {
-            MediaKind::Clip => Some(Media::Clip(ClipPlayer::open(cx, self.frame, &path, &item.name))),
+            MediaKind::Clip => {
+                Some(Media::Clip(ClipPlayer::open(cx, self.frame, &path, &item.name, !item.read_only)))
+            }
             MediaKind::Screenshot => cx.scene().map(|scene| {
                 let node = scene.add(self.frame, Content::Image(look));
                 scene.set_access(node, Access::new(Role::Image, &item.name));
@@ -2983,6 +3017,9 @@ impl MediaViewer {
         let notice = failed.or_else(|| armed.then(|| t("overlay.viewer.deleteConfirm")));
         if let Some(scene) = cx.scene() {
             scene.set_access(self.root, Access { modal: true, ..Access::new(Role::Dialog, &item.name) });
+            for at in self.head.owned {
+                scene.set_style(at, owned_style(!item.read_only));
+            }
             scene.set_content(self.head.title, one_line(&name, super::sans(13.5, 600), white(1.0)));
             let look =
                 TextLook { tabular: true, trim: Trim::Ellipsis, ..label(&line, super::sans(11.5, 500), white(0.55)) };
@@ -3104,7 +3141,7 @@ fn dismiss_props() -> IconButtonProps {
         ink,
         press_scale: None,
     };
-    quiet(t("common.dismiss"), X, 14.0, look)
+    tipped(t("common.dismiss"), X, 14.0, look)
 }
 
 impl Strip {
@@ -3468,6 +3505,7 @@ impl DeleteButton {
 
 const VOLUME_WIDTH: f32 = 72.0;
 const SEEK_STEP_MS: u32 = 5000;
+const MIN_CUT_MS: u32 = 500;
 const BAR_IDLE_MS: u64 = 2500;
 const BAR_FADE_MS: u32 = 300;
 
@@ -3479,6 +3517,7 @@ const BAR_FADE_MS: u32 = 300;
 pub enum ClipOut {
     Shown { w: u32, h: u32 },
     Timed(u32),
+    CannotPlay,
 }
 
 // Formats a time as minutes and seconds, adding hours when there are any.
@@ -3509,6 +3548,8 @@ pub struct ClipPlayer {
     scrub: Slider,
     mute: IconButton,
     volume: Slider,
+    cut: Option<IconButton>,
+    cut_from: Option<u32>,
     level: f32,
     muted: bool,
     pointed: bool,
@@ -3537,7 +3578,7 @@ fn play_props(playing: bool) -> IconButtonProps {
         press_scale: None,
     };
     let icon = Some(Icon { shape, size: 16.0, spin: false });
-    IconButtonProps { label, tip: Some(String::new()), icon, look, ..IconButtonProps::default() }
+    IconButtonProps { label, icon, look, ..IconButtonProps::default() }
 }
 
 // Builds the mute or unmute button's props for whether the clip is silent.
@@ -3553,7 +3594,23 @@ fn mute_props(silent: bool) -> IconButtonProps {
         press_scale: None,
     };
     let icon = Some(Icon { shape, size: 15.0, spin: false });
-    IconButtonProps { label, tip: Some(String::new()), icon, look, ..IconButtonProps::default() }
+    IconButtonProps { label, icon, look, ..IconButtonProps::default() }
+}
+
+// Builds the cut button's props: it marks where the cut starts, then where it ends.
+fn cut_props(started: bool) -> IconButtonProps {
+    let label = t(if started { "gallery.viewer.cutEnd" } else { "gallery.viewer.cutStart" });
+    let ink = Ink { rest: white(if started { 1.0 } else { 0.7 }), hover: white(1.0) };
+    let look = IconLook {
+        side: 24.0,
+        radius: RADIUS_KEY,
+        fill: white(if started { 0.16 } else { 0.0 }),
+        hover_fill: white(0.12),
+        ink,
+        press_scale: None,
+    };
+    let icon = Some(Icon { shape: SCISSORS, size: 15.0, spin: false });
+    IconButtonProps { label, icon, look, ..IconButtonProps::default() }
 }
 
 // Returns the dark fade behind the control bar.
@@ -3574,13 +3631,13 @@ fn holder(scene: &mut Scene, parent: NodeId, width: Option<f32>) -> NodeId {
 }
 
 impl ClipPlayer {
-    // Opens the clip and starts it playing at full volume under its control bar.
-    pub fn open(cx: &mut Cx, parent: NodeId, path: &Path, name: &str) -> ClipPlayer {
+    // Opens the clip and starts it playing at full volume under its control bar, with a cut button when it may be cut.
+    pub fn open(cx: &mut Cx, parent: NodeId, path: &Path, name: &str, cuttable: bool) -> ClipPlayer {
         let player = player::open(cx.ui, path);
         let video = player::video(cx.ui, player).unwrap_or_default();
         player::volume(cx.ui, player, 1.0);
         player::play(cx.ui, player);
-        let (stage, node, bar, controls, time, scrub_at, sound_at, volume_at) = match cx.scene() {
+        let (stage, node, bar, controls, time, scrub_at, sound_at, volume_at, cut_at) = match cx.scene() {
             Some(scene) => {
                 let stage = put(scene, parent, Content::Group, filled());
                 scene.set_input(stage, Input { hit: Hit::Box, ..Input::default() });
@@ -3606,14 +3663,16 @@ impl ClipPlayer {
                 let scrub_at = holder(scene, bar, None);
                 let sound_at = put(scene, bar, Content::Group, Style { shrink: 0.0, ..flow() });
                 let volume_at = holder(scene, bar, Some(VOLUME_WIDTH));
-                (stage, node, bar, controls, time, scrub_at, sound_at, volume_at)
+                let cut_at = put(scene, bar, Content::Group, Style { shrink: 0.0, ..flow() });
+                (stage, node, bar, controls, time, scrub_at, sound_at, volume_at, cut_at)
             }
-            None => (parent, parent, parent, parent, parent, parent, parent, parent),
+            None => (parent, parent, parent, parent, parent, parent, parent, parent, parent),
         };
         let play = IconButton::plant(cx, controls, play_props(true));
         let scrub = Slider::plant(cx, scrub_at, SliderProps { compact: true, ..SliderProps::default() });
         let mute = IconButton::plant(cx, sound_at, mute_props(false));
         let volume = Slider::plant(cx, volume_at, SliderProps { compact: true, ..SliderProps::default() });
+        let cut = cuttable.then(|| IconButton::plant(cx, cut_at, cut_props(false)));
         let mut clip = ClipPlayer {
             node,
             stage,
@@ -3626,6 +3685,8 @@ impl ClipPlayer {
             scrub,
             mute,
             volume,
+            cut,
+            cut_from: None,
             level: 1.0,
             muted: false,
             pointed: false,
@@ -3648,6 +3709,7 @@ impl ClipPlayer {
     // Tells whether the given node is the clip or one of its controls.
     pub fn holds(&self, focused: NodeId) -> bool {
         [self.node, self.play.node, self.scrub.node, self.mute.node, self.volume.node].contains(&focused)
+            || self.cut.as_ref().is_some_and(|cut| cut.node == focused)
     }
 
     // Pauses the clip while the window rests and picks up again after, reopening it if its device was lost.
@@ -3725,6 +3787,9 @@ impl ClipPlayer {
             self.loudness(cx);
             self.sync(cx);
         }
+        if self.cut.as_mut().is_some_and(|cut| cut.event(cx, event).is_some()) {
+            self.mark_cut(cx);
+        }
         None
     }
 
@@ -3736,9 +3801,38 @@ impl ClipPlayer {
         }
         self.play.remove(cx);
         self.mute.remove(cx);
+        if let Some(cut) = self.cut.take() {
+            cut.remove(cx);
+        }
         if let Some(scene) = cx.scene() {
             scene.remove(self.stage);
         }
+    }
+
+    // Marks the cut's start at the playback position, or its end, then saves the part between as a new clip.
+    fn mark_cut(&mut self, cx: &mut Cx) {
+        let at = self.position;
+        let Some(from) = self.cut_from.take() else {
+            self.cut_from = Some(at);
+            if let Some(cut) = self.cut.as_mut() {
+                cut.set(cx, cut_props(true));
+            }
+            return;
+        };
+        if let Some(cut) = self.cut.as_mut() {
+            cut.set(cx, cut_props(false));
+        }
+        let (start, end) = (from.min(at), from.max(at));
+        if end.saturating_sub(start) < MIN_CUT_MS {
+            return;
+        }
+        let path = self.path.to_string_lossy().to_string();
+        trim_clip(cx, &path, start, end, |cx, _, done| {
+            if done.ok {
+                let notice = store::Notice::new(store::NotifType::Success, t("gallery.viewer.cutSaved"), String::new());
+                cx.stores.notifications.toast(notice, crate::views::text::now_ms());
+            }
+        });
     }
 
     // Returns the volume the clip plays at, zero while muted.
@@ -3819,6 +3913,7 @@ impl ClipPlayer {
                 self.sync(cx);
                 None
             }
+            VideoState::Failed(VideoError::CannotPlay) => Some(ClipOut::CannotPlay),
             VideoState::Failed(_) | VideoState::Released => None,
         }
     }
@@ -4001,7 +4096,9 @@ mod tests {
     fn item(path: &str, kind: MediaKind, game: Option<&str>, taken_at: f64) -> MediaItem {
         let (path, name, game_id) = (path.to_string(), path.to_string(), game.map(str::to_string));
         let (favourite, duration_ms) = (path.starts_with('a'), None);
-        MediaItem { path, kind, game_id, name, size_bytes: 0.0, taken_at, thumb_path: None, favourite, duration_ms }
+        let (thumb_path, read_only) = (None, false);
+        let size_bytes = 0.0;
+        MediaItem { path, kind, game_id, name, size_bytes, taken_at, thumb_path, favourite, duration_ms, read_only }
     }
 
     fn library() -> Vec<MediaItem> {
@@ -4129,6 +4226,7 @@ mod media_viewer_tests {
             thumb_path: None,
             favourite: false,
             duration_ms: None,
+            read_only: false,
         }
     }
 

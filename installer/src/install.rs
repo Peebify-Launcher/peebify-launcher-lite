@@ -408,11 +408,14 @@ mod uninstall {
     // The installed uninstall.exe cannot delete its own folder, so setup reruns itself from a temp copy.
     // That second stage either opens the uninstall window to choose what goes, or goes straight to removing.
     pub(super) const UNINSTALL_RUN_PREFIX: &str = "peebify-uninstall";
+    pub const RECOVER_RUN_PREFIX: &str = "peebify-recover";
 
-    // Tells whether a folder is one of the temp run folders setup makes for an uninstall.
-    pub(super) fn is_run_dir(dir: &Path) -> bool {
-        dir.file_name()
-            .is_some_and(|name| name.to_string_lossy().starts_with(&format!("{UNINSTALL_RUN_PREFIX}-")))
+    // Tells whether a folder is one of the temp run folders made for an uninstall or a rollback.
+    pub fn is_run_dir(dir: &Path) -> bool {
+        dir.file_name().is_some_and(|name| {
+            let name = name.to_string_lossy();
+            [UNINSTALL_RUN_PREFIX, RECOVER_RUN_PREFIX].iter().any(|prefix| name.starts_with(&format!("{prefix}-")))
+        })
     }
 
     #[derive(Clone, Copy, PartialEq, Debug)]
@@ -480,6 +483,7 @@ mod uninstall {
         }
         release_install_dir(dir)?;
         win::restore_disk_cleanup(dir, silent);
+        win::remove_recorder_layers(dir, silent);
 
         status(sink, "Removing files…", 20.0);
         let manifest = InstallManifest::load(dir).ok();
@@ -526,6 +530,7 @@ mod uninstall {
             consts::INSTALL_MANIFEST_NAME,
             consts::UNINSTALLER_NAME,
             consts::UPDATE_STATE_NAME,
+            consts::UPDATE_TRIAL_NAME,
         ] {
             let _ = std::fs::remove_file(dir.join(name));
         }
@@ -738,8 +743,8 @@ mod uninstall {
     }
 }
 pub use uninstall::{
-    dir_size, game_dir_verdict, installed_game_dirs, perform_uninstall, respawn_for_uninstall, schedule_self_delete,
-    GameDirVerdict, SecondStage, UninstallOptions,
+    dir_size, game_dir_verdict, installed_game_dirs, is_run_dir, perform_uninstall, respawn_for_uninstall,
+    schedule_self_delete, GameDirVerdict, SecondStage, UninstallOptions, RECOVER_RUN_PREFIX,
 };
 use uninstall::directory_ownership;
 
@@ -890,7 +895,11 @@ pub fn perform_install(
     std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
 
     let _ = std::fs::remove_dir_all(&staged);
+    let _ = std::fs::remove_file(dir.join(consts::UPDATE_TRIAL_NAME));
     let _ = std::fs::remove_dir_all(&backup);
+    if backup.exists() {
+        return Err(format!("could not clear the old backup in {}", backup.display()).into());
+    }
 
     let mut installed: Vec<PathBuf> = Vec::new();
     let result = stage_and_swap(
@@ -1101,7 +1110,7 @@ fn release_with(
     let mut waited = false;
     let mut confirming = false;
     while let Some(hook_dll) = loaded_hook() {
-        match consts::HELPER_BINARIES.into_iter().find(|name| running(name)) {
+        match consts::helper_names().find(|name| running(name)) {
             Some(helper) => {
                 if !waited {
                     ilog!("install: {} is in use while {helper} runs, waiting for it to be let go", hook_dll.display());
@@ -1123,7 +1132,7 @@ fn release_with(
             return Err(ATTACHED.into());
         }
     }
-    for name in consts::HELPER_BINARIES {
+    for name in consts::helper_names() {
         let pids = pids_under(name);
         if pids.is_empty() {
             continue;
@@ -1131,7 +1140,7 @@ fn release_with(
         ilog!("install: closing {name} ({} running)", pids.len());
         close(&pids);
     }
-    if let Some(name) = consts::HELPER_BINARIES.into_iter().find(|name| running(name)) {
+    if let Some(name) = consts::helper_names().find(|name| running(name)) {
         ilog!("install: {name} is still running and could not be closed");
         return Err(format!(
             "Close your game first. {name} from {} is still running.",

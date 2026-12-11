@@ -12,10 +12,11 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateWindowExW, DestroyWindow, FindWindowW, GetClientRect, GetWindowThreadProcessId,
-    IsIconic, RegisterClassExW, RegisterWindowMessageW, SendMessageTimeoutW, SetWindowLongPtrW, GWLP_USERDATA,
-    GWL_STYLE, SMTO_NORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_COPYDATA, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
+    AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DestroyWindow, FindWindowW, GetClientRect,
+    GetWindowThreadProcessId, IsIconic, RegisterClassExW, RegisterWindowMessageW, SendMessageTimeoutW,
+    SetWindowLongPtrW, GWLP_USERDATA, GWL_STYLE, MSGFLT_ALLOW, SMTO_NORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+    WM_COPYDATA, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPED,
+    WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{w, PCWSTR};
 
@@ -351,6 +352,10 @@ pub fn listen(ui: &mut Ui, class: &str, title: &str, received: impl Fn(usize, &[
     };
     if let Some(hwnd) = hwnd(ui, window) {
         unsafe { SetWindowLongPtrW(HWND(hwnd as _), GWL_STYLE, (WS_VISIBLE | WS_POPUP).0 as isize) };
+        // Windows drops data sent from a normal process to one run as administrator unless the window lets it in.
+        if let Err(error) = unsafe { ChangeWindowMessageFilterEx(HWND(hwnd as _), WM_COPYDATA, MSGFLT_ALLOW, None) } {
+            log::warn!("The data window may miss a start from a copy that is not run as administrator: {error}");
+        }
     }
     true
 }

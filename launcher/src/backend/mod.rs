@@ -48,6 +48,7 @@ pub async fn dispatch(
         "get-launcher-update-state" => system::updater::get_launcher_update_state(app).await,
         "check-launcher-update" => system::updater::check_launcher_update(app).await,
         "restart-and-install-update" => system::updater::restart_and_install_update(app, args).await,
+        "take-whats-new" => system::updater::take_whats_new(app).await,
         "set-active-game" => system::config::set_active_game(app, args).await,
         "browse-game-path" => system::config::browse_game_path(app, args).await,
         "detect-default-game-path" => system::config::detect_default_game_path(app, args).await,
@@ -57,10 +58,12 @@ pub async fn dispatch(
         "save-game-icon" => system::config::save_media_slice(app, args, "gameIcons").await,
         "save-wallpaper" => system::config::save_media_slice(app, args, "wallpaper").await,
         "open-logs-folder" => system::config::open_logs_folder(app).await,
+        "save-diagnostics" => system::config::save_diagnostics(app).await,
         "wipe-launcher-data" => system::config::wipe_launcher_data(app).await,
 
         "minimize-window" => system::window::minimize_window(app).await,
         "close-window" => system::window::close_window(app).await,
+        "quit-prompt-answer" => system::window::quit_prompt_answer(app, args).await,
         "toggle-maximize-window" => system::window::toggle_maximize_window(app).await,
         "get-window-state" => system::window::get_window_state(app).await,
 
@@ -144,6 +147,8 @@ pub async fn dispatch(
         "import-mod-archive" => mods::import_mod_archive(app, args).await,
         "set-mod-enabled" => mods::files::set_mod_enabled(app, args).await,
         "delete-mod" => mods::files::delete_mod(app, args).await,
+        "roll-back-mod" => mods::files::roll_back_mod(app, args).await,
+        "roll-back-mod-tools" => mods::xxmi_tools::roll_back_tools(app, args).await,
         "open-mods-folder" => mods::files::open_mods_folder(app, args).await,
         "set-mods-path" => mods::files::set_mods_path(app, args).await,
         "set-mods-enabled-bulk" => mods::files::set_mods_enabled_bulk(app, args).await,
@@ -169,6 +174,8 @@ pub async fn dispatch(
         "overlay-copy-captures" => overlay::capture::copy_captures(app, args).await,
         "overlay-set-favourite" => overlay::capture::set_favourite(app, args).await,
         "overlay-record" => overlay::overlay_record(app).await,
+        "overlay-save-replay" => overlay::overlay_save_replay(app).await,
+        "overlay-trim-clip" => overlay::capture::trim_capture(app, args).await,
         "suspend-overlay-hotkeys" => overlay::suspend_overlay_hotkeys(app, args).await,
         "overlay-toggle" => overlay::overlay_toggle(app, args).await,
         "overlay-open-launcher" => overlay::open_launcher(app).await,
@@ -391,8 +398,9 @@ impl BackendState {
         });
         let state = Self::assemble(app, user_data, config);
         shaders::recorder::seed_verdict(&state.policy, &state.user_data);
-        system::remote_config::allow(state.config.get("behavior.peebifyContent") != serde_json::Value::Bool(false));
-        system::remote_config::seed(&state.user_data);
+        system::remote_config::drop_old_overrides(&state.user_data);
+        let content_on = state.config.get("behavior.peebifyContent") != serde_json::Value::Bool(false);
+        system::remote_config::load_endpoints(&state.user_data, content_on);
         if !debug_quiet_run() {
             downloads::queue::load_saved(&state.user_data);
         }

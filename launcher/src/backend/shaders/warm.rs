@@ -31,6 +31,7 @@ use crate::backend::shaders::status::{
     behavior, decode_keys, encode_keys, game_dir, load_state, same_target, take_u32, target_identity, with_ags,
     write_key_file, Counts, GameState,
 };
+use crate::backend::shaders::unity;
 use crate::backend::shaders::{Phase, Progress, ShaderService};
 use crate::backend::system::host::App;
 use crate::backend::system::{fs_util, host, logger, process};
@@ -102,12 +103,12 @@ impl Target {
 }
 
 // ------------ What The Driver Has Saved ------------
-// AMD saves its D3D12 cache behind the creates, so a run that marks saves counts only items below its last mark.
-// A run that couldn't mark counts as before, and a compile Peebify didn't see end there counts nothing.
+// AMD saves its D3D12 cache behind the creates and Vulkan saves Unity's file as it goes, so a marking run counts only
+// items below its last mark; a run that couldn't mark counts as before, one Peebify didn't see end counts nothing.
 
-// Tells whether the driver saves its cache behind the creates, which is AMD on Direct3D 12.
+// Tells whether the cache is saved behind the creates: AMD's on Direct3D 12, and Unity's cache file on Vulkan.
 fn saves_behind(vendor: Vendor, api: &str) -> bool {
-    vendor == Vendor::Amd && api == "dx12"
+    (vendor == Vendor::Amd && api == "dx12") || api == "vulkan"
 }
 
 // Returns how many items the driver has saved, or every item when the run couldn't mark.
@@ -301,6 +302,23 @@ fn ags_args(ags: Option<&Ags>) -> Vec<OsString> {
     let names = [("--ags-app", &ags.app), ("--ags-engine", &ags.engine)];
     let mut args = vec![OsString::from("--ags-dll"), ags.dll.clone().into_os_string()];
     args.extend(names.into_iter().flat_map(|(flag, name)| [OsString::from(flag), OsString::from(name)]));
+    args
+}
+
+// ------------ Unity's Vulkan Cache File ------------
+// A Vulkan compile starts from the game's own cache file and the last compile's copy, and saves into that copy.
+
+// Builds the compiler arguments that name Unity's cache files on Vulkan, or none for Direct3D.
+fn pso_args(target: &Target) -> Vec<OsString> {
+    if target.api != "vulkan" {
+        return Vec::new();
+    }
+    let pending = target.dir.join(unity::PSO_PENDING);
+    let game = unity::data_dir(&target.exe).and_then(|data| unity::pso_cache(&data));
+    let seeds = game.into_iter().chain([pending.clone()]).filter(|seed| seed.is_file());
+    let named = seeds.flat_map(|seed| [OsString::from("--pso-seed"), seed.into_os_string()]);
+    let mut args: Vec<OsString> = named.collect();
+    args.extend([OsString::from("--pso-out"), pending.into_os_string()]);
     args
 }
 
@@ -1023,6 +1041,7 @@ async fn attempt(
     if no_flush(&run.target.gpu, &run.target.api) {
         cmd.arg("--no-flush");
     }
+    cmd.args(pso_args(run.target));
     let since_ms = crate::backend::now_ms();
     let mut child = cmd
         .spawn()
@@ -1319,7 +1338,7 @@ const MEASURE_FROM: usize = 1_000;
 
 // Tells whether this card and API compile without D3DSCache flushes.
 pub(super) fn no_flush(gpu: &Gpu, api: &str) -> bool {
-    api != "dx11" && on_d3dscache(gpu)
+    api == "dx12" && on_d3dscache(gpu)
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -2245,10 +2264,11 @@ mod tests {
     }
 
     #[test]
-    fn only_an_amd_direct3d_12_run_that_marks_counts_just_what_the_driver_confirmed_saved() {
+    fn only_amd_direct3d_12_and_vulkan_runs_that_mark_count_just_what_was_confirmed_saved() {
         assert!(saves_behind(Vendor::Amd, "dx12"));
         assert!(!saves_behind(Vendor::Amd, "dx11") && !saves_behind(Vendor::Nvidia, "dx12"));
         assert!(!saves_behind(Vendor::Intel, "dx12"));
+        assert!(saves_behind(Vendor::Nvidia, "vulkan"), "Unity's cache file is saved as the compile goes");
         assert_eq!(durable(false, 0), usize::MAX, "no marks at all counts as before");
         assert_eq!(durable(true, 0), 0, "a marking run that saw no confirmation counts nothing");
         assert_eq!(durable(true, 1500), 1500, "everything below the last confirmed mark");
@@ -2545,6 +2565,7 @@ mod tests {
         let on_621 = card(Vendor::Nvidia, DRIVER_621, "621.01");
         assert_eq!(no_flush(&on_621, "dx12"), windows_keeps(), "only while Windows keeps D3DSCache");
         assert!(!no_flush(&on_621, "dx11") && !no_flush(&nvidia(), "dx12"));
+        assert!(!no_flush(&on_621, "vulkan"), "Vulkan never goes through D3DSCache");
         assert_eq!(rate_for(&own, "dx12", &on_621, &[], 30), Some(450.0), "measured with flushes, run without");
         let at_621 = |noflush| Speed { noflush, driver: DRIVER_621.into(), ..speed(800.0, 30, "dx12", 9_000) };
         let held = GameState { speed: Some(at_621(true)), ..own.clone() };

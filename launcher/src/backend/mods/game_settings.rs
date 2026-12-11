@@ -2,7 +2,7 @@
 // Changes the few in-game settings that break modded characters, just before a modded launch.
 // Each game names the set it needs with mods.gameSettings in its profile, and each has a switch to leave them alone.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -582,6 +582,9 @@ const ROGUE_SECTIONS: [&str; 4] = ["[loader", "[system", "[stereo", "[commandlis
 const ROGUE_INCLUDES: [(&str, &str); 2] = [("include_recursive", "mods"), ("exclude_recursive", "disabled*")];
 const SHADERFIXES_DIR: &str = "shaderfixes";
 const BACKUP_SUFFIX: &str = ".bak";
+const VERSION_LINES: usize = 40;
+
+type Libraries = HashMap<String, Option<Vec<u32>>>;
 
 #[derive(Default)]
 pub struct Rules {
@@ -837,91 +840,231 @@ fn backup_and_write(path: &Path, original: &[u8], updated: &str) -> bool {
     }
 }
 
-// Returns the namespaces declared by the loader's bundled library files.
-fn library_namespaces(dir: &Path) -> HashSet<String> {
+// Returns the version an ini file states in its opening lines, such as "; Version: 7.4" or "$version = 2".
+fn version_of(text: &str) -> Option<Vec<u32>> {
+    for raw in text.lines().take(VERSION_LINES) {
+        let lower = raw.trim().trim_start_matches('\u{feff}').to_ascii_lowercase();
+        let Some(at) = lower.find("version") else {
+            continue;
+        };
+        let rest = lower[at + "version".len()..].trim_start_matches([' ', '\t', ':', '=']);
+        let rest = rest.strip_prefix('v').unwrap_or(rest);
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        let mut parts: Vec<u32> =
+            digits.split('.').take_while(|part| !part.is_empty()).map_while(|part| part.parse().ok()).collect();
+        while parts.len() > 1 && parts.last() == Some(&0) {
+            parts.pop();
+        }
+        if !parts.is_empty() {
+            return Some(parts);
+        }
+    }
+    None
+}
+
+// Tells whether a mod's copy of a library is newer than the bundled one, which needs both versions known.
+fn is_newer_library(copy: Option<&[u32]>, bundled: Option<&[u32]>) -> bool {
+    matches!((copy, bundled), (Some(copy), Some(bundled)) if copy > bundled)
+}
+
+// Returns the namespaces declared by the loader's bundled library files, each with the newest version stated.
+fn library_namespaces(dir: &Path) -> Libraries {
     let mut files = Vec::new();
     ini_files(dir, SCAN_DEPTH, &mut files);
-    files
-        .iter()
-        .filter_map(|path| std::fs::read(path).ok())
-        .filter_map(|bytes| namespace_of(&String::from_utf8_lossy(&bytes)))
-        .collect()
+    let mut found = Libraries::new();
+    for bytes in files.iter().filter_map(|path| std::fs::read(path).ok()) {
+        let text = String::from_utf8_lossy(&bytes);
+        let Some(namespace) = namespace_of(&text) else {
+            continue;
+        };
+        let version = version_of(&text);
+        let slot = found.entry(namespace).or_insert(None);
+        if version > *slot {
+            *slot = version;
+        }
+    }
+    found
+}
+
+// Returns the bundled libraries a game's rules point at, or none when their folder is missing.
+fn libraries_of(rules: &Rules) -> Libraries {
+    rules.libraries.as_deref().filter(|dir| dir.is_dir()).map(library_namespaces).unwrap_or_default()
 }
 
 // Cleans up a mods folder and returns a count of what it turned off or fixed.
 pub fn tidy(mods_dir: &Path, rules: &Rules) -> Report {
-    let mut report = Report::default();
-    let libraries = rules
-        .libraries
-        .as_deref()
-        .filter(|dir| dir.is_dir())
-        .map(library_namespaces)
-        .unwrap_or_default();
+    let libraries = libraries_of(rules);
     let mut files = Vec::new();
     ini_files(mods_dir, SCAN_DEPTH, &mut files);
-
+    let mut report = Report::default();
     for path in files {
-        let relative = path.strip_prefix(mods_dir).unwrap_or(&path).display().to_string();
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        let folder = path
-            .parent()
-            .and_then(Path::file_name)
-            .map(|n| n.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
+        tidy_file(&path, mods_dir, rules, &libraries, &mut report);
+    }
+    report
+}
 
-        if ROGUE_NAMES.contains(&name.as_str()) {
-            if disable(&path) {
-                log::warn!("mods: turned off the stray loader config {relative}");
-                report.stray_configs += 1;
-            }
-            continue;
-        }
-        let helper = folder == SHADERFIXES_DIR
-            && super::xxmi::SHADERFIXES_EXTRAS
-                .iter()
-                .any(|extra| extra.eq_ignore_ascii_case(&name));
-        if helper || rules.unwanted_files.contains(&name) {
-            if disable(&path) {
-                log::info!("mods: turned off the helper file {relative}");
-                report.unwanted_files += 1;
-            }
-            continue;
-        }
+// Turns off or fixes one ini file when it hurts the mod loader, counting the change in the report.
+fn tidy_file(path: &Path, mods_dir: &Path, rules: &Rules, libraries: &Libraries, report: &mut Report) {
+    let relative = path.strip_prefix(mods_dir).unwrap_or(path).display().to_string();
+    let name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let folder =
+        path.parent().and_then(Path::file_name).map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
 
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
-        let text = String::from_utf8_lossy(&bytes);
-        if is_rogue_config(&text) {
-            if disable(&path) {
-                log::warn!("mods: turned off {relative}, a copy of the mod loader's own config");
-                report.stray_configs += 1;
-            }
-            continue;
+    if ROGUE_NAMES.contains(&name.as_str()) {
+        if disable(path) {
+            log::warn!("mods: turned off the stray loader config {relative}");
+            report.stray_configs += 1;
         }
-        if namespace_of(&text).is_some_and(|ns| libraries.contains(&ns)) {
-            if disable(&path) {
-                log::info!("mods: turned off {relative}, a library the mod tools already include");
-                report.duplicate_libraries += 1;
-            }
-            continue;
+        return;
+    }
+    let helper = folder == SHADERFIXES_DIR
+        && super::xxmi::SHADERFIXES_EXTRAS.iter().any(|extra| extra.eq_ignore_ascii_case(&name));
+    if helper || rules.unwanted_files.contains(&name) {
+        if disable(path) {
+            log::info!("mods: turned off the helper file {relative}");
+            report.unwanted_files += 1;
         }
-        if rules.unwanted_triggers.is_empty() {
-            continue;
+        return;
+    }
+
+    let Ok(bytes) = std::fs::read(path) else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    if is_rogue_config(&text) {
+        if disable(path) {
+            log::warn!("mods: turned off {relative}, a copy of the mod loader's own config");
+            report.stray_configs += 1;
         }
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            continue;
-        };
-        if let Some(fixed) = fix_triggers(text, rules) {
-            if backup_and_write(&path, &bytes, &fixed) {
-                log::info!("mods: switched off triggers the mod tools already fire in {relative}");
-                report.fixed_files += 1;
-            }
+        return;
+    }
+    if let Some(bundled) = namespace_of(&text).and_then(|ns| libraries.get(&ns)) {
+        if is_newer_library(version_of(&text).as_deref(), bundled.as_deref()) {
+            log::info!("mods: left {relative} on, a newer copy of a library the mod tools include");
+        } else if disable(path) {
+            log::info!("mods: turned off {relative}, a library the mod tools already include");
+            report.duplicate_libraries += 1;
+        }
+        return;
+    }
+    if rules.unwanted_triggers.is_empty() {
+        return;
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return;
+    };
+    if let Some(fixed) = fix_triggers(text, rules) {
+        if backup_and_write(path, &bytes, &fixed) {
+            log::info!("mods: switched off triggers the mod tools already fire in {relative}");
+            report.fixed_files += 1;
         }
     }
+}
+
+// ------------ Tidying Only What Changed ------------
+// Before a modded launch only the mod folders changed since the last tidy are read again. A folder's mark is the
+// newest modified time of the folder, its subfolders and its ini files; new rules or libraries tidy everything again.
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TidyRecord {
+    pub mods_dir: String,
+    pub rules: String,
+    pub folders: BTreeMap<String, i64>,
+}
+
+// Returns a short mark of the rules and the bundled libraries, so a change to either tidies every folder again.
+fn rules_mark(rules: &Rules, libraries: &Libraries) -> String {
+    use sha2::Digest;
+    let mut sorted: Vec<_> = libraries.iter().collect();
+    sorted.sort();
+    let text = format!("{:?}|{:?}|{:?}|{sorted:?}", rules.unwanted_triggers, rules.ib_replacement, rules.unwanted_files);
+    sha2::Sha256::digest(text.as_bytes()).iter().take(12).map(|byte| format!("{byte:02x}")).collect()
+}
+
+// Returns a modified time in milliseconds, or zero when it cannot be read.
+fn modified_ms(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX))
+}
+
+// Returns the newest modified time of a folder, its subfolders and its ini files, never following links.
+fn folder_mark(dir: &Path, depth: usize) -> i64 {
+    let mut newest = std::fs::symlink_metadata(dir).map(|meta| modified_ms(&meta)).unwrap_or(0);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return newest;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
+            if depth > 0 {
+                newest = newest.max(folder_mark(&entry.path(), depth - 1));
+            }
+        } else if entry.file_name().to_string_lossy().to_ascii_lowercase().ends_with(".ini") {
+            // A folder listing can carry a stale time for a file, so the file's own record is read.
+            let stamp = std::fs::symlink_metadata(entry.path()).map(|meta| modified_ms(&meta)).unwrap_or(0);
+            newest = newest.max(stamp);
+        }
+    }
+    newest
+}
+
+// Cleans up only the mod folders whose mark changed since the record, then brings the record up to date.
+pub fn tidy_changed(mods_dir: &Path, rules: &Rules, record: &mut TidyRecord) -> Report {
+    let libraries = libraries_of(rules);
+    let (dir_key, mark) = (fs_util::normalize_path(&mods_dir.to_string_lossy()), rules_mark(rules, &libraries));
+    if record.mods_dir != dir_key || record.rules != mark {
+        *record = TidyRecord { mods_dir: dir_key, rules: mark, folders: BTreeMap::new() };
+    }
+    let mut report = Report::default();
+    let Ok(entries) = std::fs::read_dir(mods_dir) else {
+        return report;
+    };
+    let (mut seen, mut skipped) = (BTreeMap::new(), 0usize);
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if name.to_ascii_uppercase().starts_with("DISABLED") {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_dir() {
+            if name.to_ascii_lowercase().ends_with(".ini") {
+                tidy_file(&path, mods_dir, rules, &libraries, &mut report);
+            }
+            continue;
+        }
+        let mut files = Vec::new();
+        if kind.is_symlink() {
+            ini_files(&path, SCAN_DEPTH - 1, &mut files);
+            for file in files {
+                tidy_file(&file, mods_dir, rules, &libraries, &mut report);
+            }
+            continue;
+        }
+        let before = folder_mark(&path, SCAN_DEPTH - 1);
+        if record.folders.get(&name) == Some(&before) {
+            seen.insert(name, before);
+            skipped += 1;
+            continue;
+        }
+        ini_files(&path, SCAN_DEPTH - 1, &mut files);
+        for file in files {
+            tidy_file(&file, mods_dir, rules, &libraries, &mut report);
+        }
+        seen.insert(name, folder_mark(&path, SCAN_DEPTH - 1));
+    }
+    log::debug!("mods: the tidy skipped {skipped} unchanged folder(s) and read {}", seen.len() - skipped);
+    record.folders = seen;
     report
 }
 
@@ -1144,5 +1287,60 @@ mod tests {
             report.summary("gimi"),
             "Peebify turned off 1 stray loader config that only the mod tools should have, turned off 2 duplicate libraries that GIMI already includes, fixed 3 mod files that slow the game down (backups kept as .bak)."
         );
+    }
+
+    #[test]
+    fn library_versions_are_read_from_the_opening_lines() {
+        assert_eq!(version_of("; ORFix\n; Version: 7.4\nnamespace = x\n"), Some(vec![7, 4]));
+        assert_eq!(version_of("namespace = x\nglobal $version = 2.0\n"), Some(vec![2]));
+        assert_eq!(version_of("; RabbitFX v1.10.2\n; version v1.10.2\n"), Some(vec![1, 10, 2]));
+        assert_eq!(version_of("namespace = x\n[Constants]\n"), None);
+        assert!(is_newer_library(Some(&[7, 5]), Some(&[7, 4, 9])));
+        assert!(!is_newer_library(Some(&[7, 4]), Some(&[7, 4])));
+        assert!(!is_newer_library(Some(&[7, 3]), Some(&[7, 4])));
+        assert!(!is_newer_library(None, Some(&[7, 4])));
+        assert!(!is_newer_library(Some(&[9]), None));
+    }
+
+    #[test]
+    fn a_newer_library_copy_stays_on() {
+        let dir = TempDir::new("mod-tidy-newer");
+        let mods = dir.path().join("Mods");
+        let libs = dir.path().join("Libraries");
+        std::fs::create_dir_all(mods.join("Cool")).unwrap();
+        std::fs::create_dir_all(&libs).unwrap();
+        std::fs::write(libs.join("orfix.ini"), "namespace = global\\ORFix\n; Version: 7.4\n").unwrap();
+        std::fs::write(mods.join("Cool").join("new.ini"), "namespace = global\\ORFix\n; Version: 7.5\n").unwrap();
+        std::fs::write(mods.join("Cool").join("old.ini"), "namespace = global\\ORFix\n; Version: 7.4\n").unwrap();
+        let rules = Rules { libraries: Some(libs), ..Rules::default() };
+        assert_eq!(tidy(&mods, &rules).duplicate_libraries, 1);
+        assert!(mods.join("Cool").join("new.ini").exists());
+        assert!(mods.join("Cool").join("DISABLED_old.ini").exists());
+    }
+
+    #[test]
+    fn only_changed_folders_are_tidied_again() {
+        let dir = TempDir::new("mod-tidy-changed");
+        let mods = dir.path().join("Mods");
+        std::fs::create_dir_all(mods.join("Cool")).unwrap();
+        std::fs::create_dir_all(mods.join("Calm")).unwrap();
+        std::fs::write(mods.join("Cool").join("d3dx.ini"), "[Loader]\n").unwrap();
+        let rules = rules();
+        let mut record = TidyRecord::default();
+        assert_eq!(tidy_changed(&mods, &rules, &mut record).stray_configs, 1);
+        assert_eq!(record.folders.len(), 2);
+        assert!(tidy_changed(&mods, &rules, &mut record).is_empty());
+
+        let marked = record.folders["Cool"];
+        record.folders.insert("Cool".into(), marked - 1);
+        std::fs::write(mods.join("Cool").join("copy.ini"), "[Loader]\n").unwrap();
+        assert_eq!(tidy_changed(&mods, &rules, &mut record).stray_configs, 1);
+        assert!(mods.join("Cool").join("DISABLED_copy.ini").exists());
+
+        std::fs::write(mods.join("Calm").join("d3dx.ini"), "[Loader]\n").unwrap();
+        record.folders.insert("Calm".into(), folder_mark(&mods.join("Calm"), SCAN_DEPTH - 1));
+        assert!(tidy_changed(&mods, &rules, &mut record).is_empty(), "a recorded mark is skipped");
+        let other = Rules { unwanted_files: vec!["x.ini".into()], ..rules };
+        assert_eq!(tidy_changed(&mods, &other, &mut record).stray_configs, 1, "new rules tidy every folder");
     }
 }

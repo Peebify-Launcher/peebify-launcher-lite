@@ -10,6 +10,7 @@ pub(crate) mod profiles;
 pub(crate) mod xxmi;
 pub(crate) mod xxmi_tools;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -106,6 +107,8 @@ pub(crate) const PARKED_KEY: &str = "_parked";
 
 const REPLACED_PREFIX: &str = ".peebify-old-";
 
+const KEPT_PREFIX: &str = ".peebify-prev-";
+
 const SPENT_PREFIX: &str = ".peebify-spent-";
 
 const MAX_UNPACKED_BYTES: u64 = 30 << 30;
@@ -149,6 +152,39 @@ pub fn active_for(app: &App, profile_id: &str, profile: &Value) -> bool {
         return false;
     }
     xxmi::variant_installed(&toolchain_root(app), variant)
+}
+
+// ------------ After A Game Update ------------
+// A game update can break mods, so the loader's updater and the GameBanana check run right away, and the next modded
+// launch tells once that some mods may need updates.
+
+const NOTICE_AFTER_UPDATE: &str = "modsNoticeAfterUpdate";
+
+// Wakes the mod loader's updater and the GameBanana check for a modded game that was just updated.
+pub(crate) fn after_game_update(app: &App, game_id: &str) {
+    if !active_for(app, game_id, game_profiles::profile(game_id)) {
+        return;
+    }
+    log::info!("mods: {game_id} was updated, so the mod tools and its GameBanana mods are checked now.");
+    let key = format!("games.{game_id}.{NOTICE_AFTER_UPDATE}");
+    crate::backend::system::config::set_config_value(app, &key, json!(true));
+    xxmi_tools::wake();
+    let (app, game_id) = (app.clone(), game_id.to_string());
+    host::spawn(async move {
+        if let Err(e) = gamebanana::check_updates(&app, &[json!(game_id), json!(true)]).await {
+            log::info!("mods: the GameBanana check after {game_id}'s update failed: {e}");
+        }
+    });
+}
+
+// Tells once, at the first modded launch after the game was updated, that a notice is due.
+pub(crate) fn take_update_notice(app: &App, game_id: &str) -> bool {
+    let key = format!("games.{game_id}.{NOTICE_AFTER_UPDATE}");
+    if app.backend().config.get(&key) != Value::Bool(true) {
+        return false;
+    }
+    crate::backend::system::config::set_config_value(app, &key, json!(false));
+    true
 }
 
 // Returns the mod loader variant a game uses, or an error saying the game has no mod loader.
@@ -528,8 +564,23 @@ fn size_of_meta(meta: Option<&Value>) -> Option<u64> {
     meta?.get("sizeBytes")?.as_u64()
 }
 
+// Returns the shown name of a mod, from its details or else its folder name.
+fn shown_name<'a>(folder: &'a str, meta: Option<&'a Value>) -> &'a str {
+    meta.and_then(|m| m.get("name")).and_then(Value::as_str).unwrap_or_else(|| display_name_of(folder))
+}
+
+// Returns the picture a mod shows: its GameBanana preview, else a preview file found in its folder.
+fn thumbnail_of(mods_dir: &Path, folder: &str, meta: Option<&Value>) -> Value {
+    let linked = meta.and_then(|m| m.get("thumbnailUrl")).filter(|url| url.as_str().is_some_and(|url| !url.is_empty()));
+    if let Some(url) = linked {
+        return url.clone();
+    }
+    let file = meta.and_then(|m| m.get(PREVIEW_KEY)).and_then(Value::as_str).filter(|name| is_preview_name(name));
+    file.map_or(Value::Null, |name| json!(mods_dir.join(folder).join(name).to_string_lossy()))
+}
+
 // Builds what the Mods page shows for one mod, filling gaps with the folder name and manual source.
-fn mod_view_json(game_id: &str, folder: &str, meta: Option<&Value>) -> Value {
+fn mod_view_json(game_id: &str, folder: &str, meta: Option<&Value>, mods_dir: &Path, clashes: Vec<String>) -> Value {
     let display = display_name_of(folder).to_string();
     json!({
         "modId": mod_id_of(game_id, folder, meta),
@@ -546,7 +597,10 @@ fn mod_view_json(game_id: &str, folder: &str, meta: Option<&Value>) -> Value {
             .unwrap_or_else(|| json!({ "kind": "manual" })),
         "version": meta.and_then(|m| m.get("version")).cloned().unwrap_or(Value::Null),
         "installedAt": meta.and_then(|m| m.get("installedAt")).cloned().unwrap_or(Value::Null),
-        "thumbnailUrl": meta.and_then(|m| m.get("thumbnailUrl")).cloned().unwrap_or(Value::Null),
+        "thumbnailUrl": thumbnail_of(mods_dir, folder, meta),
+        "canRollBack": meta.is_some_and(files::can_roll_back),
+        "keys": meta.and_then(|m| m.get(KEYS_KEY)).cloned().unwrap_or_else(|| json!([])),
+        "clashesWith": clashes,
     })
 }
 
@@ -609,6 +663,7 @@ pub(super) async fn mods_status(app: &App, args: &[Value]) -> Result<Value, Stri
             &xxmi::default_root(&app.backend().user_data).to_string_lossy(),
         ),
         "versions": Value::Object(versions),
+        "previousVersion": variant.and_then(|v| xxmi_tools::previous_version(&root, v)),
         "toolsInstalling": xxmi_tools::installing(),
         "progressRunning": progress_running(&profile_id),
         "supportedGames": supported,
@@ -637,6 +692,9 @@ pub(crate) async fn set_game_mods_enabled(
         .config
         .set(&format!("games.{profile_id}.modsEnabled"), json!(enabled));
     app.backend().shaders.settings_changed();
+    if enabled {
+        xxmi_tools::wake();
+    }
 
     log::info!(
         "mods: {} for {profile_id}",
@@ -730,6 +788,7 @@ pub(super) async fn import_mod_archive(app: &App, args: &[Value]) -> Result<Valu
     let mut installed = Vec::new();
     let mut failures = Vec::new();
     let count = paths.len();
+    let kept = [toolchain_root(app), mods_root(app)];
     for (index, path) in paths.iter().enumerate() {
         let archive = PathBuf::from(path);
         let label = archive
@@ -737,7 +796,7 @@ pub(super) async fn import_mod_archive(app: &App, args: &[Value]) -> Result<Valu
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| path.clone());
         let archive = if from_renderer {
-            match importable_archive(path) {
+            match importable_path(path, &kept) {
                 Ok(archive) => archive,
                 Err(e) => {
                     log::warn!("mods: refused to import {path}: {e}");
@@ -779,7 +838,8 @@ pub(super) async fn import_mod_archive(app: &App, args: &[Value]) -> Result<Valu
         return Ok(err_response(failures.join("; ")));
     }
     finish_progress(app, &profile_id, false);
-    let ids = mod_ids_for_folders(app, &profile_id, &installed);
+    let switched_on: Vec<String> = installed.iter().filter(|folder| !is_disabled_folder(folder)).cloned().collect();
+    let ids = mod_ids_for_folders(app, &profile_id, &switched_on);
     profiles::add_to_active(app, &profile_id, &ids);
     notify_mods_changed(app, &profile_id);
     Ok(ok_with(json!({
@@ -803,8 +863,8 @@ fn is_valid_mod_folder(folder: &str) -> bool {
 
 const IMPORT_EXTENSIONS: [&str; 3] = ["zip", "7z", "rar"];
 
-// Checks that a path given by the page is a zip, 7z or rar file on a local drive.
-fn importable_archive(path: &str) -> Result<PathBuf, String> {
+// Checks that a path from the page is a zip, 7z or rar file or a plain folder on a local drive, apart from our own.
+fn importable_path(path: &str, kept: &[PathBuf]) -> Result<PathBuf, String> {
     let archive = PathBuf::from(path);
     let local = matches!(
         archive.components().next(),
@@ -812,17 +872,36 @@ fn importable_archive(path: &str) -> Result<PathBuf, String> {
             if matches!(prefix.kind(), std::path::Prefix::Disk(_))
     );
     if !local || !archive.is_absolute() {
-        return Err("Only archives on this PC's drives can be imported.".to_string());
+        return Err("Only archives and folders on this PC's drives can be imported.".to_string());
+    }
+    let Ok(meta) = std::fs::symlink_metadata(&archive) else {
+        return Err("That file or folder could not be found.".to_string());
+    };
+    if meta.is_dir() {
+        if archive.parent().is_none() {
+            return Err("A whole drive can't be imported as a mod.".to_string());
+        }
+        let plain = |path: &Path| {
+            let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+            let text = path.to_string_lossy().trim_start_matches(r"\\?\").to_lowercase();
+            format!("{}\\", text.trim_end_matches(['\\', '/']))
+        };
+        let folder = plain(&archive);
+        let overlaps = |own: &PathBuf| {
+            let own = plain(own);
+            folder.starts_with(&own) || own.starts_with(&folder)
+        };
+        if kept.iter().any(overlaps) {
+            return Err("That folder holds Peebify's own mod files, so it can't be imported.".to_string());
+        }
+        return Ok(archive);
     }
     let extension_ok = archive
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| IMPORT_EXTENSIONS.iter().any(|ok| e.eq_ignore_ascii_case(ok)));
-    if !extension_ok {
-        return Err("Only .zip, .7z and .rar archives can be imported.".to_string());
-    }
-    if !std::fs::symlink_metadata(&archive).is_ok_and(|m| m.is_file()) {
-        return Err("That archive could not be found.".to_string());
+    if !meta.is_file() || !extension_ok {
+        return Err("Only .zip, .7z and .rar archives or mod folders can be imported.".to_string());
     }
     Ok(archive)
 }
@@ -845,12 +924,14 @@ pub(crate) struct ModView {
 pub(super) struct Scan {
     pub(super) mods: Vec<Value>,
     pub(super) changed: bool,
-    pub(super) unmeasured: Vec<String>,
+    pub(super) unmeasured: Vec<(String, i64)>,
     pub(super) unreadable: Option<String>,
 }
 
-// Lists the mod folders, telling whether the listing is complete enough to prune the library.
-fn list_mod_folders(mods_dir: &Path) -> (Vec<String>, bool, Option<String>) {
+type Listing = (Vec<String>, bool, Option<String>, HashMap<String, i64>);
+
+// Lists the mod folders with their modified times, telling whether the listing is complete enough to prune.
+fn list_mod_folders(mods_dir: &Path) -> Listing {
     let entries = match std::fs::read_dir(mods_dir) {
         Ok(entries) => entries,
         Err(e) => {
@@ -863,16 +944,21 @@ fn list_mod_folders(mods_dir: &Path) -> (Vec<String>, bool, Option<String>) {
                     mods_dir.display()
                 );
             }
-            return (Vec::new(), removed, (!missing).then(|| e.to_string()));
+            return (Vec::new(), removed, (!missing).then(|| e.to_string()), HashMap::new());
         }
     };
     let mut complete = true;
     let mut folders = Vec::new();
+    let mut stamps = HashMap::new();
     for entry in entries {
         match entry {
             Ok(entry) => {
-                if entry.path().is_dir() {
-                    folders.push(entry.file_name().to_string_lossy().to_string());
+                let name = entry.file_name().to_string_lossy().to_string();
+                if entry.path().is_dir() && !name.starts_with('.') {
+                    // A folder listing can carry a stale time for a subfolder, so the folder's own record is read.
+                    let stamp = std::fs::metadata(entry.path()).map(|meta| modified_ms(&meta)).unwrap_or(0);
+                    stamps.insert(name.clone(), stamp);
+                    folders.push(name);
                 }
             }
             Err(e) => {
@@ -884,15 +970,62 @@ fn list_mod_folders(mods_dir: &Path) -> (Vec<String>, bool, Option<String>) {
             }
         }
     }
-    (folders, complete, None)
+    (folders, complete, None, stamps)
 }
 
-// Tells whether a library entry holds only an id, a manual source and a size.
+// Returns a modified time in milliseconds, or zero when it cannot be read.
+fn modified_ms(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX))
+}
+
+// Tells whether a library entry holds only an id, a manual source and what the folder scan found.
 fn is_placeholder_entry(entry: &Value) -> bool {
     entry.as_object().is_some_and(|map| {
-        map.keys()
-            .all(|k| matches!(k.as_str(), "modId" | "source" | "sizeBytes"))
+        map.keys().all(|k| {
+            matches!(k.as_str(), "modId" | "source" | "sizeBytes" | HASHES_KEY | KEYS_KEY | PREVIEW_KEY | SCANNED_KEY)
+        })
     }) && entry["source"]["kind"].as_str().unwrap_or("manual") == "manual"
+}
+
+// Tells whether a mod still needs its folder scanned: never measured, or changed since its last scan.
+fn needs_scan(meta: Option<&Value>, stamp: i64) -> bool {
+    size_of_meta(meta).is_none()
+        || meta.and_then(|m| m.get(SCANNED_KEY)).and_then(Value::as_i64) != Some(stamp)
+        || meta.and_then(|m| m.get(HASHES_KEY)).is_none_or(|hashes| !hashes.is_array())
+}
+
+// Returns, for each switched-on mod, the shown names of the other switched-on mods that change the same textures.
+fn clashes_in(map: &serde_json::Map<String, Value>, folders: &[String]) -> HashMap<String, Vec<String>> {
+    let on: Vec<&String> = folders.iter().filter(|folder| !is_disabled_folder(folder)).collect();
+    let mut owners: HashMap<&str, Vec<&String>> = HashMap::new();
+    for &folder in &on {
+        let hashes = map.get(folder.as_str()).and_then(|meta| meta[HASHES_KEY].as_array());
+        for hash in hashes.into_iter().flatten().filter_map(Value::as_str) {
+            let list = owners.entry(hash).or_default();
+            if list.last() != Some(&folder) {
+                list.push(folder);
+            }
+        }
+    }
+    let mut clashes: HashMap<String, Vec<String>> = HashMap::new();
+    for shared in owners.values().filter(|list| list.len() > 1) {
+        for &folder in shared {
+            let names = clashes.entry(folder.clone()).or_default();
+            for &other in shared.iter().filter(|&&other| other != folder) {
+                let name = shown_name(other, map.get(other.as_str())).to_string();
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    for names in clashes.values_mut() {
+        names.sort_by_key(|name| name.to_lowercase());
+    }
+    clashes
 }
 
 // Moves the details of folders renamed outside Peebify to their new name when the match is unambiguous.
@@ -1001,7 +1134,7 @@ fn assign_unique_ids(
 
 // Matches the Mods folder with the library, fixing ids and pruning gone folders, and lists the mods.
 pub(super) fn scan_and_reconcile(game_id: &str, root: &str, mods_dir: &Path, library: &mut Value) -> Scan {
-    let (folders, listed, unreadable) = list_mod_folders(mods_dir);
+    let (folders, listed, unreadable, stamps) = list_mod_folders(mods_dir);
 
     let mut changed = claim_game(library, game_id, root);
     let mut unmeasured = Vec::new();
@@ -1016,12 +1149,15 @@ pub(super) fn scan_and_reconcile(game_id: &str, root: &str, mods_dir: &Path, lib
             changed = true;
         }
         changed |= assign_unique_ids(game_id, map, &folders, listed);
+        let mut clashes = clashes_in(map, &folders);
         for folder in &folders {
             let meta = map.get(folder);
-            if size_of_meta(meta).is_none() {
-                unmeasured.push(folder.clone());
+            let stamp = stamps.get(folder).copied().unwrap_or(0);
+            if needs_scan(meta, stamp) {
+                unmeasured.push((folder.clone(), stamp));
             }
-            mods.push(mod_view_json(game_id, folder, meta));
+            let clashing = clashes.remove(folder).unwrap_or_default();
+            mods.push(mod_view_json(game_id, folder, meta, mods_dir, clashing));
         }
         let before = map.len();
         if listed {
@@ -1058,8 +1194,143 @@ static SIZING: parking_lot::Mutex<Option<std::collections::HashSet<String>>> =
 pub(super) static SIZING_FAILED: parking_lot::Mutex<std::collections::BTreeSet<String>> =
     parking_lot::Mutex::new(std::collections::BTreeSet::new());
 
-// Measures mod folder sizes off the main thread and saves them, running at most once per game at a time.
-pub(super) fn fill_sizes_in_background(app: &App, game_id: &str, mods_dir: PathBuf, folders: Vec<String>) {
+// ------------ Scanning One Mod Folder ------------
+// One walk per changed mod gives its size, the texture hashes its [TextureOverride*] sections replace (to spot two
+// mods changing the same thing), the keys its [Key*] sections toggle with, and a preview picture beside it.
+
+const HASHES_KEY: &str = "hashes";
+const KEYS_KEY: &str = "keys";
+const PREVIEW_KEY: &str = "preview";
+const SCANNED_KEY: &str = "scannedAt";
+const MAX_HASHES: usize = 256;
+const MAX_KEYS: usize = 8;
+const MAX_INI_BYTES: u64 = 4 << 20;
+const MOD_SCAN_DEPTH: usize = 12;
+const PREVIEW_TYPES: [&str; 5] = ["png", "jpg", "jpeg", "webp", "gif"];
+
+#[derive(Default, Debug, PartialEq)]
+struct FolderScan {
+    size: u64,
+    hashes: std::collections::BTreeSet<String>,
+    keys: Vec<String>,
+    preview: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum IniPart {
+    Texture,
+    Key,
+    Other,
+}
+
+// Tells whether a file name is a preview picture, such as preview.png.
+fn is_preview_name(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(stem, kind)| {
+        stem.eq_ignore_ascii_case("preview") && PREVIEW_TYPES.iter().any(|ok| kind.eq_ignore_ascii_case(ok))
+    })
+}
+
+// Adds the texture hashes and toggle keys one ini file defines to the scan.
+fn read_ini_marks(text: &str, scan: &mut FolderScan) {
+    let mut part = IniPart::Other;
+    for raw in text.lines() {
+        let line = raw.trim().trim_start_matches('\u{feff}').trim();
+        if line.is_empty() || line.starts_with(';') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            let name = rest.split(']').next().unwrap_or_default().trim().to_ascii_lowercase();
+            part = if name.starts_with("textureoverride") {
+                IniPart::Texture
+            } else if name.starts_with("key") {
+                IniPart::Key
+            } else {
+                IniPart::Other
+            };
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        match part {
+            IniPart::Texture if key.eq_ignore_ascii_case("hash") => {
+                let hash = value.trim_start_matches("0x").to_ascii_lowercase();
+                let plain = (1..=16).contains(&hash.len()) && hash.chars().all(|c| c.is_ascii_hexdigit());
+                if plain && scan.hashes.len() < MAX_HASHES {
+                    scan.hashes.insert(hash);
+                }
+            }
+            IniPart::Key if key.eq_ignore_ascii_case("key") && !value.is_empty() && !value.contains('$') => {
+                let shortcut = xxmi::ini_to_accelerator(value);
+                let whole = !shortcut.is_empty() && !shortcut.ends_with('+');
+                if whole && !scan.keys.contains(&shortcut) && scan.keys.len() < MAX_KEYS {
+                    scan.keys.push(shortcut);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// Walks a mod folder without following links, adding up its size and reading its switched-on ini files.
+fn walk_mod(dir: &Path, depth: usize, on: bool, scan: &mut FolderScan) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let (Ok(kind), Ok(meta)) = (entry.file_type(), entry.metadata()) else {
+            continue;
+        };
+        if kind.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let switched_on = on && !is_disabled_folder(&name);
+        if kind.is_dir() {
+            if depth < MOD_SCAN_DEPTH {
+                walk_mod(&entry.path(), depth + 1, switched_on, scan);
+            }
+            continue;
+        }
+        scan.size = scan.size.saturating_add(meta.len());
+        if depth == 0 && scan.preview.is_none() && is_preview_name(&name) {
+            scan.preview = Some(name.clone());
+        }
+        let ini = name.to_ascii_lowercase().ends_with(".ini");
+        if switched_on && ini && meta.len() <= MAX_INI_BYTES {
+            if let Ok(bytes) = std::fs::read(entry.path()) {
+                read_ini_marks(&String::from_utf8_lossy(&bytes), scan);
+            }
+        }
+    }
+}
+
+// Scans one mod folder for its size, texture hashes, toggle keys and preview picture.
+fn scan_folder(dir: &Path) -> FolderScan {
+    let mut scan = FolderScan::default();
+    walk_mod(dir, 0, true, &mut scan);
+    scan
+}
+
+// Writes what a folder scan found into a mod's library entry.
+fn record_scan(entry: &mut serde_json::Map<String, Value>, scan: FolderScan, stamp: i64) {
+    entry.insert("sizeBytes".to_string(), json!(scan.size));
+    entry.insert(HASHES_KEY.to_string(), json!(scan.hashes));
+    entry.insert(SCANNED_KEY.to_string(), json!(stamp));
+    if scan.keys.is_empty() {
+        entry.remove(KEYS_KEY);
+    } else {
+        entry.insert(KEYS_KEY.to_string(), json!(scan.keys));
+    }
+    match scan.preview {
+        Some(name) => entry.insert(PREVIEW_KEY.to_string(), json!(name)),
+        None => entry.remove(PREVIEW_KEY),
+    };
+}
+
+// Measures and scans changed mod folders off the main thread and saves them, at most once per game at a time.
+pub(super) fn fill_sizes_in_background(app: &App, game_id: &str, mods_dir: PathBuf, folders: Vec<(String, i64)>) {
     if SIZING_FAILED.lock().contains(game_id) {
         return;
     }
@@ -1074,12 +1345,12 @@ pub(super) fn fill_sizes_in_background(app: &App, game_id: &str, mods_dir: PathB
     let game_id = game_id.to_string();
     let root = library_root_key(&app);
     host::spawn(async move {
-        let walked = folders.clone();
-        let sizes: Vec<(String, u64)> = host::spawn_blocking(move || {
-            walked
-                .iter()
-                .map(|folder| (folder.clone(), super::system::fs_util::directory_size(&mods_dir.join(folder))))
-                .collect()
+        let scans: Vec<(String, i64, FolderScan)> = host::spawn_blocking(move || {
+            folders.into_iter().map(|(folder, stamp)| {
+                let scan = scan_folder(&mods_dir.join(&folder));
+                (folder, stamp, scan)
+            })
+            .collect()
         })
         .await
         .unwrap_or_default();
@@ -1103,20 +1374,13 @@ pub(super) fn fill_sizes_in_background(app: &App, game_id: &str, mods_dir: PathB
                 library[game_id.as_str()] = json!({});
             }
             if let Some(map) = library[game_id.as_str()].as_object_mut() {
-                for (folder, size) in sizes {
-                    match map.get_mut(&folder).and_then(Value::as_object_mut) {
-                        Some(entry) => {
-                            entry.insert("sizeBytes".to_string(), json!(size));
-                        }
-                        None => {
-                            map.insert(
-                                folder.clone(),
-                                json!({
-                                    "source": { "kind": "manual" },
-                                    "sizeBytes": size,
-                                }),
-                            );
-                        }
+                for (folder, stamp, scan) in scans {
+                    let slot = map.entry(folder).or_insert_with(|| json!({ "source": { "kind": "manual" } }));
+                    if !slot.is_object() {
+                        *slot = json!({ "source": { "kind": "manual" } });
+                    }
+                    if let Some(entry) = slot.as_object_mut() {
+                        record_scan(entry, scan, stamp);
                     }
                 }
             }
@@ -1162,18 +1426,25 @@ mod tests {
     }
 
     #[test]
-    fn only_local_archive_files_can_be_imported_by_path() {
+    fn only_local_archives_and_folders_can_be_imported_by_path() {
         let dir = std::env::temp_dir().join(format!("peebify-import-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tools = dir.join("tools");
+        std::fs::create_dir_all(tools.join("GIMI").join("Mods")).unwrap();
+        std::fs::create_dir_all(dir.join("Some Mod")).unwrap();
         let zip = dir.join("mod.zip");
         std::fs::write(&zip, "x").unwrap();
         std::fs::write(dir.join("mod.exe"), "x").unwrap();
-        assert_eq!(importable_archive(&zip.to_string_lossy()).unwrap(), zip);
-        assert!(importable_archive(&dir.join("mod.exe").to_string_lossy()).is_err());
-        assert!(importable_archive(&dir.join("gone.7z").to_string_lossy()).is_err());
-        assert!(importable_archive(r"\\attacker\share\mod.zip").is_err());
-        assert!(importable_archive(r"\\?\C:\mod.zip").is_err());
-        assert!(importable_archive("mod.zip").is_err());
+        let importable = |path: &Path| importable_path(&path.to_string_lossy(), std::slice::from_ref(&tools));
+        assert_eq!(importable(&zip).unwrap(), zip);
+        assert_eq!(importable(&dir.join("Some Mod")).unwrap(), dir.join("Some Mod"));
+        assert!(importable(&dir.join("mod.exe")).is_err());
+        assert!(importable(&dir.join("gone.7z")).is_err());
+        assert!(importable(&tools.join("GIMI").join("Mods")).is_err(), "nothing inside the tools");
+        assert!(importable(&dir).is_err(), "nothing holding the tools");
+        assert!(importable(Path::new(r"C:\")).is_err());
+        assert!(importable(Path::new(r"\\attacker\share\mod.zip")).is_err());
+        assert!(importable(Path::new(r"\\?\C:\mod.zip")).is_err());
+        assert!(importable(Path::new("mod.zip")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1502,6 +1773,62 @@ mod tests {
         assert_eq!(ids["DISABLED Keqing"], "u1");
         assert_ne!(ids["Keqing"], "u1");
         assert_ne!(ids["Ellen"], "u1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn texture_hashes_and_toggle_keys_are_read_from_a_mod_ini() {
+        let text = "\u{feff}[TextureOverrideHair]\nhash = 0x1A2B3C4D\n; hash = ffffffff\n[TextureOverrideBad]\n\
+                    hash = not-hex\n[KeySwap]\nkey = ctrl VK_F1\n[KeyCycle]\nkey = $var\n[KeyTwice]\nkey = ctrl VK_F1\n\
+                    [Constants]\nhash = 99999999\n";
+        let mut scan = FolderScan::default();
+        read_ini_marks(text, &mut scan);
+        assert_eq!(scan.hashes.into_iter().collect::<Vec<_>>(), vec!["1a2b3c4d".to_string()]);
+        assert_eq!(scan.keys.len(), 1, "a variable and a repeat are left out: {:?}", scan.keys);
+    }
+
+    #[test]
+    fn only_a_preview_picture_counts_as_the_thumbnail() {
+        assert!(is_preview_name("preview.png") && is_preview_name("Preview.JPG") && is_preview_name("preview.webp"));
+        assert!(!is_preview_name("preview.ini") && !is_preview_name("cover.png") && !is_preview_name("preview"));
+    }
+
+    #[test]
+    fn a_folder_is_scanned_again_when_its_time_changes_or_its_hashes_are_missing() {
+        let scanned = json!({ "sizeBytes": 10, "hashes": [], "scannedAt": 5 });
+        assert!(!needs_scan(Some(&scanned), 5));
+        assert!(needs_scan(Some(&scanned), 6));
+        assert!(needs_scan(Some(&json!({ "sizeBytes": 10, "scannedAt": 5 })), 5));
+        assert!(needs_scan(None, 0));
+    }
+
+    #[test]
+    fn switched_on_mods_sharing_a_texture_name_each_other() {
+        let library = json!({
+            "Hat": { "name": "Red Hat", "hashes": ["aa", "bb"] },
+            "Cap": { "hashes": ["bb"] },
+            "DISABLED_Old": { "hashes": ["aa"] },
+            "Coat": { "hashes": ["cc"] },
+        });
+        let map = library.as_object().unwrap();
+        let folders: Vec<String> = ["Hat", "Cap", "DISABLED_Old", "Coat"].map(String::from).to_vec();
+        let clashes = clashes_in(map, &folders);
+        assert_eq!(clashes["Hat"], vec!["Cap".to_string()]);
+        assert_eq!(clashes["Cap"], vec!["Red Hat".to_string()]);
+        assert!(!clashes.contains_key("DISABLED_Old") && !clashes.contains_key("Coat"));
+    }
+
+    #[test]
+    fn a_folder_scan_skips_switched_off_parts_and_finds_its_preview() {
+        let dir = std::env::temp_dir().join(format!("peebify-scan-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("DISABLED_Extra")).unwrap();
+        std::fs::write(dir.join("mod.ini"), "[TextureOverrideA]\nhash = 0a0a0a0a\n").unwrap();
+        std::fs::write(dir.join("DISABLED_Extra").join("x.ini"), "[TextureOverrideB]\nhash = 0b0b0b0b\n").unwrap();
+        std::fs::write(dir.join("Preview.png"), "png").unwrap();
+        let scan = scan_folder(&dir);
+        assert_eq!(scan.hashes.iter().collect::<Vec<_>>(), vec!["0a0a0a0a"]);
+        assert_eq!(scan.preview.as_deref(), Some("Preview.png"));
+        assert!(scan.size > 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

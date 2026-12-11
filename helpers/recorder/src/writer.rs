@@ -20,12 +20,15 @@ use peebify_helpers::shaders::pack::{self, sha1_of, Key, Record, Scan};
 use peebify_helpers::shaders::session::{
     create_record, session_mark, COMMAND_STOP, CREATES_LIMIT, CREATES_NAME, CREATE_RECORD, RECORDING_ASIDE_SUFFIX,
 };
+use peebify_helpers::shaders::vulkan;
 
 const MIN_SHADER: usize = 32;
 const MAX_SHADER: usize = 16 << 20;
 const MAX_BLOB: usize = 1 << 20;
 const MAX_QUEUE: usize = 256 << 20;
 const BLOB_HEADROOM: usize = 16 << 20;
+const EARLY_QUEUE: usize = 28 << 20;
+const EARLY_HEADROOM: usize = 4 << 20;
 const CLAIM_CHUNK: usize = 256;
 const DRAIN_EVERY: Duration = Duration::from_secs(1);
 const SETTLE: Duration = Duration::from_millis(100);
@@ -136,6 +139,7 @@ static DEAD: AtomicBool = AtomicBool::new(false);
 static FULL: AtomicBool = AtomicBool::new(false);
 static HALTED: AtomicBool = AtomicBool::new(false);
 static TIMES: AtomicBool = AtomicBool::new(false);
+static STARTED: AtomicBool = AtomicBool::new(false);
 static COMMAND: AtomicPtr<AtomicU32> = AtomicPtr::new(core::ptr::null_mut());
 
 // Tells whether Peebify asked the recording to stop, remembering the answer once it did.
@@ -311,13 +315,21 @@ fn item_in(
     Ok(())
 }
 
+// Returns the queue's room for an entry, much smaller until the writer starts so a recording never armed holds little.
+fn room_for(room: usize, started: bool) -> usize {
+    match started {
+        true => room,
+        false => EARLY_QUEUE + room.saturating_sub(MAX_QUEUE).min(EARLY_HEADROOM),
+    }
+}
+
 // Puts an entry on the queue and wakes the writer, refusing when stopped or full.
 fn push(entry: Entry, room: usize) -> Result<(), Refused> {
     let mut queue = locked(&QUEUE);
     if stopped() {
         return Err(Refused::Stopped);
     }
-    if queue.add(entry, room)? {
+    if queue.add(entry, room_for(room, STARTED.load(Ordering::Acquire)))? {
         WAKE.notify_one();
     }
     Ok(())
@@ -353,6 +365,17 @@ pub fn submit_blob(bytes: &[u8]) -> Result<Key, Refused> {
         return Err(Refused::Invalid);
     }
     blob_in(seen(), bytes, KIND_BLOB, |entry| push(entry, MAX_QUEUE + BLOB_HEADROOM))
+}
+
+// Takes a Vulkan SPIR-V module for the recording and returns its key, refusing what is not one.
+pub fn submit_spirv(bytes: &[u8]) -> Result<Key, Refused> {
+    if stopped() {
+        return Err(Refused::Stopped);
+    }
+    if !vulkan::is_spirv(bytes) {
+        return Err(Refused::Invalid);
+    }
+    blob_in(seen(), bytes, KIND_SHADER, |entry| push(entry, MAX_QUEUE))
 }
 
 // Takes a pipeline or layout record for the recording, with its create time when known.
@@ -515,6 +538,14 @@ fn reach_limit(limit: u64) {
     log(&format!("the recording reached its {}{LIMIT_REACHED_LINE}", limit >> 20));
 }
 
+// Drops everything waiting and takes nothing more, for entries held before a recording that never started.
+pub fn discard() {
+    let mut queue = locked(&QUEUE);
+    DEAD.store(true, Ordering::Release);
+    queue.items.clear();
+    queue.bytes = 0;
+}
+
 // Stops on Peebify's request, flushes what was written and logs how many waiting entries were dropped.
 fn halt(out: &mut impl Write, saved: u32, waiting: usize, on_stopped: &impl Fn()) {
     let dropped = {
@@ -546,6 +577,7 @@ pub fn start(
 ) -> std::io::Result<()> {
     COMMAND.store(core::ptr::from_ref(command).cast_mut(), Ordering::Release);
     HALTED.store(false, Ordering::Release);
+    STARTED.store(true, Ordering::Release);
     let mut times = path.parent().and_then(Times::open);
     TIMES.store(times.is_some(), Ordering::Release);
     let path = path.to_path_buf();
@@ -1013,6 +1045,20 @@ mod tests {
         assert_eq!(item_in(&seen, poison, Some(1), false, queued(&queue, usize::MAX)), Err(Refused::Invalid));
         assert!(locked(&queue).items.is_empty() && locked(&seen).items.is_empty());
         assert_eq!(item_in(&seen, pack::encode(&compute(4)), Some(1), false, queued(&queue, usize::MAX)), Ok(()));
+    }
+
+    #[test]
+    fn before_the_writer_starts_the_queue_holds_about_32_mb_with_a_little_room_kept_for_blobs() {
+        assert_eq!(room_for(MAX_QUEUE, true), MAX_QUEUE);
+        assert_eq!(room_for(MAX_QUEUE + BLOB_HEADROOM, true), MAX_QUEUE + BLOB_HEADROOM);
+        assert_eq!(room_for(MAX_QUEUE, false), 28 << 20);
+        assert_eq!(room_for(MAX_QUEUE + BLOB_HEADROOM, false), 32 << 20, "the whole early queue");
+        let mut queue = Queue { items: VecDeque::new(), bytes: 0, dropped: 0 };
+        let early = room_for(MAX_QUEUE, false);
+        while queue.add(Entry::Blob([1; 20], vec![0; 1 << 20]), early).is_ok() {}
+        assert_eq!((queue.bytes, queue.dropped), (28 << 20, 1), "a shader past the early cap is refused");
+        let blob = room_for(MAX_QUEUE + BLOB_HEADROOM, false);
+        assert_eq!(queue.add(Entry::Blob([2; 20], vec![0; 4096]), blob), Ok(false), "a layout still fits");
     }
 
     #[test]

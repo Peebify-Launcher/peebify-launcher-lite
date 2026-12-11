@@ -1,11 +1,9 @@
-#![windows_subsystem = "windows"]
-
 // ------------ Mod Loader ------------
 // Runs as administrator to get the 3DMigoto loader library into a game, by Windows hook or by injection.
 // The loader library and the module are pinned and checked against their expected SHA-256 before use.
 
 #[cfg(windows)]
-mod host {
+pub mod host {
     use std::fs::File;
     use std::io::Write;
     use std::os::windows::ffi::OsStrExt;
@@ -515,7 +513,8 @@ mod host {
 
     // Reads the options, sets up the stop events and log, and runs hook or inject mode to an exit code.
     pub fn main() -> i32 {
-        let arguments: Vec<String> = std::env::args().skip(1).collect();
+        let _running = open_event(RUNNING_EVENT);
+        let arguments: Vec<String> = std::env::args().skip(crate::JOB_ARGUMENTS).collect();
         let options = match parse_options(&arguments) {
             Ok(options) => options,
             Err(error) => {
@@ -565,10 +564,18 @@ mod host {
         let Some(module) = pin_checked(&options.module, options.module_sha256, &mut log) else {
             return EXIT_MODULE_CHECK;
         };
+        let compiler = match &options.compiler {
+            Some(path) => match pin_checked(path, options.compiler_sha256, &mut log) {
+                Some(pinned) => Some(pinned),
+                None => return EXIT_MODULE_CHECK,
+            },
+            None => None,
+        };
         let code = match options.mode {
             Mode::Hook => run_hook(&options, &library, module.path(), ready, &stop, &mut log),
             Mode::Inject => run_inject(&options, &library, module.path(), ready, &stop, &mut log),
         };
+        drop(compiler);
         drop(module);
         log.line(&format!("exit {code}: {}", describe_exit(code)));
         unsafe {
@@ -578,14 +585,3 @@ mod host {
     }
 }
 
-// Exits with the code the mod loader run returns.
-#[cfg(windows)]
-fn main() {
-    std::process::exit(host::main());
-}
-
-// Exits with a failure code, since the launch shim only works on Windows.
-#[cfg(not(windows))]
-fn main() {
-    std::process::exit(1);
-}

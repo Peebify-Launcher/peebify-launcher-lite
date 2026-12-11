@@ -1,6 +1,6 @@
 // ------------ Launcher Build Script ------------
-// Passes the build type on (build-type under [package.metadata.peebify] in Cargo.toml), embeds peebify.rc (icon,
-// version info and the manifest that lifts MAX_PATH) and, in a release build, records each elevated helper's SHA-256.
+// Passes the build type on (build-type in Cargo.toml's peebify metadata), embeds peebify.rc (icon, version info and the
+// long path manifest) and, in a release build, records the SHA-256 of each elevated helper and of the DLLs they load.
 
 use std::{
     env, fs,
@@ -12,13 +12,9 @@ use sha2::Digest;
 const RESOURCES: &str = "peebify.rc";
 const RESOURCE_INPUTS: &[&str] = &[RESOURCES, "icons/icon.ico", "windows-app.manifest"];
 
-const ELEVATED_HELPERS: &[&str] = &[
-    "peebify-gpu-tool.exe",
-    "peebify-mod-loader.exe",
-    "peebify-shader-rec.exe",
-    "peebify-launch-shim.exe",
-    "peebify-fps-helper.exe",
-];
+const ELEVATED_HELPERS: &[&str] = &["peebify-elevated.exe", "peebify-shader-rec.exe"];
+
+const HOOK_DLLS: &[&str] = &["peebify_helpers.dll", "peebify_shader_recorder.dll"];
 
 // Writes the helper hash table, passes the build type from Cargo.toml on and embeds the resources.
 fn main() {
@@ -74,10 +70,10 @@ fn profile_dir(out_dir: &Path) -> PathBuf {
         .to_path_buf()
 }
 
-// Hashes each elevated helper into table rows, failing when one has not been built yet.
-fn helper_table(dir: &Path) -> Result<String, String> {
+// Hashes each named helper file into table rows, failing when one has not been built yet.
+fn helper_table(dir: &Path, names: &[&str]) -> Result<String, String> {
     let mut entries = String::new();
-    for name in ELEVATED_HELPERS {
+    for name in names {
         let path = dir.join(name);
         println!("cargo:rerun-if-changed={}", path.display());
         let bytes = fs::read(&path).map_err(|e| {
@@ -93,18 +89,21 @@ fn helper_table(dir: &Path) -> Result<String, String> {
     Ok(entries)
 }
 
-// Writes the helper names and, in a release build only, their SHA-256 hashes for the launcher to include.
+// Writes the helper names and, in a release build only, the SHA-256 hashes of the helpers and the DLLs they load.
 fn write_helper_hashes() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is not set"));
-    let entries = if env::var("PROFILE").as_deref() == Ok("release") {
-        helper_table(&profile_dir(&out_dir)).unwrap_or_else(|message| panic!("{message}"))
-    } else {
-        String::new()
+    let release = env::var("PROFILE").as_deref() == Ok("release");
+    let table = |names: &[&str]| match release {
+        true => helper_table(&profile_dir(&out_dir), names).unwrap_or_else(|message| panic!("{message}")),
+        false => String::new(),
     };
-    let count = entries.lines().count();
+    let (entries, dlls) = (table(ELEVATED_HELPERS), table(HOOK_DLLS));
+    let (count, dll_count) = (entries.lines().count(), dlls.lines().count());
     let names = ELEVATED_HELPERS.iter().map(|name| format!("{name:?}")).collect::<Vec<_>>().join(", ");
     let table = format!(
-        "static HELPER_NAMES: [&str; {}] = [{names}];\nstatic HELPER_HASHES: [(&str, [u8; 32]); {count}] = [\n{entries}];\n",
+        "static HELPER_NAMES: [&str; {}] = [{names}];\n\
+         static HELPER_HASHES: [(&str, [u8; 32]); {count}] = [\n{entries}];\n\
+         static DLL_HASHES: [(&str, [u8; 32]); {dll_count}] = [\n{dlls}];\n",
         ELEVATED_HELPERS.len()
     );
     let file = out_dir.join("helper_hashes.rs");

@@ -1,5 +1,5 @@
 // ------------ FPS Unlocker ------------
-// Lets supported games run above their built in frame cap. The game is started through a small helper (peebify-fps-helper.exe) that Windows asks permission for, and this file tracks its status so the UI can show it.
+// Lets supported games run above their built in frame cap. The game is started through the elevated helper's fps job, which Windows asks permission for, and this file tracks its status so the UI can show it.
 // Used for games whose profile has fpsUnlock on; a game with fpsSetting instead has its own frame-rate option raised.
 
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use crate::backend::library::game_profiles;
 use crate::backend::system::host::App;
 use crate::backend::{err_response, ok_with, BackendState};
 
-const HELPER_NAME: &str = "peebify-fps-helper.exe";
+const HELPER_NAME: &str = peebify_helpers::common::ELEVATED_EXE;
 
 const DEFAULT_FPS: i64 = 120;
 const DEFAULT_BACKGROUND_FPS: i64 = 30;
@@ -126,16 +126,11 @@ fn status_label(status: u32) -> &'static str {
 }
 
 // Logs and announces that the unlocker could not start, so the game runs at its normal rate.
-pub fn report_failure(app: &App, game_id: &str, display_name: &str, error: &str) {
+pub fn report_failure(app: &App, game_id: &str, error: &str) {
     log::error!("[fps] could not start the unlocker for {game_id}: {error}");
     let _ = app.emit(
         "fps-unlock-status",
         json!({ "gameId": game_id, "state": "failed", "error": error }),
-    );
-    crate::backend::system::platform::notify_if_backgrounded(
-        app,
-        "FPS unlocker didn't start",
-        &format!("{display_name} is starting at its normal frame rate. {error}"),
     );
 }
 
@@ -203,6 +198,7 @@ mod live {
         if !helper.with_file_name(STUB_NAME).is_file() {
             return Err("The FPS unlocker's stub is missing from this install.".to_string());
         }
+        let stub_sum = crate::backend::system::process::hook_dll_sha256(&helper.with_file_name(STUB_NAME))?;
 
         let section = SectionView::create().map_err(|code| {
             format!("Could not set up the unlocker's shared memory (error {code}).")
@@ -225,18 +221,21 @@ mod live {
 
         let mut arguments = match attach_to {
             Some((process, root)) => vec![
+                peebify_helpers::common::MODE_FPS.to_string(),
                 "--attach".to_string(),
                 process.to_string(),
                 "--root".to_string(),
                 crate::backend::system::process::resolve_subst(root).to_string_lossy().to_string(),
             ],
             None => vec![
+                peebify_helpers::common::MODE_FPS.to_string(),
                 "--game".to_string(),
                 crate::backend::system::process::resolve_subst(executable)
                     .to_string_lossy()
                     .to_string(),
             ],
         };
+        arguments.extend(["--dll-sha256".to_string(), stub_sum]);
         if attach_to.is_none() && !game_arguments.is_empty() {
             arguments.push("--".to_string());
             arguments.extend(game_arguments.iter().cloned());
@@ -427,10 +426,9 @@ mod live {
                         STATUS_FAILED => {
                             let error = reading.error.unwrap_or_default();
                             log::warn!("[fps] {game_id} unlock failed: {error}");
-                            crate::backend::system::platform::notify_if_backgrounded(
-                                &app,
-                                "FPS unlocker didn't start",
-                                &error,
+                            let _ = app.emit(
+                                "fps-unlock-status",
+                                json!({ "gameId": game_id, "state": "failed", "error": error }),
                             );
                             return;
                         }

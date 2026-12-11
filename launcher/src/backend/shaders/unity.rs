@@ -657,7 +657,7 @@ fn read_pieces(r: &mut Cursor, platforms: &[u32], nested: bool) -> Option<Vec<Pi
 
 // ------------ Graphics APIs ------------
 // BuildSettings (globalgamemanagers, loose or in data.unity3d) ends with the renderers in try order; the last run's API
-// is the first "Version:" line naming one in the head of the game's LocalLow log, read without blocking the game.
+// is the first "Version:" line naming one in the game's LocalLow log, else Vulkan when a Vulkan-only line is there.
 const RENDERERS: [(u32, &str); 4] = [(2, "dx11"), (17, "gl"), (18, "dx12"), (21, "vulkan")];
 const MAX_RENDERERS: usize = 8;
 const MANAGERS: &str = "globalgamemanagers";
@@ -712,12 +712,23 @@ fn graphics_apis(object: &[u8], big_endian: bool) -> Option<Vec<&'static str>> {
 
 // Returns the API the game's last run used, from its LocalLow log, with a stamp of that log.
 pub fn last_run(data_dir: &Path, log_name: Option<&str>) -> Option<(&'static str, String)> {
+    let (meta, text) = log_head(&game_local_low(data_dir)?.join(log_name.unwrap_or(PLAYER_LOG)))?;
+    let api = log_api(&text)?;
+    Some((api, format!("{}:{}", meta.len(), mtime_ms(&meta))))
+}
+
+// Returns the game's own LocalLow folder, under the names in its app.info.
+fn game_local_low(data_dir: &Path) -> Option<PathBuf> {
+    let info = std::fs::read(data_dir.join("app.info")).ok()?;
+    let (company, product) = app_info(&String::from_utf8_lossy(&info))?;
+    Some(local_low()?.join(company).join(product))
+}
+
+// Reads the head of a log the game may still be writing, with the log's metadata.
+fn log_head(path: &Path) -> Option<(std::fs::Metadata, String)> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
 
-    let info = std::fs::read(data_dir.join("app.info")).ok()?;
-    let (company, product) = app_info(&String::from_utf8_lossy(&info))?;
-    let path = local_low()?.join(company).join(product).join(log_name.unwrap_or(PLAYER_LOG));
     let file = std::fs::OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
@@ -726,8 +737,7 @@ pub fn last_run(data_dir: &Path, log_name: Option<&str>) -> Option<(&'static str
     let meta = file.metadata().ok()?;
     let mut head = Vec::new();
     file.take(LOG_HEAD).read_to_end(&mut head).ok()?;
-    let api = log_api(&String::from_utf8_lossy(&head))?;
-    Some((api, format!("{}:{}", meta.len(), mtime_ms(&meta))))
+    Some((meta, String::from_utf8_lossy(&head).into_owned()))
 }
 
 // Reads the company and product names from app.info, refusing names that would leave the folder.
@@ -739,13 +749,15 @@ fn app_info(text: &str) -> Option<(String, String)> {
     Some((name(lines.next())?, name(lines.next())?))
 }
 
-// Returns the API named on the log's first matching Version line.
+// Returns the API named on the log's first matching Version line, or Vulkan when the log has a line only it prints.
 fn log_api(text: &str) -> Option<&'static str> {
     const NAMED: [(&str, &str); 3] = [("Direct3D 11", "dx11"), ("Direct3D 12", "dx12"), ("Vulkan", "vulkan")];
-    text.lines().find_map(|line| {
+    const VULKAN_ONLY: [&str; 2] = ["Vulkan PSO:", "(colorspace: "];
+    let named = text.lines().find_map(|line| {
         let rest = line.trim_start().strip_prefix("Version:")?.trim_start();
         NAMED.iter().find(|(name, _)| rest.starts_with(name)).map(|(_, api)| *api)
-    })
+    });
+    named.or_else(|| VULKAN_ONLY.iter().any(|mark| text.contains(mark)).then_some("vulkan"))
 }
 
 // Returns the user's LocalLow folder.
@@ -762,6 +774,52 @@ pub(super) fn local_low() -> Option<PathBuf> {
     });
     unsafe { CoTaskMemFree(Some(path as *const _)) };
     dir
+}
+
+// ------------ Unity's Vulkan Pipeline Cache ------------
+// A Vulkan game keeps its pipeline cache file beside its log. A compile starts from it and saves into a copy of its own
+// in the shader folder, which is handed to the game; the game's next log tells whether it took the file's header.
+pub(super) const PSO_PENDING: &str = "vulkan.pso";
+const PSO_CACHE: &str = "vulkan_pso_cache.bin";
+const PSO_REFUSED: &str = "Vulkan PSO: Invalid or outdated unity cache header";
+const PSO_HEAD: usize = 32;
+const PSO_LENGTH: std::ops::Range<usize> = 24..28;
+
+// Returns where the game keeps its Vulkan pipeline cache file.
+pub(super) fn pso_cache(data_dir: &Path) -> Option<PathBuf> {
+    Some(game_local_low(data_dir)?.join(PSO_CACHE))
+}
+
+// Reads a cache file's Unity header, all but its data length, as hex, or nothing when the file is shorter than one.
+pub(super) fn pso_header(path: &Path) -> Option<String> {
+    let mut head = [0u8; PSO_HEAD];
+    File::open(path).and_then(|mut file| file.read_exact(&mut head)).ok()?;
+    let kept = head.iter().enumerate().filter(|(at, _)| !PSO_LENGTH.contains(at));
+    Some(kept.map(|(_, byte)| format!("{byte:02x}")).collect())
+}
+
+// Returns a stamp of a file's size and modified time, or nothing when it isn't there.
+pub(super) fn file_stamp(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(format!("{}:{}", meta.len(), mtime_ms(&meta)))
+}
+
+// Puts the compile's cache file in the game's place through a part file, so a cut copy leaves the game's file whole.
+pub(super) fn hand_over_pso(pending: &Path, game: &Path) -> std::io::Result<()> {
+    let part = game.with_extension("peebify-part");
+    std::fs::copy(pending, &part)?;
+    std::fs::rename(&part, game)
+}
+
+// Tells whether the game took the cache file handed to it, from a Vulkan run logged after the handover, or nothing yet.
+pub fn pso_taken(data_dir: &Path, log_name: Option<&str>, since_ms: i64) -> Option<bool> {
+    let (meta, text) = log_head(&game_local_low(data_dir)?.join(log_name.unwrap_or(PLAYER_LOG)))?;
+    took_pso(&text, mtime_ms(&meta), since_ms)
+}
+
+// Tells from a log and when it was written whether a Vulkan run after the handover took the file, or nothing yet.
+fn took_pso(log: &str, written_ms: i64, since_ms: i64) -> Option<bool> {
+    (written_ms > since_ms && log_api(log) == Some("vulkan")).then(|| !log.contains(PSO_REFUSED))
 }
 
 // ------------ UnityFS Bundles ------------
@@ -1629,7 +1687,42 @@ pub(super) mod tests {
         assert_eq!(log_api(log), Some("dx11"));
         assert_eq!(log_api("Version: Direct3D 12 [level 12.1]\r\n"), Some("dx12"));
         assert_eq!(log_api("  Version:  Vulkan API version 1.3"), Some("vulkan"));
-        assert_eq!(log_api("HGSetupCustomVulkan\r\nVersion: 1.2.3\r\n"), None, "an Endfield-style log names none");
+        assert_eq!(log_api("HGSetupCustomVulkan\r\nVersion: 1.2.3\r\n"), None, "a log without either names none");
+        let endfield = "HGSetupCustomVulkan\r\n[Error] Vulkan PSO: Invalid or outdated unity cache header\r\n";
+        assert_eq!(log_api(endfield), Some("vulkan"), "a line only Vulkan prints names it");
+        assert_eq!(log_api("supported format: 44 (colorspace: 0)\r\n"), Some("vulkan"));
+        assert_eq!(log_api("Vulkan PSO: x\r\nVersion: Direct3D 11.0\r\n"), Some("dx11"), "a Version line comes first");
+    }
+
+    #[test]
+    fn a_pso_cache_header_is_read_without_its_data_length() {
+        let dir = std::env::temp_dir().join(format!("peebify-pso-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b, short) = (dir.join("a.bin"), dir.join("b.bin"), dir.join("short.bin"));
+        let mut head: Vec<u8> = (0..32).collect();
+        std::fs::write(&a, &head).unwrap();
+        head[24] = 0xff;
+        head.extend(b"data");
+        std::fs::write(&b, &head).unwrap();
+        std::fs::write(&short, [1, 2, 3]).unwrap();
+        let read = pso_header(&a).expect("a whole header");
+        assert_eq!(read.len(), 56, "28 bytes as hex");
+        assert!(read.starts_with("0001") && read.ends_with("1c1d1e1f"));
+        assert_eq!(pso_header(&b), Some(read), "the data length is left out");
+        assert_eq!(pso_header(&short), None);
+        assert!(file_stamp(&a).is_some_and(|stamp| stamp.starts_with("32:")));
+        assert!(file_stamp(&dir.join("none")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_vulkan_run_logged_after_the_handover_says_whether_the_game_took_the_cache_file() {
+        let refused = "[Error] Vulkan PSO: Invalid or outdated unity cache header\nsupported format: 44";
+        let took = "Version: Vulkan 1.3.0 [NVIDIA]\nsome other line";
+        assert_eq!(took_pso(refused, 20, 10), Some(false));
+        assert_eq!(took_pso(took, 20, 10), Some(true));
+        assert_eq!(took_pso(took, 10, 10), None, "a log from before the handover says nothing");
+        assert_eq!(took_pso("Version: Direct3D 11.0 [level 11.1]", 20, 10), None, "a Direct3D run waits for Vulkan");
     }
 
     #[test]

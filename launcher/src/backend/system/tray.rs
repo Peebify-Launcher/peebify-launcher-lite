@@ -1,5 +1,6 @@
 // ------------ Tray Menu ------------
-// The tray menu's content from backend state, what each entry does, and the icon's pixels.
+// The tray icon's short right-click menu, its tooltip and its pixels from backend state, what each entry does, and the
+// left click that opens the flyout.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -11,69 +12,80 @@ use peebify_ui::tray::{Entry, Pixels, TrayEvent};
 use serde_json::{json, Map, Value};
 
 use crate::backend::BackendState;
+use crate::backend::downloads::queue;
 use crate::backend::library::game_profiles;
 use crate::backend::system::fs_util;
 use crate::backend::system::host::{self, App};
 use crate::views::assets;
+use crate::views::text::{has, t, tv, Arg};
 
-const TOOLTIP: &str = "Peebify Launcher";
 const ICON_ASSET: &str = "icons/app.png";
-const SHOW_LABEL: &str = "Show Launcher";
-const LAUNCH_LABEL: &str = "Launch a game";
-const QUIT_LABEL: &str = "Quit";
 const SHOW_ID: u32 = 1;
 const QUIT_ID: u32 = 2;
 const FIRST_LAUNCH_ID: u32 = 100;
+const ADD_TRIES: u32 = 4;
+const ADD_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
 
 // ------------ Menu Content ------------
-// The facts the menu is built from, read on the caller's thread, and the entries they give: show, the games of the
-// visible library with the ones that cannot start greyed, and quit.
+// The facts the menu is built from, read on the caller's thread, and the entries they give: open, the installed games
+// of the library with the last played first and the ones that cannot start greyed with their reason, and quit.
 
 pub(crate) struct Snapshot {
-    pub visible: Vec<String>,
     pub installed: Vec<String>,
-    pub blocked: Vec<String>,
+    pub running: Vec<String>,
+    pub updating: Vec<String>,
+    pub quit_pending: bool,
 }
 
-// Reads which games are visible, installed and unable to start right now, for the menu.
+// Reads the installed games, last played first, which of them run or update, and whether a quit waits.
 pub(crate) fn snapshot(state: &BackendState) -> Snapshot {
     let visible: Vec<String> = match state.config.get("library.visible") {
         Value::Array(ids) => ids.iter().filter_map(|id| id.as_str()).map(str::to_string).collect(),
         _ => Vec::new(),
     };
-    let installed: Vec<String> = listed(&visible)
+    let mut installed: Vec<String> = listed(&visible)
         .into_iter()
         .filter(|id| state.config.get(&format!("games.{id}.gamePath")).as_str().is_some_and(|path| !path.is_empty()))
         .collect();
-    let blocked = installed
+    let played = |id: &String| {
+        state.config.get(&format!("games.{id}.playtime.mostRecentSession.startTime")).as_i64().unwrap_or(0)
+    };
+    installed.sort_by_key(|id| std::cmp::Reverse(played(id)));
+    let running = installed.iter().filter(|id| state.game.is_game_active_id(id)).cloned().collect();
+    let updating = installed
         .iter()
-        .filter(|id| {
-            state.game.is_game_active_id(id)
-                || state.engine.queue.launch_blocker(id).is_some()
-                || state.game.update_left_unfinished(id)
-        })
+        .filter(|id| state.engine.queue.launch_blocker(id).is_some() || state.game.update_left_unfinished(id))
         .cloned()
         .collect();
-    Snapshot { visible, installed, blocked }
+    Snapshot { installed, running, updating, quit_pending: state.window.quit_pending() }
 }
 
 // Builds the menu entries from the facts and gives the game ids in launch-entry order.
 pub(crate) fn entries(snapshot: &Snapshot) -> (Vec<Entry>, Vec<String>) {
-    let games = listed(&snapshot.visible);
-    let launches = games
+    let games = snapshot.installed.clone();
+    let launches: Vec<Entry> = games
         .iter()
         .zip(FIRST_LAUNCH_ID..)
-        .map(|(game, id)| Entry {
-            enabled: snapshot.installed.contains(game) && !snapshot.blocked.contains(game),
-            ..item(id, game_profiles::display_name(game_profiles::profile(game)))
+        .map(|(game, id)| {
+            let name = game_profiles::display_name(game_profiles::profile(game)).to_string();
+            let named = [("game", Arg::Text(name.clone()))];
+            let (label, enabled) = if snapshot.running.contains(game) {
+                (tv("tray.running", &named), false)
+            } else if snapshot.updating.contains(game) {
+                (tv("tray.updating", &named), false)
+            } else {
+                (name, true)
+            };
+            Entry { enabled, ..item(id, &label) }
         })
         .collect();
+    let quit = if snapshot.quit_pending { t("tray.quitNow") } else { t("tray.quit") };
     let menu = vec![
-        item(SHOW_ID, SHOW_LABEL),
+        item(SHOW_ID, &t("tray.open")),
         separator(),
-        Entry { children: launches, ..item(0, LAUNCH_LABEL) },
+        Entry { enabled: !launches.is_empty(), children: launches, ..item(0, &t("tray.launch")) },
         separator(),
-        item(QUIT_ID, QUIT_LABEL),
+        item(QUIT_ID, &quit),
     ];
     (menu, games)
 }
@@ -100,9 +112,38 @@ fn separator() -> Entry {
     Entry { separator: true, ..Default::default() }
 }
 
+// ------------ Tooltip ------------
+// One live fact: the download under way with its percent, the work a waiting quit still waits for, or the name.
+
+// Returns the tooltip for the job under way, the work a waiting quit waits for, or the launcher's name.
+fn tip(headline: Option<&queue::Headline>, quit_pending: bool, jobs_left: usize) -> String {
+    if quit_pending {
+        return match jobs_left {
+            0 => t("tray.tipQuitAfterGame"),
+            left => tv("tray.tipQuitAfter", &[("count", Arg::Number(left as f64))]),
+        };
+    }
+    let Some(job) = headline else {
+        return t("tray.tip");
+    };
+    let name = game_profiles::display_name(game_profiles::profile(&job.game_id)).to_string();
+    if job.paused {
+        return tv("tray.tipPaused", &[("game", Arg::Text(name))]);
+    }
+    let key = format!("tray.tipJob.{}", job.kind);
+    let key = if has(&key) { key.as_str() } else { "tray.tipJobOther" };
+    tv(key, &[("game", Arg::Text(name)), ("percent", Arg::Number(job.percent.floor()))])
+}
+
+// Sets the tray tooltip to the launcher's live fact.
+pub(crate) fn refresh_tip(state: &BackendState) {
+    let headline = queue::headline();
+    peebify_ui::tray::set_tip(&tip(headline.as_ref(), state.window.quit_pending(), queue::jobs_left()));
+}
+
 // ------------ Icon And Menu ------------
-// Making the tray window on the UI thread, adding and removing the icon on the caller's own thread, and posting a
-// newer menu to the UI thread. The icon is the app.png built into the exe, so no file beside the exe is needed.
+// The tray window is made on the UI thread, the icon added and removed on the caller's thread, and menus posted to the
+// UI thread. The icon is the built-in app.png at the small icon size, so no file beside the exe is needed.
 
 static READY: AtomicBool = AtomicBool::new(false);
 
@@ -126,30 +167,37 @@ pub(crate) fn ready() -> bool {
     READY.load(Ordering::SeqCst)
 }
 
-// Shows the tray icon with a fresh menu, failing when the tray window or icon is missing.
+// Shows the tray icon with a fresh menu, trying a few times, and fails when the tray window, icon or shell is missing.
 pub(crate) fn add(state: &BackendState) -> Result<(), String> {
     if !ready() {
         return Err("the tray window is not ready".to_string());
     }
     let icon = icon()?;
     update(state);
-    if peebify_ui::tray::show(icon, TOOLTIP) {
-        Ok(())
-    } else {
-        Err("the tray icon could not be made".to_string())
+    let tip = tip(queue::headline().as_ref(), state.window.quit_pending(), queue::jobs_left());
+    for attempt in 0..ADD_TRIES {
+        if attempt > 0 {
+            std::thread::sleep(ADD_RETRY_DELAY);
+        }
+        if peebify_ui::tray::show(icon, &tip) {
+            return Ok(());
+        }
     }
+    Err(format!("the shell refused the tray icon {ADD_TRIES} times"))
 }
 
-// Rebuilds the menu from backend state and posts it to the UI thread without waiting.
+// Rebuilds the menu and the tooltip from backend state and posts the menu to the UI thread without waiting.
 pub(crate) fn update(state: &BackendState) {
     let (menu, games) = entries(&snapshot(state));
+    refresh_tip(state);
     let host = state.window.app().clone();
     host::post(move |ui| keep(ui, host, menu, games));
 }
 
-// Takes the tray icon away.
+// Takes the tray icon away and closes the flyout with it.
 pub(crate) fn remove() {
     peebify_ui::tray::hide();
+    host::post(crate::views::flyout::close);
 }
 
 // Stores the app and game list beside the menu on the UI thread and sets the new menu.
@@ -160,20 +208,28 @@ fn keep(ui: &mut Ui, host: App, menu: Vec<Entry>, games: Vec<String>) {
     peebify_ui::tray::set_menu(ui, menu);
 }
 
-// Gives the tray icon pixels, decoded once from the built-in app image.
+// Gives the tray icon pixels, decoded once from the built-in app image at the small icon size.
 fn icon() -> Result<&'static Pixels, String> {
     static ICON: OnceLock<Pixels> = OnceLock::new();
     if let Some(icon) = ICON.get() {
         return Ok(icon);
     }
-    let pixels = decode(assets::get(ICON_ASSET))?;
+    let pixels = decode(assets::get(ICON_ASSET), small_icon_side())?;
     Ok(ICON.get_or_init(|| pixels))
 }
 
-// Decodes the built-in icon image into RGBA pixels, failing when it is missing or broken.
-fn decode(png: Option<&[u8]>) -> Result<Pixels, String> {
+// Returns the side Windows draws small icons at, or 16 when it does not say.
+fn small_icon_side() -> u32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
+
+    u32::try_from(unsafe { GetSystemMetrics(SM_CXSMICON) }).ok().filter(|side| *side > 0).unwrap_or(16)
+}
+
+// Decodes the built-in icon image into RGBA pixels of the given side, failing when it is missing or broken.
+fn decode(png: Option<&[u8]>, side: u32) -> Result<Pixels, String> {
     let png = png.ok_or_else(|| format!("{ICON_ASSET} is not built in"))?;
-    let image = image::load_from_memory(png).map_err(|e| format!("tray icon load failed: {e}"))?.into_rgba8();
+    let image = image::load_from_memory(png).map_err(|e| format!("tray icon load failed: {e}"))?;
+    let image = image.resize_exact(side, side, image::imageops::FilterType::Lanczos3).into_rgba8();
     let (width, height) = image.dimensions();
     Ok(Pixels { width, height, rgba: image.into_raw() })
 }
@@ -184,17 +240,19 @@ fn decode(png: Option<&[u8]>) -> Result<Pixels, String> {
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
     Show,
+    Flyout(peebify_ui::Px),
     Quit,
     Launch(String),
 }
 
-// Maps a tray click or menu choice to show, quit or a game launch, or nothing while leaving.
+// Maps a tray click or menu choice to show, the flyout, quit or a game launch, or nothing while leaving.
 fn action(event: TrayEvent, games: &[String], leaving: bool) -> Option<Action> {
     if leaving {
         return None;
     }
     match event {
         TrayEvent::Open | TrayEvent::Chosen(SHOW_ID) => Some(Action::Show),
+        TrayEvent::Flyout(icon) => Some(Action::Flyout(icon)),
         TrayEvent::Chosen(QUIT_ID) => Some(Action::Quit),
         TrayEvent::Chosen(id) => {
             let at = id.checked_sub(FIRST_LAUNCH_ID)? as usize;
@@ -214,7 +272,13 @@ fn on_event(ui: &mut Ui, event: TrayEvent) {
     };
     let leaving = host::exiting() || state.window.is_quitting();
     match action(event, &menu.games, leaving) {
-        Some(Action::Show) => state.window.show_window(),
+        Some(Action::Show) => {
+            ui.after(std::time::Duration::ZERO, crate::views::flyout::close);
+            state.window.show_window();
+        }
+        Some(Action::Flyout(icon)) => {
+            ui.after(std::time::Duration::ZERO, move |ui| crate::views::flyout::toggle(ui, icon));
+        }
         Some(Action::Quit) => state.window.request_quit(),
         Some(Action::Launch(game_id)) => launch_in_background(&app, game_id),
         None => {}
@@ -249,40 +313,40 @@ fn report_launch(app: &App, target: Option<&str>, result: &Value) {
         return;
     }
     log::warn!("Tray launch failed: {error}");
-    let _ = app
-        .emit(
-            "game-launch-failed",
-            json!({ "gameId": game_profiles::profile_id(profile), "reason": error }),
-        );
-    super::platform::notify_if_backgrounded(
-        app,
-        &format!("{} did not start", game_profiles::display_name(profile)),
-        error,
-    );
+    let id = game_profiles::profile_id(profile);
+    let _ = app.emit("game-launch-failed", json!({ "gameId": id, "reason": error }));
+    let title = tv("app.launchFailed.title", &[("game", Arg::Text(game_profiles::display_name(profile).to_string()))]);
+    let toast = super::platform::Toast::new(format!("launch-{id}"), title, error);
+    super::platform::notify(app, toast.opens(super::platform::open_link("home", Some(id))));
 }
 
 // ------------ Interface State ------------
-// What the interface keeps between runs that is not a setting: the last game and the download history, in
-// ui-state.json in the data folder. Wiping launcher data deletes it.
+// What the interface keeps between runs that is not a setting: the last game, the download history and the
+// notifications, in ui-state.json in the data folder. Wiping launcher data deletes it.
 
 pub(crate) const FILE_NAME: &str = "ui-state.json";
 const LIST_CAP: usize = 20;
+const NOTIFICATIONS_CAP: usize = 50;
 
 #[derive(Clone, Copy)]
 enum Shape {
     Text,
-    KeepFirst,
+    KeepFirst(usize),
 }
 
-const KEYS: [(&str, Shape); 2] = [("activeGame", Shape::Text), ("downloadHistory", Shape::KeepFirst)];
+const KEYS: [(&str, Shape); 3] = [
+    ("activeGame", Shape::Text),
+    ("downloadHistory", Shape::KeepFirst(LIST_CAP)),
+    ("notifications", Shape::KeepFirst(NOTIFICATIONS_CAP)),
+];
 
-// Checks a value against its key's shape and caps lists at their limit, or refuses unknown keys.
+// Checks a value against its key's shape and caps its list, or refuses unknown keys.
 fn fit(key: &str, value: Value) -> Option<Value> {
     let (_, shape) = KEYS.iter().find(|(name, _)| *name == key)?;
-    match (shape, value) {
+    match (*shape, value) {
         (Shape::Text, Value::String(text)) => Some(Value::String(text)),
-        (Shape::KeepFirst, Value::Array(mut items)) => {
-            items.truncate(LIST_CAP);
+        (Shape::KeepFirst(cap), Value::Array(mut items)) => {
+            items.truncate(cap);
             Some(Value::Array(items))
         }
         _ => None,
@@ -469,14 +533,19 @@ mod tests {
     use super::*;
 
     // ------------ Tray Menu Tests ------------
-    // The menu's entries and actions from made-up facts, the icon's pixels from the built-in image, and a menu posted
-    // to a real UI thread that is busy. No test adds an icon.
+    // The menu's entries and actions from made-up facts, the tooltip's words, the icon's pixels from the built-in
+    // image, and a menu posted to a real UI thread that is busy. No test adds an icon.
 
     const LONG_WAIT: Duration = Duration::from_secs(30);
 
-    fn facts(visible: &[&str], installed: &[&str], blocked: &[&str]) -> Snapshot {
+    fn facts(installed: &[&str], running: &[&str], updating: &[&str]) -> Snapshot {
         let strings = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect();
-        Snapshot { visible: strings(visible), installed: strings(installed), blocked: strings(blocked) }
+        Snapshot {
+            installed: strings(installed),
+            running: strings(running),
+            updating: strings(updating),
+            quit_pending: false,
+        }
     }
 
     fn name_of(game: &str) -> String {
@@ -488,55 +557,52 @@ mod tests {
     }
 
     #[test]
-    fn the_tray_menu_lists_the_visible_library_in_its_order() {
+    fn the_tray_menu_lists_the_installed_games_in_their_given_order() {
         let [first, second, third, ..] = game_profiles::GAME_IDS;
-        let (menu, games) = entries(&facts(&[third, "not-a-game", first, second], &[], &[]));
+        let (menu, games) = entries(&facts(&[third, first, second], &[], &[]));
         assert_eq!(games, vec![third.to_string(), first.to_string(), second.to_string()]);
         let listed: Vec<(u32, String)> = launches(&menu).iter().map(|entry| (entry.id, entry.label.clone())).collect();
         assert_eq!(listed, vec![(100, name_of(third)), (101, name_of(first)), (102, name_of(second))]);
+        assert!(launches(&menu).iter().all(|entry| entry.enabled && !entry.separator && entry.children.is_empty()));
     }
 
     #[test]
-    fn an_empty_library_list_shows_every_main_game() {
+    fn an_unknown_library_list_falls_back_to_every_main_game() {
         let main = game_profiles::GAME_IDS.iter().filter(|id| !game_profiles::REGIONAL_IDS.contains(id));
         let every: Vec<String> = main.map(|id| id.to_string()).collect();
-        assert_eq!(every.len(), 16);
-        for visible in [&[][..], &["not-a-game"][..]] {
-            let (menu, games) = entries(&facts(visible, &[], &[]));
-            assert_eq!(games, every);
-            assert_eq!(launches(&menu).len(), every.len());
-            for ((entry, game), id) in launches(&menu).iter().zip(&every).zip(100..) {
-                assert_eq!((entry.id, &entry.label), (id, &name_of(game)));
-            }
-        }
+        assert_eq!(every.len(), 18);
+        assert_eq!(listed(&[]), every);
+        assert_eq!(listed(&["not-a-game".to_string()]), every);
+        assert_eq!(listed(&["zzz".to_string(), "nope".to_string()]), vec!["zzz".to_string()]);
     }
 
     #[test]
-    fn an_uninstalled_game_is_greyed_not_hidden() {
-        let [first, second, ..] = game_profiles::GAME_IDS;
-        let (menu, games) = entries(&facts(&[first, second], &[second], &[]));
-        assert_eq!(games.len(), 2);
-        let enabled: Vec<bool> = launches(&menu).iter().map(|entry| entry.enabled).collect();
-        assert_eq!(enabled, vec![false, true]);
-        assert!(launches(&menu).iter().all(|entry| !entry.separator && entry.children.is_empty()));
-    }
-
-    #[test]
-    fn a_running_queued_or_half_updated_game_is_greyed() {
+    fn a_running_or_updating_game_is_greyed_with_its_reason() {
         let [first, second, third, ..] = game_profiles::GAME_IDS;
-        let (menu, _) = entries(&facts(&[first, second, third], &[first, second], &[second, third]));
-        let enabled: Vec<bool> = launches(&menu).iter().map(|entry| entry.enabled).collect();
-        assert_eq!(enabled, vec![true, false, false]);
+        let (menu, _) = entries(&facts(&[first, second, third], &[second], &[third]));
+        let shown: Vec<(bool, String)> =
+            launches(&menu).iter().map(|entry| (entry.enabled, entry.label.clone())).collect();
+        let named = |game: &str| [("game", Arg::Text(name_of(game)))];
+        assert_eq!(
+            shown,
+            vec![
+                (true, name_of(first)),
+                (false, tv("tray.running", &named(second))),
+                (false, tv("tray.updating", &named(third))),
+            ]
+        );
+        assert_ne!(shown[1].1, name_of(second));
     }
 
     #[test]
-    fn show_and_quit_are_always_enabled() {
+    fn open_and_quit_are_always_enabled_and_launch_only_with_games() {
         let every = game_profiles::GAME_IDS;
-        for snapshot in [facts(&[], &[], &[]), facts(&every, &every, &every), facts(&every, &[], &every)] {
-            let (menu, _) = entries(&snapshot);
-            assert!(menu[0].enabled && menu[2].enabled && menu[4].enabled);
-            assert!(launches(&menu).iter().all(|entry| !entry.enabled));
-        }
+        let (menu, _) = entries(&facts(&[], &[], &[]));
+        assert!(menu[0].enabled && menu[4].enabled && !menu[2].enabled);
+        assert!(launches(&menu).is_empty());
+        let (menu, _) = entries(&facts(&every, &every, &[]));
+        assert!(menu[0].enabled && menu[2].enabled && menu[4].enabled);
+        assert!(launches(&menu).iter().all(|entry| !entry.enabled));
     }
 
     #[test]
@@ -551,6 +617,8 @@ mod tests {
         assert_eq!(action(TrayEvent::Chosen(1), &games, false), Some(Action::Show));
         assert_eq!(action(TrayEvent::Chosen(2), &games, false), Some(Action::Quit));
         assert_eq!(action(TrayEvent::Open, &games, false), Some(Action::Show));
+        let icon = peebify_ui::Px { x: 10, y: 20, w: 16, h: 16 };
+        assert_eq!(action(TrayEvent::Flyout(icon), &games, false), Some(Action::Flyout(icon)));
         for unknown in [0, 3, 99, 103, 1000, u32::MAX] {
             assert_eq!(action(TrayEvent::Chosen(unknown), &games, false), None);
         }
@@ -558,39 +626,61 @@ mod tests {
     }
 
     #[test]
-    fn the_tray_menu_text_and_tooltip_are_todays() {
-        assert_eq!(TOOLTIP, "Peebify Launcher");
+    fn the_tray_menu_words_come_from_the_language_files() {
         let (menu, _) = entries(&facts(&[], &[], &[]));
-        let shape: Vec<(u32, &str, bool, bool)> = menu
-            .iter()
-            .map(|entry| (entry.id, entry.label.as_str(), entry.separator, entry.children.is_empty()))
-            .collect();
+        let shape: Vec<(u32, String, bool)> =
+            menu.iter().map(|entry| (entry.id, entry.label.clone(), entry.separator)).collect();
         assert_eq!(
             shape,
             vec![
-                (1, "Show Launcher", false, true),
-                (0, "", true, true),
-                (0, "Launch a game", false, false),
-                (0, "", true, true),
-                (2, "Quit", false, true),
+                (1, t("tray.open"), false),
+                (0, String::new(), true),
+                (0, t("tray.launch"), false),
+                (0, String::new(), true),
+                (2, t("tray.quit"), false),
             ]
         );
+        let waiting = Snapshot { quit_pending: true, ..facts(&[], &[], &[]) };
+        assert_eq!(entries(&waiting).0[4].label, t("tray.quitNow"));
+        assert!(shape.iter().all(|(_, label, separator)| *separator || !label.starts_with("tray.")));
     }
 
     #[test]
-    fn the_tray_icon_comes_from_the_built_in_app_png_and_not_from_a_file() {
-        let pixels = decode(assets::get(ICON_ASSET)).unwrap();
-        assert!(pixels.width > 0 && pixels.height > 0);
-        assert_eq!(pixels.rgba.len(), pixels.width as usize * pixels.height as usize * 4);
-        assert!(icon().is_ok_and(|icon| icon.rgba == pixels.rgba));
-        assert!(decode(None).is_err());
-        assert!(decode(Some(b"not a png")).is_err());
+    fn the_tooltip_names_the_job_under_way_or_the_wait_to_quit() {
+        let job = |kind: &str, paused: bool| queue::Headline {
+            game_id: "zzz".to_string(),
+            kind: kind.to_string(),
+            percent: 42.6,
+            paused,
+        };
+        assert_eq!(tip(None, false, 0), t("tray.tip"));
+        let downloading = tip(Some(&job("install", false)), false, 1);
+        assert!(downloading.contains(&name_of("zzz")) && downloading.contains("42") && !downloading.contains("42.6"));
+        assert_ne!(downloading, tip(Some(&job("repair", false)), false, 1));
+        assert!(tip(Some(&job("strange", false)), false, 1).contains("42"));
+        assert!(tip(Some(&job("install", true)), false, 1).contains(&name_of("zzz")));
+        assert_eq!(tip(Some(&job("install", false)), true, 0), t("tray.tipQuitAfterGame"));
+        assert_eq!(tip(None, true, 2), tv("tray.tipQuitAfter", &[("count", Arg::Number(2.0))]));
+        assert_ne!(tip(None, true, 1), tip(None, true, 2));
+    }
+
+    #[test]
+    fn the_tray_icon_comes_from_the_built_in_app_png_at_the_small_icon_size() {
+        let pixels = decode(assets::get(ICON_ASSET), 16).unwrap();
+        assert_eq!((pixels.width, pixels.height), (16, 16));
+        assert_eq!(pixels.rgba.len(), 16 * 16 * 4);
+        let side = small_icon_side();
+        assert!(side > 0);
+        assert!(icon().is_ok_and(|icon| icon.width == side && icon.height == side));
+        assert!(decode(None, 16).is_err());
+        assert!(decode(Some(b"not a png"), 16).is_err());
     }
 
     #[test]
     fn a_tray_click_while_the_launcher_leaves_does_nothing() {
-        let (menu, games) = entries(&facts(&[], &[], &[]));
-        let mut events = vec![TrayEvent::Open, TrayEvent::Chosen(1), TrayEvent::Chosen(2)];
+        let (menu, games) = entries(&facts(game_profiles::GAME_IDS.as_slice(), &[], &[]));
+        let icon = peebify_ui::Px { x: 0, y: 0, w: 16, h: 16 };
+        let mut events = vec![TrayEvent::Open, TrayEvent::Flyout(icon), TrayEvent::Chosen(1), TrayEvent::Chosen(2)];
         events.extend(launches(&menu).iter().map(|entry| TrayEvent::Chosen(entry.id)));
         for event in events {
             assert_eq!(action(event, &games, true), None);
@@ -613,7 +703,7 @@ mod tests {
         let poster = running.poster().clone();
         let worker = std::thread::spawn(move || {
             let [first, second, ..] = game_profiles::GAME_IDS;
-            let (menu, games) = entries(&facts(&[second, first], &[first], &[]));
+            let (menu, games) = entries(&facts(&[second, first], &[], &[]));
             let asked = Instant::now();
             poster.post(move |ui| keep(ui, App::new(), menu, games));
             asked.elapsed()
@@ -691,6 +781,18 @@ mod tests {
         assert_eq!(store.get("lastPage"), None);
         assert!(store.unsaved_file().is_none());
         assert!(!dir.path().join(FILE_NAME).exists());
+    }
+
+    #[test]
+    fn the_notifications_keep_their_newest_fifty() {
+        let dir = TempDir::new("ui-state-notifications");
+        let mut store = store_in(&dir);
+        let items: Vec<Value> = (0..60).map(|n| json!({ "title": n })).collect();
+        put_and_save(&mut store, "notifications", Value::Array(items));
+        let kept = store.get("notifications").unwrap();
+        assert_eq!(kept.as_array().map(Vec::len), Some(50));
+        assert_eq!(kept[0], json!({ "title": 0 }));
+        assert!(store.put("notifications", json!("x")).is_err());
     }
 
     #[test]

@@ -278,14 +278,39 @@ fn is_shared_folder(app: &App, profile_id: &str, path: &str) -> bool {
     protected.refuses(&resolved(Path::new(path))) || protected.refuses(path)
 }
 
-// Returns a message when the game is running, or nothing when it is safe to touch its files.
+// Returns a message when the game or its publisher's launcher is running, or nothing when its files are safe to touch.
 pub(in crate::backend) async fn running_refusal(app: &App, profile: &Value) -> Option<String> {
     let profile_id = game_profiles::profile_id(profile);
     let tracked = app.backend().game.is_game_running_id(profile_id);
     let live = tracked || app.backend().shaders.exe_running_now(profile_id);
-    live.then(|| {
-        format!(
+    if live {
+        return Some(format!(
             "{} is currently running. Close the game and try again.",
+            game_profiles::display_name(profile)
+        ));
+    }
+    official_launcher_refusal(app, profile).await
+}
+
+// Returns a message when the publisher's own launcher runs on the game's folder and may write the same files.
+async fn official_launcher_refusal(app: &App, profile: &Value) -> Option<String> {
+    let official = crate::backend::downloads::manifest::publisher(profile).official_launcher()?;
+    let game_path = app.backend().config.get(&format!("games.{}.gamePath", game_profiles::profile_id(profile)));
+    let dir = PathBuf::from(game_path.as_str().filter(|path| !path.is_empty())?);
+    let near: Vec<PathBuf> = match official.beside_game {
+        true => std::iter::once(dir.clone()).chain(dir.parent().map(Path::to_path_buf)).collect(),
+        false => Vec::new(),
+    };
+    let process = official.process;
+    let running = host::spawn_blocking(move || crate::backend::system::process::runs_from(process, &near))
+        .await
+        .unwrap_or(false);
+    let profile_id = game_profiles::profile_id(profile);
+    running.then(|| {
+        log::warn!("{profile_id}: {} ({process}) is running, so Peebify leaves the files alone.", official.name);
+        format!(
+            "Quit {} first (also from the tray): it may be updating {} at the same time.",
+            official.name,
             game_profiles::display_name(profile)
         )
     })
@@ -1021,6 +1046,17 @@ fn remove_old_copy(root: &Path) -> Vec<Value> {
     failures
 }
 
+// Tells whether a folder, even one not made yet, is or holds another game's install or lies inside one.
+fn holds_other_game(app: &App, profile_id: &str, path: &Path) -> bool {
+    let others = other_game_paths(&app.backend().config, profile_id);
+    let real = match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => format!("{}\\{}", resolved(parent), name.to_string_lossy()),
+        _ => resolved(path),
+    };
+    let written = path.to_string_lossy();
+    others.iter().any(|other| is_nested(other, &written) || is_nested(&resolved(Path::new(other)), &real))
+}
+
 // Moves a game to a new folder with progress, rolling back on failure or cancel.
 pub async fn run_move(
     app: &App,
@@ -1078,6 +1114,12 @@ pub async fn run_move(
     if new_path.exists() {
         return fail(format!(
             "{} already exists. Pick another location.",
+            new_path.display()
+        ));
+    }
+    if holds_other_game(app, &profile_id, &new_path) {
+        return fail(format!(
+            "{} holds or sits inside another game's install. Pick another location.",
             new_path.display()
         ));
     }
@@ -1308,6 +1350,170 @@ fn clear_install_record(app: &App, profile_id: &str) {
     crate::backend::downloads::commands::clear_pending_install(app, profile_id);
 }
 
+const KEPT_FOLDER: &str = "Kept from uninstall";
+const KEPT_SEARCH_DEPTH: usize = 8;
+
+#[derive(Debug, Default)]
+struct Kept {
+    moved: usize,
+    stuck: usize,
+    captures_inside: bool,
+    left: Vec<PathBuf>,
+}
+
+// Finds the screenshot folders the game saved inside its folder that hold a file, never through a link.
+pub(in crate::backend) fn player_folders(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let real_dir = entry.file_type().is_ok_and(|kind| kind.is_dir() && !kind.is_symlink());
+            if !real_dir {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let shots =
+                crate::backend::downloads::repair::SCREENSHOT_DIRS.iter().any(|dir| dir.eq_ignore_ascii_case(&name));
+            if shots && !list_files(&entry.path()).is_empty() {
+                found.push(entry.path());
+            } else if !shots && depth + 1 < KEPT_SEARCH_DEPTH {
+                pending.push((entry.path(), depth + 1));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+// Returns a folder path under the base named after the folder, with a number added while that name is taken.
+fn free_destination(base: &Path, name: &str) -> PathBuf {
+    let mut picked = base.join(name);
+    let mut number = 2;
+    while picked.exists() {
+        picked = base.join(format!("{name} ({number})"));
+        number += 1;
+    }
+    picked
+}
+
+// Copies a folder's files and subfolders into an empty folder, skipping links, and fails on the first error.
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            continue;
+        }
+        let target = to.join(entry.file_name());
+        if kind.is_dir() {
+            std::fs::create_dir(&target)?;
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+// Moves the screenshot folders out of the game folder before an uninstall and lists the ones that must stay.
+fn keep_player_folders(game_dir: &Path, kept_base: &Path, captures: &Path) -> Kept {
+    let mut kept = Kept::default();
+    let game_text = resolved(game_dir);
+    let captures_real = resolved(captures);
+    let own_name = kept_base.parent().and_then(Path::file_name).map(|name| name.to_string_lossy().to_lowercase());
+    let own_captures = own_name.map(|name| format!("{captures_real}\\{name}"));
+    for protected in std::iter::once(captures_real.clone()).chain(own_captures) {
+        if !is_same_or_inside(&protected, &game_text) || kept.captures_inside {
+            continue;
+        }
+        log::warn!("Uninstall: the captures folder {protected} is inside the game folder, so it stays.");
+        let rest = protected[game_text.len()..].trim_start_matches('\\');
+        kept.left.push(if rest.is_empty() { game_dir.to_path_buf() } else { game_dir.join(rest) });
+        kept.captures_inside = true;
+    }
+    let mut folders = Vec::new();
+    for folder in player_folders(game_dir) {
+        if within(&folder, &kept.left) {
+            continue;
+        }
+        if kept.left.iter().any(|left| within(left, std::slice::from_ref(&folder))) {
+            log::warn!("Uninstall: {} holds the captures folder, so it stays.", folder.display());
+            kept.left.push(folder);
+            continue;
+        }
+        folders.push(folder);
+    }
+    if folders.is_empty() {
+        return kept;
+    }
+    let base_inside = is_same_or_inside(&kept_base.to_string_lossy(), &game_text)
+        || std::fs::create_dir_all(kept_base).is_err()
+        || is_same_or_inside(&resolved(kept_base), &game_text);
+    for folder in folders {
+        let name = folder.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        if base_inside || name.is_empty() {
+            log::warn!("Uninstall: {} stays, because there is nowhere safe to move it.", folder.display());
+            kept.stuck += 1;
+            kept.left.push(folder);
+            continue;
+        }
+        let dest = free_destination(kept_base, &name);
+        match std::fs::rename(&folder, &dest) {
+            Ok(()) => {
+                log::info!("Uninstall: moved {} to {}.", folder.display(), dest.display());
+                kept.moved += 1;
+                continue;
+            }
+            Err(e) => log::info!("Uninstall: {} could not be moved ({e}), so it is copied.", folder.display()),
+        }
+        if let Err(e) = std::fs::create_dir(&dest) {
+            log::warn!("Uninstall: {} stays, because {} could not be made ({e}).", folder.display(), dest.display());
+            kept.stuck += 1;
+            kept.left.push(folder);
+            continue;
+        }
+        match copy_tree(&folder, &dest) {
+            Ok(()) => {
+                log::info!("Uninstall: copied {} to {}.", folder.display(), dest.display());
+                kept.moved += 1;
+            }
+            Err(e) => {
+                log::warn!("Uninstall: {} could not be copied ({e}), so it stays.", folder.display());
+                if let Err(e) = std::fs::remove_dir_all(&dest) {
+                    log::warn!("Uninstall: the partial copy {} stays ({e}).", dest.display());
+                }
+                kept.stuck += 1;
+                kept.left.push(folder);
+            }
+        }
+    }
+    kept
+}
+
+// Tells whether the path is one of the kept folders or inside one.
+fn within(path: &Path, kept: &[PathBuf]) -> bool {
+    let text = path.to_string_lossy();
+    kept.iter().any(|folder| is_same_or_inside(&text, &folder.to_string_lossy()))
+}
+
+// Removes the empty folders under the root and the root itself, deepest first, leaving the kept folders alone.
+fn remove_empty_folders(root: &Path, kept: &[PathBuf]) {
+    if within(root, kept) {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir() && !kind.is_symlink()) {
+                remove_empty_folders(&entry.path(), kept);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(root);
+}
+
 // Uninstalls a game, or discards its unfinished install when it has no saved path yet.
 pub async fn uninstall_game(app: &App, target_game_id: Option<&str>) -> Value {
     let profile = match named_known_profile(target_game_id) {
@@ -1465,6 +1671,7 @@ pub async fn uninstall_game(app: &App, target_game_id: Option<&str>) -> Value {
         );
         log::warn!("Uninstall ({profile_id}): refused to delete {game_path} ({real_path}).");
         clear_install_record(app, &profile_id);
+        crate::backend::shaders::recorder::forget_opt_in(app, &profile_id);
         crate::backend::mods::files::remove_game_mods(app, profile).await;
         remember_leftovers(&profile_id, Path::new(&game_path));
         send_progress(
@@ -1501,6 +1708,9 @@ pub async fn uninstall_game(app: &App, target_game_id: Option<&str>) -> Value {
     let app_for_task = app.clone();
     let profile_id_task = profile_id.clone();
     let game_path_buf = PathBuf::from(&game_path);
+    let captures = crate::backend::overlay::capture_dir(app);
+    let kept_base = captures.join(crate::backend::overlay::capture::game_folder(&profile_id)).join(KEPT_FOLDER);
+    let kept_base_task = kept_base.clone();
 
     let outcome = host::spawn_blocking(move || {
         let app = app_for_task;
@@ -1510,7 +1720,9 @@ pub async fn uninstall_game(app: &App, target_game_id: Option<&str>) -> Value {
         };
 
         send(json!({ "percentage": 0 }));
-        let files = list_files(&game_path_buf);
+        let kept = keep_player_folders(&game_path_buf, &kept_base_task, &captures);
+        let mut files = list_files(&game_path_buf);
+        files.retain(|(file, _)| !within(file, &kept.left));
         let total_files = files.len();
 
         let mut failures: Vec<Value> = Vec::new();
@@ -1539,7 +1751,9 @@ pub async fn uninstall_game(app: &App, target_game_id: Option<&str>) -> Value {
             }
         }
 
-        if let Err(e) = remove_root(&game_path_buf) {
+        if !kept.left.is_empty() {
+            remove_empty_folders(&game_path_buf, &kept.left);
+        } else if let Err(e) = remove_root(&game_path_buf) {
             log::warn!(
                 "Uninstall: root removal failed for {}: {e}",
                 game_path_buf.display()
@@ -1547,11 +1761,11 @@ pub async fn uninstall_game(app: &App, target_game_id: Option<&str>) -> Value {
             failures.push(json!({ "file": game_path_buf.to_string_lossy(), "error": e }));
         }
 
-        (deleted, total_files, removed_bytes, failures)
+        (deleted, total_files, removed_bytes, failures, kept)
     })
     .await;
 
-    let (deleted, total_files, removed_bytes, failures) = match outcome {
+    let (deleted, total_files, removed_bytes, failures, kept) = match outcome {
         Ok(v) => v,
         Err(e) => {
             log::error!(
@@ -1577,22 +1791,45 @@ pub async fn uninstall_game(app: &App, target_game_id: Option<&str>) -> Value {
         failures.len()
     );
 
-    let summary = (!failures.is_empty()).then(|| {
-        format!(
+    let name = game_profiles::display_name(profile);
+    let mut notes: Vec<String> = Vec::new();
+    if !failures.is_empty() {
+        notes.push(format!(
             "Removed {deleted} of {total_files} files. {} item{} could not be removed (likely held by another program or antivirus). Delete the leftovers manually if needed.",
             failures.len(),
             if failures.len() == 1 { "" } else { "s" }
-        )
-    });
+        ));
+    }
+    if kept.captures_inside {
+        notes.push(format!("Your captures folder is inside {game_path}, so it was left in place."));
+    }
+    if kept.stuck > 0 {
+        notes.push(format!(
+            "{} screenshot folder{} could not be moved out, so {} left in {game_path}.",
+            kept.stuck,
+            if kept.stuck == 1 { "" } else { "s" },
+            if kept.stuck == 1 { "it was" } else { "they were" }
+        ));
+    }
+    let summary = (!notes.is_empty()).then(|| notes.join(" "));
     if summary.is_some() {
         remember_leftovers(&profile_id, Path::new(&game_path));
     }
+    let moved_note = (kept.moved > 0)
+        .then(|| format!("Screenshots from {name}'s folder were moved to {}.", kept_base.display()));
+    if let Some(note) = &moved_note {
+        log::info!("Uninstall ({profile_id}): {note}");
+    }
+    let message = match (&summary, &moved_note) {
+        (Some(summary), Some(note)) => Some(format!("{summary} {note}")),
+        (summary, note) => summary.clone().or_else(|| note.clone()),
+    };
     send_progress(
         Update::new(Phase::Done).warning(summary.is_some()),
         json!({
             "percentage": 100,
             "status": if summary.is_some() { "completed-with-warnings" } else { "completed" },
-            "message": summary,
+            "message": message,
         }),
     );
 
@@ -2018,5 +2255,164 @@ mod tests {
         assert!(removed.is_ok());
         assert!(target_kept);
         assert!(link_gone);
+    }
+
+    #[test]
+    fn an_uninstall_moves_the_screenshots_out_and_deletes_the_rest() {
+        let root = std::env::temp_dir().join(format!("peebify-kept-{}", uuid::Uuid::new_v4()));
+        let game = root.join("Game");
+        let shots = game.join("Client").join("ScreenShot");
+        std::fs::create_dir_all(shots.join("2026")).unwrap();
+        std::fs::create_dir_all(game.join("Screenshots")).unwrap();
+        std::fs::write(shots.join("2026").join("a.png"), b"shot").unwrap();
+        std::fs::write(game.join("Client").join("game.pak"), b"pak").unwrap();
+        let captures = root.join("Captures");
+        let base = captures.join("Game").join(KEPT_FOLDER);
+
+        let found = player_folders(&game);
+        let kept = keep_player_folders(&game, &base, &captures);
+        let moved = std::fs::read(base.join("ScreenShot").join("2026").join("a.png")).ok();
+        let source_gone = !shots.exists();
+        let pak_still_there = game.join("Client").join("game.pak").exists();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(found, vec![shots]);
+        assert_eq!(kept.moved, 1);
+        assert!(kept.left.is_empty());
+        assert_eq!(moved.as_deref(), Some(&b"shot"[..]));
+        assert!(source_gone);
+        assert!(pak_still_there);
+    }
+
+    #[test]
+    fn an_uninstall_keeps_a_photo_album_in_the_game_folder() {
+        let root = std::env::temp_dir().join(format!("peebify-kept-album-{}", uuid::Uuid::new_v4()));
+        let game = root.join("Game");
+        std::fs::create_dir_all(game.join("PhotoAlbum")).unwrap();
+        std::fs::write(game.join("PhotoAlbum").join("a.png"), b"photo").unwrap();
+        std::fs::create_dir_all(game.join("PetitPlanet_Data")).unwrap();
+        let base = root.join("Captures").join("Game").join(KEPT_FOLDER);
+
+        let found = player_folders(&game);
+        let kept = keep_player_folders(&game, &base, &root.join("Captures"));
+        let moved = std::fs::read(base.join("PhotoAlbum").join("a.png")).ok();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(found, vec![game.join("PhotoAlbum")]);
+        assert_eq!(kept.moved, 1);
+        assert_eq!(moved.as_deref(), Some(&b"photo"[..]));
+    }
+
+    #[test]
+    fn a_second_uninstall_keeps_the_first_screenshots_beside_the_new_ones() {
+        let root = std::env::temp_dir().join(format!("peebify-kept-again-{}", uuid::Uuid::new_v4()));
+        let game = root.join("Game");
+        std::fs::create_dir_all(game.join("ScreenShot")).unwrap();
+        std::fs::write(game.join("ScreenShot").join("new.png"), b"new").unwrap();
+        let base = root.join("Captures").join("Game").join(KEPT_FOLDER);
+        std::fs::create_dir_all(base.join("ScreenShot")).unwrap();
+        std::fs::write(base.join("ScreenShot").join("old.png"), b"old").unwrap();
+
+        let kept = keep_player_folders(&game, &base, &root.join("Captures"));
+        let old = base.join("ScreenShot").join("old.png").exists();
+        let new = base.join("ScreenShot (2)").join("new.png").exists();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(kept.moved, 1);
+        assert!(old);
+        assert!(new);
+    }
+
+    #[test]
+    fn a_captures_folder_inside_the_game_folder_is_left_alone() {
+        let root = std::env::temp_dir().join(format!("peebify-kept-inside-{}", uuid::Uuid::new_v4()));
+        let game = root.join("Game");
+        let captures = game.join("Captures");
+        std::fs::create_dir_all(captures.join("Game")).unwrap();
+        std::fs::write(captures.join("Game").join("clip.mp4"), b"clip").unwrap();
+        std::fs::create_dir_all(game.join("ScreenShot")).unwrap();
+        std::fs::write(game.join("ScreenShot").join("a.png"), b"shot").unwrap();
+        std::fs::write(game.join("game.exe"), b"exe").unwrap();
+        let base = captures.join("Game").join(KEPT_FOLDER);
+
+        let kept = keep_player_folders(&game, &base, &captures);
+        let mut files = list_files(&game);
+        files.retain(|(file, _)| !within(file, &kept.left));
+        let doomed: Vec<PathBuf> = files.into_iter().map(|(file, _)| file).collect();
+        for file in &doomed {
+            std::fs::remove_file(file).unwrap();
+        }
+        remove_empty_folders(&game, &kept.left);
+        let clip = captures.join("Game").join("clip.mp4").exists();
+        let shot = game.join("ScreenShot").join("a.png").exists();
+        let exe = game.join("game.exe").exists();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(kept.moved, 0);
+        assert_eq!(kept.left.len(), 2);
+        assert!(kept.captures_inside);
+        assert_eq!(kept.stuck, 1);
+        assert!(clip);
+        assert!(shot);
+        assert!(!exe);
+        assert!(doomed.iter().all(|file| file.ends_with("game.exe")));
+    }
+
+    #[test]
+    fn empty_folders_go_but_a_kept_folder_and_its_parents_stay() {
+        let root = std::env::temp_dir().join(format!("peebify-kept-empty-{}", uuid::Uuid::new_v4()));
+        let game = root.join("Game");
+        let kept = game.join("Client").join("ScreenShot");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::create_dir_all(game.join("Data").join("Deep")).unwrap();
+
+        remove_empty_folders(&game, std::slice::from_ref(&kept));
+        let kept_there = kept.is_dir();
+        let data_gone = !game.join("Data").exists();
+        remove_empty_folders(&game, &[]);
+        let all_gone = !game.exists();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(kept_there);
+        assert!(data_gone);
+        assert!(all_gone);
+    }
+
+    #[test]
+    fn a_game_folder_that_is_also_its_captures_folder_loses_nothing() {
+        let root = std::env::temp_dir().join(format!("peebify-kept-same-{}", uuid::Uuid::new_v4()));
+        let game = root.join("Game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("clip.mp4"), b"clip").unwrap();
+        std::fs::write(game.join("game.exe"), b"exe").unwrap();
+
+        let kept = keep_player_folders(&game, &game.join(KEPT_FOLDER), &root);
+        let mut files = list_files(&game);
+        files.retain(|(file, _)| !within(file, &kept.left));
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(kept.captures_inside);
+        assert!(files.is_empty());
+    }
+
+    #[test]
+    fn a_screenshot_folder_holding_the_captures_folder_stays_whole() {
+        let root = std::env::temp_dir().join(format!("peebify-kept-around-{}", uuid::Uuid::new_v4()));
+        let game = root.join("Game");
+        let shots = game.join("ScreenShot");
+        let captures = shots.join("Peebify");
+        std::fs::create_dir_all(&captures).unwrap();
+        std::fs::write(shots.join("a.png"), b"shot").unwrap();
+        std::fs::write(game.join("game.exe"), b"exe").unwrap();
+
+        let kept = keep_player_folders(&game, &captures.join("Game").join(KEPT_FOLDER), &captures);
+        let mut files = list_files(&game);
+        files.retain(|(file, _)| !within(file, &kept.left));
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(kept.captures_inside);
+        assert_eq!(kept.moved, 0);
+        assert!(files.iter().all(|(file, _)| file.ends_with("game.exe")));
+        assert_eq!(files.len(), 1);
     }
 }

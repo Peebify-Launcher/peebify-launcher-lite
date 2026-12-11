@@ -2,6 +2,15 @@
 // What several helpers share: wide strings for Windows calls, JSON text escaping for the lines they print, and the
 // one-line result the elevated GPU tool leaves for the launcher.
 
+// ------------ The Elevated Helper ------------
+// One exe does every job that needs administrator rights; the launcher names the job as its first argument.
+
+pub const ELEVATED_EXE: &str = "peebify-elevated.exe";
+pub const MODE_FPS: &str = "fps";
+pub const MODE_MODS: &str = "mods";
+pub const MODE_SHIM: &str = "shim";
+pub const MODE_GPU: &str = "gpu";
+
 // ------------ Error Buffer ------------
 // A fixed-size error message that lives in shared memory. One side writes it, the other reads it back, and long
 // text is cut on a character boundary so it never ends mid-letter.
@@ -188,7 +197,7 @@ pub mod process {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible, PostThreadMessageW,
-        SetWindowsHookExW, UnhookWindowsHookEx, WH_GETMESSAGE,
+        SendMessageTimeoutW, SetWindowsHookExW, UnhookWindowsHookEx, SMTO_ABORTIFHUNG, SMTO_BLOCK, WH_GETMESSAGE,
     };
 
     use super::wide;
@@ -197,6 +206,7 @@ pub mod process {
     const ATTACH_TIMEOUT: Duration = Duration::from_secs(20);
     const ATTACH_POLL: Duration = Duration::from_millis(250);
     const WM_NULL: u32 = 0;
+    const ANSWER_WAIT_MS: u32 = 1000;
 
     type HookProcedure = unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT;
 
@@ -328,6 +338,7 @@ pub mod process {
     pub const UNITY_WINDOW: &str = "UnityWndClass";
 
     pub struct GameWindow {
+        pub handle: isize,
         pub thread: u32,
         pub class: String,
         pub matched: bool,
@@ -362,11 +373,19 @@ pub mod process {
         let mut owner = 0u32;
         let thread = unsafe { GetWindowThreadProcessId(windows[at], &mut owner) };
         (thread != 0 && owner == pid).then(|| GameWindow {
+            handle: windows[at] as isize,
             thread,
             class: classes[at].clone(),
             matched,
             windows: windows.len(),
         })
+    }
+
+    // Tells whether the window answers a message within a second, so its thread is taking messages.
+    pub fn answers(handle: isize) -> bool {
+        let mut result = 0usize;
+        let flags = SMTO_ABORTIFHUNG | SMTO_BLOCK;
+        unsafe { SendMessageTimeoutW(handle as HWND, WM_NULL, 0, 0, flags, ANSWER_WAIT_MS, &mut result) != 0 }
     }
 
     // Returns the thread that owns the game's window, or nothing when it has no window yet.
@@ -440,7 +459,7 @@ pub mod process {
     }
 
     pub struct Hook<'a> {
-        pub dll: &'a Path,
+        pub library: &'a PinnedLibrary,
         pub export: &'a CStr,
         pub who: &'a str,
     }
@@ -456,9 +475,8 @@ pub mod process {
             called_off: impl Fn() -> bool,
         ) -> Result<(), String> {
             let who = self.who;
-            let failed = |error: std::io::Error| format!("Could not load {} ({error}).", self.dll.display());
-            let pinned = PinnedLibrary::open(self.dll).map_err(failed)?;
-            let module = pinned.load().map_err(failed)?;
+            let failed = |error: std::io::Error| format!("Could not load {} ({error}).", self.library.path().display());
+            let module = self.library.load().map_err(failed)?;
             let Some(procedure) = (unsafe { GetProcAddress(module, self.export.as_ptr() as *const u8) }) else {
                 return Err(format!("The {who} is missing its hook procedure."));
             };
@@ -483,7 +501,6 @@ pub mod process {
                 }
             }
             unsafe { UnhookWindowsHookEx(hook) };
-            drop(pinned);
             if ready {
                 Ok(())
             } else {
@@ -558,33 +575,37 @@ pub mod process {
             &self.path
         }
 
-        // Hashes the whole pinned file with SHA-256 through Windows' own crypto library.
-        pub fn sha256(&self) -> std::io::Result<[u8; 32]> {
+        // Opens and holds the library, refusing it unless its SHA-256 is the one this Peebify was built with.
+        pub fn open_checked(path: &Path, expected: &[u8; 32]) -> Result<PinnedLibrary, String> {
+            let pinned = PinnedLibrary::open(path)
+                .map_err(|error| format!("Could not open {} ({error}).", path.display()))?;
+            let found = pinned
+                .sha256()
+                .map_err(|error| format!("Could not read {} to check it ({error}).", pinned.path().display()))?;
+            if found != *expected {
+                return Err(format!(
+                    "{} does not match this version of Peebify (expected {}, found {}). Reinstall Peebify to \
+                     restore it.",
+                    pinned.path().display(),
+                    super::sha256_hex(expected),
+                    super::sha256_hex(&found)
+                ));
+            }
+            Ok(pinned)
+        }
+
+        // Reads the whole pinned file from its held handle.
+        pub fn contents(&self) -> std::io::Result<Vec<u8>> {
             let mut file = &self.file;
             file.rewind()?;
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes)?;
-            let length = u32::try_from(bytes.len())
-                .map_err(|_| std::io::Error::other("it is too large to check"))?;
-            let hash = bcrypt_hash()?;
-            let mut digest = [0u8; 32];
-            let status = unsafe {
-                hash(
-                    BCRYPT_SHA256_ALG_HANDLE,
-                    std::ptr::null(),
-                    0,
-                    bytes.as_ptr(),
-                    length,
-                    digest.as_mut_ptr(),
-                    digest.len() as u32,
-                )
-            };
-            if status < 0 {
-                return Err(std::io::Error::other(format!(
-                    "Windows could not hash it (status {status:#010x})"
-                )));
-            }
-            Ok(digest)
+            Ok(bytes)
+        }
+
+        // Hashes the whole pinned file with SHA-256 through Windows' own crypto library.
+        pub fn sha256(&self) -> std::io::Result<[u8; 32]> {
+            sha256_of(&self.contents()?)
         }
 
         // Loads the pinned library by its real path and returns its module handle.
@@ -601,6 +622,28 @@ pub mod process {
             }
             Ok(module)
         }
+    }
+
+    // Hashes the bytes with SHA-256 through Windows' own crypto library.
+    pub fn sha256_of(bytes: &[u8]) -> std::io::Result<[u8; 32]> {
+        let length = u32::try_from(bytes.len()).map_err(|_| std::io::Error::other("it is too large to check"))?;
+        let hash = bcrypt_hash()?;
+        let mut digest = [0u8; 32];
+        let status = unsafe {
+            hash(
+                BCRYPT_SHA256_ALG_HANDLE,
+                std::ptr::null(),
+                0,
+                bytes.as_ptr(),
+                length,
+                digest.as_mut_ptr(),
+                digest.len() as u32,
+            )
+        };
+        if status < 0 {
+            return Err(std::io::Error::other(format!("Windows could not hash it (status {status:#010x})")));
+        }
+        Ok(digest)
     }
 
     // Reads the file's attributes and link count through its open handle.
@@ -1050,13 +1093,14 @@ pub mod section {
     use core::marker::PhantomData;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, HANDLE, WAIT_OBJECT_0,
+        CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, ERROR_INVALID_SECURITY_DESCR, HANDLE, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
     use windows_sys::Win32::Security::{
-        GetTokenInformation, TokenUser, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+        GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation, TokenUser, ACL, PSID,
+        SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::System::Memory::{
         CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ,
@@ -1115,7 +1159,7 @@ pub mod section {
         format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;{rights};;;{user_sid})S:(ML;;NW;;;{label})")
     }
 
-    struct Access {
+    pub struct Access {
         descriptor: *mut c_void,
         attributes: SECURITY_ATTRIBUTES,
     }
@@ -1126,8 +1170,8 @@ pub mod section {
             Self::from_sddl(&user_sddl(&current_user_sid()?, is_elevated()))
         }
 
-        // Turns descriptor text into security attributes for creating a section, or nothing if it is invalid.
-        fn from_sddl(sddl: &str) -> Option<Self> {
+        // Turns descriptor text into security attributes for creating an object, or nothing if it is invalid.
+        pub fn from_sddl(sddl: &str) -> Option<Self> {
             let sddl = wide(sddl);
             let mut descriptor = core::ptr::null_mut();
             let converted = unsafe {
@@ -1149,6 +1193,22 @@ pub mod section {
                     bInheritHandle: 0,
                 },
             })
+        }
+
+        // Returns the security attributes that carry these access rules, for creating an object with them.
+        pub fn attributes(&self) -> *const SECURITY_ATTRIBUTES {
+            &self.attributes
+        }
+
+        // Returns the descriptor's owner and access list, or nothing when it does not name both.
+        pub fn owner_and_dacl(&self) -> Option<(PSID, *const ACL)> {
+            let (mut owner, mut dacl): (PSID, *mut ACL) = (core::ptr::null_mut(), core::ptr::null_mut());
+            let (mut defaulted, mut present) = (0, 0);
+            let read = unsafe {
+                GetSecurityDescriptorOwner(self.descriptor, &mut owner, &mut defaulted) != 0
+                    && GetSecurityDescriptorDacl(self.descriptor, &mut present, &mut dacl, &mut defaulted) != 0
+            };
+            (read && present != 0 && !owner.is_null() && !dacl.is_null()).then_some((owner, dacl as *const ACL))
         }
     }
 
@@ -1180,24 +1240,26 @@ pub mod section {
     impl<T: Layout> SectionView<T> {
         // Creates or opens the named section with default security.
         pub fn create() -> Result<Self, u32> {
-            Self::create_with(core::ptr::null())
+            Self::create_with(T::NAME, core::ptr::null())
         }
 
-        // Opens the section if it exists, else creates it open to the current user, or with default security.
+        // Opens the section if it exists, else creates it open to the current user, failing otherwise.
         pub fn create_for_user() -> Result<Self, u32> {
-            if let Ok(existing) = Self::open() {
+            Self::create_for_user_named(T::NAME)
+        }
+
+        // Opens the section of this name if it exists, else creates it open to the current user, failing otherwise.
+        pub fn create_for_user_named(name: &str) -> Result<Self, u32> {
+            if let Ok(existing) = Self::open_named(name) {
                 return Ok(existing);
             }
-            match Access::for_current_user() {
-                Some(access) => Self::create_with(&access.attributes)
-                    .or_else(|_| Self::create_with(core::ptr::null())),
-                None => Self::create_with(core::ptr::null()),
-            }
+            let access = Access::for_current_user().ok_or(ERROR_INVALID_SECURITY_DESCR)?;
+            Self::create_with(name, &access.attributes)
         }
 
-        // Creates the named section with the given security and maps it, noting whether it was new.
-        fn create_with(attributes: *const SECURITY_ATTRIBUTES) -> Result<Self, u32> {
-            let name = wide(T::NAME);
+        // Creates the section of this name with the given security and maps it, noting whether it was new.
+        fn create_with(name: &str, attributes: *const SECURITY_ATTRIBUTES) -> Result<Self, u32> {
+            let name = wide(name);
             let mapping = unsafe {
                 CreateFileMappingW(
                     INVALID_HANDLE,
@@ -1217,17 +1279,27 @@ pub mod section {
 
         // Opens an existing section for reading and writing.
         pub fn open() -> Result<Self, u32> {
-            Self::open_with(false)
+            Self::open_with(T::NAME, false)
         }
 
         // Opens an existing section for reading only.
         pub fn open_read() -> Result<Self, u32> {
-            Self::open_with(true)
+            Self::open_with(T::NAME, true)
         }
 
-        // Opens an existing named section with read or read-write access and maps it.
-        fn open_with(read_only: bool) -> Result<Self, u32> {
-            let name = wide(T::NAME);
+        // Opens the existing section of this name for reading and writing.
+        pub fn open_named(name: &str) -> Result<Self, u32> {
+            Self::open_with(name, false)
+        }
+
+        // Opens the existing section of this name for reading only.
+        pub fn open_read_named(name: &str) -> Result<Self, u32> {
+            Self::open_with(name, true)
+        }
+
+        // Opens an existing section of this name with read or read-write access and maps it.
+        fn open_with(name: &str, read_only: bool) -> Result<Self, u32> {
+            let name = wide(name);
             let mapping = unsafe { OpenFileMappingW(Self::access(read_only), 0, name.as_ptr()) };
             if mapping.is_null() {
                 return Err(unsafe { GetLastError() });
@@ -1409,7 +1481,7 @@ pub mod section {
             }
             let user = current_user_sid().unwrap();
             let access = Access::from_sddl(&format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x5;;;{user})")).unwrap();
-            let made = SectionView::<ReadProbe>::create_with(&access.attributes).unwrap();
+            let made = SectionView::<ReadProbe>::create_with(ReadProbe::NAME, &access.attributes).unwrap();
             assert!(made.created && !made.read_only);
             assert!(SectionView::<ReadProbe>::open().is_err());
             let read = SectionView::<ReadProbe>::open_read().unwrap();
@@ -1463,6 +1535,28 @@ pub mod section {
             assert!(!again.created);
         }
     }
+}
+
+// Reads a 64-character hex SHA-256, or none when the text is not exactly that.
+pub fn parse_sha256(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut digest = [0u8; 32];
+    for (index, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(digest)
+}
+
+// Writes a SHA-256 digest as lowercase hex.
+pub fn sha256_hex(digest: &[u8; 32]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+// Reads a checksum argument, failing with a message that quotes the bad text.
+pub fn checksum_argument(text: String) -> Result<[u8; 32], String> {
+    parse_sha256(&text).ok_or_else(|| format!("bad checksum {text}"))
 }
 
 // Turns the text into a zero-terminated wide string for Windows calls.

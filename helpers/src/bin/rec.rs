@@ -2,34 +2,40 @@
 
 // ------------ Shader Recorder Helper ------------
 // peebify-shader-rec.exe: waits for the game to start from its install folder, reads that folder for anti-cheat files,
-// hooks the recorder DLL into it once its main window is up, and does both again if the game starts itself over.
+// hooks the recorder DLL in once its window is up (or arms the Vulkan layer it registered), again if it restarts.
 
 #[cfg(windows)]
 mod helper {
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeSet;
     use std::fs::File;
+    use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, Sleep, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW, Sleep, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
     use peebify_helpers::common::process::{
-        alive_since, create_log_file, find_processes, is_elevated, is_running, is_wow64, process_created,
-        process_elevated, window_of_class, Hook, UNITY_WINDOW,
+        alive_since, answers, create_log_file, find_processes, is_elevated, is_running, is_wow64, process_created,
+        process_elevated, window_of_class, Hook, PinnedLibrary, UNITY_WINDOW,
     };
+    use peebify_helpers::common::checksum_argument;
     use peebify_helpers::common::section::Signal;
     use peebify_helpers::shaders::helper_log::{self, log_path_for, LineLog, FAILED_PREFIX, LOG_LIMIT};
     use peebify_helpers::shaders::{MarkerWalk, Walked, MARKER_WAIT};
     use peebify_helpers::shaders::session::{
-        status_name, Session, SessionView, API_ANY, API_D3D11, API_D3D12, DLL_NAME, EXIT_ALREADY_RECORDING,
-        EXIT_ANTI_CHEAT, EXIT_BAD_ARGUMENTS, EXIT_FAILED, EXIT_FOREIGN_SECTION, EXIT_NO_SECTION, EXIT_OK, EXIT_STOPPED,
-        EXIT_UNCHECKED, EXPORT_NAME, STATUS_ATTACHED, STATUS_FAILED, STATUS_INJECTING, STATUS_RECORDING,
-        STATUS_STOPPED, STATUS_WAITING,
+        hold_vk_layer, lookup_name, make_vk_layer_copy, register_vk_layer, section_name, status_name, sweep_vk_copies,
+        unregister_vk_layer, unregister_vk_layers, valid_game_id, vk_layer_manifest, LookupView, Session, SessionView,
+        VkLayerCopy, API_ANY, API_D3D11, API_D3D12, API_VULKAN, DLL_NAME, EXIT_ALREADY_RECORDING, EXIT_ANTI_CHEAT,
+        EXIT_BAD_ARGUMENTS, EXIT_FAILED, EXIT_FOREIGN_SECTION, EXIT_KEPT_OUT, EXIT_LAUNCHER_GONE, EXIT_NO_SECTION,
+        EXIT_OK, EXIT_STOPPED, EXIT_UNCHECKED, EXPORT_NAME,
+        MODE_NO_RECORD, MODE_TRAVERSAL, STAGE_MATCHED, STATUS_ATTACHED, STATUS_FAILED, STATUS_INJECTING,
+        STATUS_RECORDING, STATUS_STOPPED, STATUS_WAITING, TRAVERSAL_ACTIVE, TRAVERSAL_FAILED, TRAVERSAL_HOOKED,
+        TRAVERSAL_NONE, TRAVERSAL_REFUSED, TRAVERSAL_WAITING, VK_LAYER_MANIFEST,
     };
 
     const PROCESS_TIMEOUT: Duration = Duration::from_secs(6 * 60);
@@ -41,12 +47,16 @@ mod helper {
     const MAX_ATTEMPTS: u32 = 6;
     const POLL_MS: u32 = 250;
     const WATCH_MS: u32 = 500;
+    const SWEEP_LAYERS: &str = "--sweep-layers";
+    const LAYER_REGISTERING: u32 = u32::MAX;
 
     // ------------ Arguments ------------
-    // The exe, install folder and window class to wait for, the recording's settings and the stop event.
+    // The game, its exe, folder and window class, the recording's settings, the traversal fix, stops and launcher.
     // Without --accepted, naming the anti-cheat ids the person accepted, nothing is ever attached.
     #[derive(Debug)]
     struct Options {
+        game: String,
+        launcher_pid: Option<u32>,
         attach: String,
         root: String,
         out: String,
@@ -57,10 +67,24 @@ mod helper {
         stop_event: Option<String>,
         window: String,
         accepted: Option<BTreeSet<String>>,
+        traversal: bool,
+        records: bool,
+        traversal_stop_event: Option<String>,
+        dll_sha256: Option<[u8; 32]>,
+    }
+
+    impl Options {
+        // Returns the session mode naming the jobs this helper carries into the game.
+        fn mode(&self) -> u32 {
+            let traversal = if self.traversal { MODE_TRAVERSAL } else { 0 };
+            traversal | if self.records { 0 } else { MODE_NO_RECORD }
+        }
     }
 
     // Reads the command line into options, naming the first missing or bad value.
     fn parse_options(arguments: &[String]) -> Result<Options, String> {
+        let mut game = None;
+        let mut launcher_pid = None;
         let mut attach = None;
         let mut root = None;
         let mut out = None;
@@ -71,6 +95,10 @@ mod helper {
         let mut stop_event = None;
         let mut window = UNITY_WINDOW.to_string();
         let mut accepted = None;
+        let mut traversal = false;
+        let mut records = true;
+        let mut traversal_stop_event = None;
+        let mut dll_sha256 = None;
         let mut arguments = arguments.iter().cloned();
         while let Some(argument) = arguments.next() {
             let mut value = || {
@@ -79,6 +107,19 @@ mod helper {
                     .ok_or_else(|| format!("{argument} needs a value"))
             };
             match argument.as_str() {
+                "--game" => {
+                    game = Some(value()?)
+                        .filter(|game: &String| valid_game_id(game))
+                        .map(Some)
+                        .ok_or("--game needs a game id of letters, digits, hyphens or underscores")?
+                }
+                "--launcher-pid" => {
+                    launcher_pid = Some(value()?)
+                        .and_then(|pid| pid.parse::<u32>().ok())
+                        .filter(|pid| *pid != 0)
+                        .map(Some)
+                        .ok_or("--launcher-pid needs a process id")?
+                }
                 "--attach" => attach = Some(value()?),
                 "--root" => root = Some(value()?).filter(|root: &String| !root.trim().is_empty()),
                 "--out" => out = Some(value()?),
@@ -86,6 +127,7 @@ mod helper {
                     api = match value()?.as_str() {
                         "dx11" => API_D3D11,
                         "dx12" => API_D3D12,
+                        "vulkan" => API_VULKAN,
                         other => return Err(format!("unknown --api {other}")),
                     }
                 }
@@ -108,13 +150,30 @@ mod helper {
                 "--accepted" => {
                     accepted = Some(value()?.split(',').filter(|id| !id.is_empty()).map(str::to_string).collect())
                 }
+                "--traversal" => traversal = true,
+                "--no-record" => records = false,
+                "--traversal-stop-event" => traversal_stop_event = Some(value()?),
+                "--dll-sha256" => dll_sha256 = Some(checksum_argument(value()?)?),
                 other => return Err(format!("unexpected argument {other}")),
             }
         }
+        if traversal && api != API_D3D12 {
+            return Err("--traversal needs --api dx12".to_string());
+        }
+        if !records && !traversal {
+            return Err("--no-record needs --traversal".to_string());
+        }
+        let (attach, root, out) = (
+            attach.ok_or("--attach is required")?,
+            root.ok_or("--root is required")?,
+            out.ok_or("--out is required")?,
+        );
         Ok(Options {
-            attach: attach.ok_or("--attach is required")?,
-            root: root.ok_or("--root is required")?,
-            out: out.ok_or("--out is required")?,
+            game: game.ok_or("--game is required")?,
+            launcher_pid,
+            attach,
+            root,
+            out,
             api,
             limit_mb,
             layouts,
@@ -122,6 +181,10 @@ mod helper {
             stop_event,
             window,
             accepted,
+            traversal,
+            records,
+            traversal_stop_event,
+            dll_sha256,
         })
     }
 
@@ -270,14 +333,29 @@ mod helper {
 
     struct Stop<'a> {
         signal: Option<Signal>,
+        traversal_signal: Option<Signal>,
         session: &'a Session,
         log: &'a Log,
         seen: Cell<bool>,
+        traversal_seen: Cell<bool>,
     }
 
-    impl Stop<'_> {
-        // Tells whether Peebify asked the recorder to stop, passing the request on and logging it once.
+    impl<'a> Stop<'a> {
+        // Watches the recording's stop signal and the traversal fix's for the session's jobs.
+        fn new(signal: Option<Signal>, traversal_signal: Option<Signal>, session: &'a Session, log: &'a Log) -> Self {
+            let (seen, traversal_seen) = (Cell::new(false), Cell::new(false));
+            Stop { signal, traversal_signal, session, log, seen, traversal_seen }
+        }
+
+        // Tells whether Peebify stopped every job this helper carries, passing each stop on and logging it once.
         fn called(&self) -> bool {
+            let recording = !self.session.records() || self.recording_called();
+            let traversal = !self.session.traverses() || self.traversal_called();
+            recording && traversal
+        }
+
+        // Tells whether Peebify asked the recording to stop, passing the request on and logging it once.
+        fn recording_called(&self) -> bool {
             if self.seen.get() {
                 return true;
             }
@@ -287,6 +365,21 @@ mod helper {
             self.seen.set(true);
             self.session.request_stop();
             self.log.line("Peebify asked the recorder to stop, so it hooks nothing more and recording stops");
+            true
+        }
+
+        // Tells whether Peebify turned the traversal fix off, passing it on and logging it once.
+        fn traversal_called(&self) -> bool {
+            if self.traversal_seen.get() {
+                return true;
+            }
+            let raised = self.traversal_signal.as_ref().is_some_and(|signal| signal.wait(0));
+            if !raised && !self.session.traversal_stop_requested() {
+                return false;
+            }
+            self.traversal_seen.set(true);
+            self.session.request_traversal_stop();
+            self.log.line("Peebify turned the traversal fix off, so it places nothing more in the game");
             true
         }
     }
@@ -355,24 +448,29 @@ mod helper {
         Ok(exe.with_file_name(DLL_NAME))
     }
 
+    // Opens and holds the recorder DLL beside this helper, refusing it unless it has the checksum Peebify passed.
+    fn pin_recorder(options: &Options) -> Result<PinnedLibrary, String> {
+        let expected = options
+            .dll_sha256
+            .ok_or("Peebify passed no checksum for the recorder DLL, so it is not loaded.")?;
+        PinnedLibrary::open_checked(&dll_path()?, &expected)
+    }
+
     // Hooks the recorder DLL into the game's window thread and waits until it attaches or fails.
     fn inject(
         log: &Log,
         view: &SessionView,
         stop: &Stop,
+        library: &PinnedLibrary,
         set: &Cell<bool>,
         thread: u32,
         process: HANDLE,
     ) -> Result<(), String> {
         let session = view.shared();
-        let dll = dll_path()?;
         let export = std::ffi::CString::new(EXPORT_NAME).map_err(|e| e.to_string())?;
-        match std::fs::metadata(&dll) {
-            Ok(meta) => log.line(&format!("injecting the recorder DLL ({} bytes)", meta.len())),
-            Err(error) => log.line(&format!("the recorder DLL beside this helper is not readable ({error})")),
-        }
+        log.line(&format!("injecting the checked recorder DLL {}", library.path().display()));
         let last = Cell::new(STATUS_INJECTING);
-        Hook { dll: &dll, export: &export, who: "recorder" }.attach(
+        Hook { library, export: &export, who: "recorder" }.attach(
             thread,
             process,
             || {
@@ -391,10 +489,65 @@ mod helper {
                     last.set(status);
                     log.line(&format!("status is now {}", status_name(status)));
                 }
-                matches!(status, STATUS_ATTACHED | STATUS_RECORDING | STATUS_FAILED)
+                matches!(status, STATUS_ATTACHED | STATUS_RECORDING | STATUS_FAILED | STATUS_STOPPED)
             },
             || stop.called(),
         )
+    }
+
+    // ------------ The Launcher ------------
+    // A helper still waiting for its game ends with the Peebify that started it (a quit, crash or restart). Once the
+    // recorder is in a running game it stays until the game closes, so the recording is saved.
+    struct Launcher(HANDLE);
+
+    impl Launcher {
+        // Opens the launcher's process, or none when it is gone or its id now belongs to a process started later.
+        fn open(pid: u32) -> Option<Launcher> {
+            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if handle.is_null() {
+                return None;
+            }
+            let launcher = Launcher(handle);
+            let own = process_created(unsafe { GetCurrentProcess() });
+            started_first(process_created(handle), own).then_some(launcher)
+        }
+    }
+
+    impl Drop for Launcher {
+        // Closes the launcher's process handle.
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    // Tells whether the launcher started no later than this helper, so its id was not reused after it ended.
+    fn started_first(launcher: Option<u64>, own: Option<u64>) -> bool {
+        launcher.zip(own).is_none_or(|(launcher, own)| launcher <= own)
+    }
+
+    enum Starter {
+        Untold,
+        Gone,
+        Running(Launcher),
+    }
+
+    impl Starter {
+        // Ties the helper to the launcher named on the command line, gone already when it can't be opened.
+        fn of(pid: Option<u32>) -> Starter {
+            match pid {
+                None => Starter::Untold,
+                Some(pid) => Launcher::open(pid).map_or(Starter::Gone, Starter::Running),
+            }
+        }
+
+        // Tells whether the launcher that started this helper has ended, never for a helper not told which one.
+        fn ended(&self) -> bool {
+            match self {
+                Starter::Untold => false,
+                Starter::Gone => true,
+                Starter::Running(launcher) => !is_running(launcher.0),
+            }
+        }
     }
 
     enum Found {
@@ -402,10 +555,19 @@ mod helper {
         Refused(u32, u32),
         Missing,
         Stopped,
+        Abandoned,
     }
 
-    // Waits for the game's exe to run from its install folder, skipping the old process and outsiders.
-    fn find_game(log: &Log, stop: &Stop, name: &str, roots: &[String], skip: Option<u32>, wait: Duration) -> Found {
+    // Waits for the game's exe to run from its install folder, skipping outsiders, till it starts or the launcher ends.
+    fn find_game(
+        log: &Log,
+        stop: &Stop,
+        starter: &Starter,
+        name: &str,
+        roots: &[String],
+        skip: Option<u32>,
+        wait: Duration,
+    ) -> Found {
         let started = Instant::now();
         let mut beat = Instant::now();
         let mut skipped = Vec::new();
@@ -453,6 +615,9 @@ mod helper {
                 ));
                 return Found::Game(pid, handle);
             }
+            if starter.ended() {
+                return Found::Abandoned;
+            }
             if started.elapsed() >= wait {
                 return match refused {
                     Some((pid, error)) => Found::Refused(pid, error),
@@ -471,11 +636,22 @@ mod helper {
         Ended,
         Closed,
         Failed(String),
+        KeptOut,
         Stopped,
     }
 
+    const KEPT_OUT: &str = "The game answers messages but never ran the recorder's code, so it keeps the recorder out.";
+
     // Waits for the game's window, hooks the recorder in and watches until the game closes or a stop.
-    fn attach(log: &Log, view: &SessionView, stop: &Stop, wanted: &str, pid: u32, process: HANDLE) -> Attempt {
+    fn attach(
+        log: &Log,
+        view: &SessionView,
+        stop: &Stop,
+        library: &PinnedLibrary,
+        wanted: &str,
+        pid: u32,
+        process: HANDLE,
+    ) -> Attempt {
         let session = view.shared();
         let started = Instant::now();
         let mut beat = Instant::now();
@@ -526,7 +702,7 @@ mod helper {
                 return Attempt::Stopped;
             }
             let set = Cell::new(false);
-            let Err(error) = inject(log, view, stop, &set, window.thread, process) else {
+            let Err(error) = inject(log, view, stop, library, &set, window.thread, process) else {
                 break;
             };
             if stop.called() {
@@ -539,22 +715,38 @@ mod helper {
             if !hook_again(set.get(), session.status.load(Ordering::Acquire), hooking.elapsed()) {
                 return Attempt::Failed(error);
             }
-            if let Some(now) = window_of_class(pid, wanted).filter(|now| now.thread != window.thread) {
-                log.line(&format!("the game's window moved to thread {} ({})", now.thread, now.class));
-                window = now;
+            match window_of_class(pid, wanted).filter(|now| now.thread != window.thread) {
+                Some(now) => {
+                    log.line(&format!("the game's window moved to thread {} ({})", now.thread, now.class));
+                    window = now;
+                }
+                None if answers(window.handle) => {
+                    log.line("the game's window thread answers messages but never ran the hook, so it is not set again");
+                    return Attempt::KeptOut;
+                }
+                None => {}
             }
             log.line(&format!(
                 "the game's window thread has not run the hook after {} s, so it may be busy loading and the hook is set again",
                 hooking.elapsed().as_secs()
             ));
         }
+        watch(log, session, stop, process, false)
+    }
 
+    // Watches the recorder in the game until it closes, a stop, or a failure before recording or the fix started.
+    fn watch(log: &Log, session: &Session, stop: &Stop, process: HANDLE, vulkan: bool) -> Attempt {
         let ready = Instant::now();
         let mut reached = false;
+        let mut fix_in = false;
         let mut warned = false;
         let mut reported_failure = false;
         let mut last = session.status.load(Ordering::Acquire);
-        log.line(&format!("attached, status is {}", status_name(last)));
+        let mut last_stage = 0;
+        match vulkan {
+            true => log.line(&format!("armed for the Vulkan layer in the game, status is {}", status_name(last))),
+            false => log.line(&format!("attached, status is {}", status_name(last))),
+        }
         loop {
             if stop.called() {
                 return Attempt::Stopped;
@@ -564,33 +756,195 @@ mod helper {
                 last = status;
                 log.line(&format!("status is now {}", status_name(status)));
             }
-            if status == STATUS_RECORDING && !reached {
-                reached = true;
-                log.line("recording has started");
+            let (stage, placed) = session.traversal();
+            if stage != last_stage {
+                last_stage = stage;
+                log.line(&format!("traversal fix: {}, {placed} resources placed so far", traversal_name(stage)));
             }
+            let recording_wanted = session.records() && !session.stop_requested();
+            if !reached && in_game(status, recording_wanted) {
+                reached = true;
+                log.line(if status == STATUS_RECORDING { "recording has started" } else { "the DLL is in the game" });
+            }
+            fix_in = fix_in || fix_runs(session);
             if status == STATUS_FAILED {
                 let error = session.error_message();
-                if !reached {
+                if !reached && !fix_in {
                     return Attempt::Failed(error);
                 }
                 if !reported_failure {
                     reported_failure = true;
                     log.line(&format!("{FAILED_PREFIX}{error}"));
+                    if !reached {
+                        log.line("the traversal fix still runs in the game, so this helper stays to pass on its stop");
+                    }
                 }
             }
             if !is_running(process) {
                 log.line(&format!(
-                    "the game closed after {} s, {} new entries recorded",
+                    "the game closed after {} s, {} new entries recorded, {} resources placed by the traversal fix",
                     ready.elapsed().as_secs(),
-                    session.recorded.load(Ordering::Relaxed)
+                    session.recorded.load(Ordering::Relaxed),
+                    session.traversal().1
                 ));
-                return if reached { Attempt::Ended } else { Attempt::Closed };
+                return if reached || (fix_in && reported_failure) { Attempt::Ended } else { Attempt::Closed };
             }
-            if !reached && !warned && ready.elapsed() >= READY_WARNING {
+            if !reached && !warned && recording_wanted && ready.elapsed() >= READY_WARNING {
                 warned = true;
-                log.line("recording has not started after 12 minutes, the game may use a different Direct3D version");
+                let why = match vulkan {
+                    true => "the Vulkan layer may not have loaded in the game",
+                    false => "the game may use a different Direct3D version",
+                };
+                log.line(&format!("recording has not started after 12 minutes, {why}"));
             }
             unsafe { Sleep(WATCH_MS) };
+        }
+    }
+
+    // Tells whether the DLL counts as in the game: recording, or just in when no recording is wanted.
+    fn in_game(status: u32, recording_wanted: bool) -> bool {
+        status == STATUS_RECORDING
+            || (!recording_wanted && matches!(status, STATUS_ATTACHED | STATUS_STOPPED))
+    }
+
+    // Tells whether this attempt's DLL started the traversal fix and it still runs: wanted, not stopped and not failed.
+    fn fix_runs(session: &Session) -> bool {
+        let (stage, _) = session.traversal();
+        let dll_in = session.dll_stage.load(Ordering::Acquire) >= STAGE_MATCHED;
+        let started = !matches!(stage, TRAVERSAL_NONE | TRAVERSAL_FAILED);
+        session.traverses() && !session.traversal_stop_requested() && dll_in && started
+    }
+
+    // Names a traversal fix stage for the log.
+    fn traversal_name(stage: u32) -> &'static str {
+        match stage {
+            TRAVERSAL_WAITING => "waiting for Direct3D 12",
+            TRAVERSAL_HOOKED => "hooked, waiting for a device it can use",
+            TRAVERSAL_ACTIVE => "placing resources",
+            TRAVERSAL_REFUSED => "the graphics card or device does not qualify",
+            TRAVERSAL_FAILED => "could not hook Direct3D 12",
+            _ => "off",
+        }
+    }
+
+    // Says why nothing was recorded when the game closed early, naming the layer for a Vulkan game.
+    fn closed_early_reason(api: u32) -> &'static str {
+        match api {
+            API_VULKAN => "The game closed without loading the recorder's Vulkan layer, so nothing was recorded.",
+            _ => "The game closed before the recorder could record from it.",
+        }
+    }
+
+    // ------------ The Vulkan Layer's Registration ------------
+    // For a Vulkan game the helper registers the layer for as long as it runs, for every user when elevated (the loader
+    // skips the user's layers in an elevated game), after sweeping any a helper that ended badly left behind.
+
+    // Names the registry hive a layer registration is in, for the log.
+    fn hive_name(machine: bool) -> &'static str {
+        if machine {
+            "for every user"
+        } else {
+            "for this user"
+        }
+    }
+
+    // Removes the layer registrations no helper holds, and when elevated the machine's and its layer copies too.
+    fn sweep_layers(log: &Log, elevated: bool, tidy: bool) -> bool {
+        let mut swept = true;
+        for machine in [false, true].into_iter().filter(|machine| !*machine || elevated) {
+            match unregister_vk_layers(machine) {
+                Ok(0) => {}
+                Ok(count) => log.line(&format!("removed {count} Vulkan layer registration(s) left {}", hive_name(machine))),
+                Err(code) => {
+                    swept = false;
+                    log.line(&format!(
+                        "the Vulkan layer registrations {} could not be checked (windows error {code})",
+                        hive_name(machine)
+                    ));
+                }
+            }
+        }
+        if elevated {
+            match sweep_vk_copies(tidy) {
+                0 => {}
+                count => log.line(&format!("removed {count} Vulkan layer copy folder(s) left for every user")),
+            }
+        }
+        swept
+    }
+
+    // Tells a Vulkan layer waiting in the game to drop what it holds, since this helper will not arm it.
+    fn call_off_layer(session: &Session, api: u32) {
+        if api == API_VULKAN {
+            session.request_stop();
+        }
+    }
+
+    struct Layer<'a> {
+        machine: bool,
+        manifest: String,
+        _hold: Signal,
+        _copy: Option<VkLayerCopy>,
+        session: &'a Session,
+        log: &'a Log,
+    }
+
+    impl Layer<'_> {
+        // Writes and holds the layer's manifest (for every user, beside an admin-only DLL copy), then registers it.
+        fn register<'a>(
+            log: &'a Log,
+            session: &'a Session,
+            options: &Options,
+            library: &PinnedLibrary,
+            machine: bool,
+        ) -> Result<Layer<'a>, String> {
+            let (manifest, copy) = match machine {
+                true => {
+                    let expected = options.dll_sha256.ok_or("Peebify passed no checksum for the recorder DLL.")?;
+                    let bytes = library
+                        .contents()
+                        .map_err(|error| format!("The recorder DLL could not be read to copy it ({error})."))?;
+                    let copy = make_vk_layer_copy(&options.game, &bytes, &expected)
+                        .map_err(|error| format!("The recorder's Vulkan layer could not be put in place: {error}"))?;
+                    log.line(&format!("the Vulkan layer's checked copy is in {}", copy.manifest));
+                    (copy.manifest.clone(), Some(copy))
+                }
+                false => {
+                    let path = Path::new(&options.out).with_file_name(VK_LAYER_MANIFEST);
+                    create_log_file(&path)
+                        .and_then(|mut file| {
+                            file.write_all(vk_layer_manifest(&library.path().to_string_lossy()).as_bytes())
+                        })
+                        .map_err(|error| format!("The recorder's Vulkan layer could not be written ({error})."))?;
+                    (path.to_string_lossy().into_owned(), None)
+                }
+            };
+            let hold = hold_vk_layer(&manifest)
+                .map_err(|code| format!("The recorder's Vulkan layer could not be held (windows error {code})."))?;
+            // A layer loaded while this registers sees a helper on its way, so it waits instead of dropping entries.
+            session.vk_layer_helper.store(LAYER_REGISTERING, Ordering::Release);
+            register_vk_layer(machine, &manifest).map_err(|code| {
+                session.vk_layer_helper.store(0, Ordering::Release);
+                format!("The recorder's Vulkan layer could not be registered (windows error {code}).")
+            })?;
+            session.vk_layer_helper.store(std::process::id(), Ordering::Release);
+            log.line(&format!("the Vulkan layer is registered {} while this helper runs", hive_name(machine)));
+            Ok(Layer { machine, manifest, _hold: hold, _copy: copy, session, log })
+        }
+    }
+
+    impl Drop for Layer<'_> {
+        // Removes this game's layer registration, leaving other games', and tells a layer still waiting that it's gone.
+        fn drop(&mut self) {
+            let hive = hive_name(self.machine);
+            match unregister_vk_layer(self.machine, &self.manifest) {
+                Ok(_) => self.log.line(&format!("the Vulkan layer is no longer registered {hive}")),
+                Err(code) => self.log.line(&format!(
+                    "the Vulkan layer registration {hive} could not be removed (windows error {code}), so the next \
+                     recorder helper removes it"
+                )),
+            }
+            self.session.vk_layer_helper.store(0, Ordering::Release);
         }
     }
 
@@ -599,12 +953,46 @@ mod helper {
         if session.status.load(Ordering::Acquire) != STATUS_FAILED {
             session.status.store(STATUS_STOPPED, Ordering::Release);
         }
-        log.line("recording stopped, so the recorder is finished and does not look for the game again");
+        log.line("Peebify stopped what this helper carries, so it is finished and does not look for the game again");
         EXIT_STOPPED
     }
 
+    // Marks the session stopped because Peebify ended before the game started, so a waiting layer drops what it holds.
+    fn abandoned(session: &Session, log: &Log) -> u32 {
+        session.request_stop();
+        if session.status.load(Ordering::Acquire) != STATUS_FAILED {
+            session.status.store(STATUS_STOPPED, Ordering::Release);
+        }
+        log.line("Peebify ended before the game started, so the recorder is finished");
+        EXIT_LAUNCHER_GONE
+    }
+
+    // Points the game's process at this game's section, refusing as elevated a lookup this helper did not make.
+    fn point_process(log: &Log, pid: u32, game: &str, elevated: bool) -> Result<LookupView, String> {
+        let view = LookupView::create_for_user_named(&lookup_name(pid)).map_err(|code| {
+            format!("The recorder could not tell the game where its shared memory is (windows error {code}).")
+        })?;
+        if !view.created && elevated {
+            return Err("The game's process already had shared memory made by another program, so an elevated \
+                        recorder will not use it."
+                .to_string());
+        }
+        if !view.shared().point_at(game) {
+            return Err("The recorder could not tell the game where its shared memory is.".to_string());
+        }
+        log.line(&format!("pid {pid} is pointed at {game}'s shared memory"));
+        Ok(view)
+    }
+
     // Finds and records the game, again each time it restarts, and returns the helper's exit code.
-    fn run(log: &Log, options: &Options, view: &SessionView, stop: &Stop) -> u32 {
+    fn run(
+        log: &Log,
+        options: &Options,
+        view: &SessionView,
+        stop: &Stop,
+        starter: &Starter,
+        library: &PinnedLibrary,
+    ) -> u32 {
         let session = view.shared();
         let refuse = |message: &str, code: u32| {
             log.line(&format!("{FAILED_PREFIX}{message}"));
@@ -617,11 +1005,16 @@ mod helper {
         let mut previous: Option<u32> = None;
         let mut closed_early = false;
         let mut attempts = 0;
+        let untold = Starter::Untold;
         loop {
-            let wait = if previous.is_some() { RESTART_GRACE } else { PROCESS_TIMEOUT };
-            let (pid, process) = match find_game(log, stop, &options.attach, &roots, previous, wait) {
+            let (wait, tied) = match previous {
+                Some(_) => (RESTART_GRACE, &untold),
+                None => (PROCESS_TIMEOUT, starter),
+            };
+            let (pid, process) = match find_game(log, stop, tied, &options.attach, &roots, previous, wait) {
                 Found::Game(pid, process) => (pid, process),
                 Found::Stopped => return stopped(session, log),
+                Found::Abandoned => return abandoned(session, log),
                 Found::Refused(pid, error) if previous.is_none() || closed_early => {
                     return fail(&format!(
                         "Windows would not let the recorder see the game (pid {pid}, error {error}). Run the recorder as administrator for this game."
@@ -631,17 +1024,26 @@ mod helper {
                     return fail(&format!("{} never started, so there was nothing to record.", options.attach))
                 }
                 Found::Missing if closed_early => {
-                    return fail("The game closed before the recorder could record from it.")
+                    return fail(closed_early_reason(options.api))
                 }
                 Found::Missing | Found::Refused(..) => {
                     log.line("the game did not start again, so the recorder is finished");
                     return EXIT_OK;
                 }
             };
+            let lookup = match point_process(log, pid, &options.game, is_elevated()) {
+                Ok(lookup) => lookup,
+                Err(message) => {
+                    unsafe { CloseHandle(process) };
+                    call_off_layer(session, options.api);
+                    return fail(&message);
+                }
+            };
             match gate(log, stop, options, process) {
                 Gate::Open => {}
                 Gate::Refused(message, code) => {
                     unsafe { CloseHandle(process) };
+                    call_off_layer(session, options.api);
                     return refuse(message, code);
                 }
                 Gate::Stopped => {
@@ -655,11 +1057,16 @@ mod helper {
                 unsafe { CloseHandle(process) };
                 return fail("The recording's path is too long for the recorder.");
             }
-            let outcome = attach(log, view, stop, &options.window, pid, process);
+            let outcome = match options.api {
+                API_VULKAN => watch(log, session, stop, process, true),
+                _ => attach(log, view, stop, library, &options.window, pid, process),
+            };
             unsafe { CloseHandle(process) };
             session.finish(pid);
+            drop(lookup);
             match outcome {
                 Attempt::Failed(message) => return fail(&message),
+                Attempt::KeptOut => return refuse(KEPT_OUT, EXIT_KEPT_OUT),
                 Attempt::Stopped => return stopped(session, log),
                 Attempt::Closed => closed_early = true,
                 Attempt::Ended => closed_early = false,
@@ -682,6 +1089,9 @@ mod helper {
             )
         };
         let arguments: Vec<String> = std::env::args().skip(1).collect();
+        if arguments.first().is_some_and(|first| first == SWEEP_LAYERS) {
+            return if sweep_layers(&Log(None), is_elevated(), true) { EXIT_OK } else { EXIT_FAILED };
+        }
         if let Some(profile) = value_after(&arguments, "--profile") {
             helper_log::use_profile(&profile);
         }
@@ -696,9 +1106,11 @@ mod helper {
         let log = Log::beside(&options.out);
         let out = Path::new(&options.out).file_name().map_or_else(|| options.out.clone(), |name| name.to_string_lossy().into_owned());
         log.line(&format!(
-            "helper started: pid {}, {}, attach {} in {}, api {}, limit {} MB, layouts {}, pipelines {}, window {}, anti-cheat accepted {}, {out} beside this log",
+            "helper started: pid {}, {}, game {}, launcher pid {}, attach {} in {}, api {}, limit {} MB, layouts {}, pipelines {}, window {}, anti-cheat accepted {}, recording {}, traversal fix {}, {out} beside this log",
             std::process::id(),
             if is_elevated() { "elevated" } else { "not elevated" },
+            options.game,
+            options.launcher_pid.map_or_else(|| "not given".to_string(), |pid| pid.to_string()),
             options.attach,
             options.root,
             options.api,
@@ -706,9 +1118,13 @@ mod helper {
             if options.layouts { "saved" } else { "not saved" },
             if options.reuse { "created again are handed back" } else { "always reach the driver" },
             options.window,
-            options.accepted.as_ref().map_or_else(|| "not given".to_string(), named)
+            options.accepted.as_ref().map_or_else(|| "not given".to_string(), named),
+            if options.records { "on" } else { "off" },
+            if options.traversal { "on" } else { "off" }
         ));
-        let view = match SessionView::create_for_user() {
+        let starter = Starter::of(options.launcher_pid);
+        let section = section_name(&options.game).unwrap_or_default();
+        let view = match SessionView::create_for_user_named(&section) {
             Ok(view) => view,
             Err(code) => {
                 log.line(&format!("{FAILED_PREFIX}could not open the shared memory (windows error {code})"));
@@ -716,7 +1132,7 @@ mod helper {
             }
         };
         let session = view.shared();
-        log.line(&format!("shared memory {}", if view.created { "created" } else { "opened" }));
+        log.line(&format!("shared memory {section} {}", if view.created { "created" } else { "opened" }));
         let (pid, created) = session.game();
         let recording = alive_since(pid, created).then_some(pid);
         match judge_section(view.created, session.is_valid(), recording, is_elevated()) {
@@ -733,6 +1149,8 @@ mod helper {
             }
             Section::Leftover => session.initialize(),
         }
+        sweep_layers(&log, is_elevated(), false);
+        session.set_mode(options.mode());
         session.status.store(STATUS_WAITING, Ordering::Release);
         let signal = match options.stop_event.as_deref().map(Signal::open_existing) {
             Some(Ok(signal)) => Some(signal),
@@ -745,8 +1163,35 @@ mod helper {
                 None
             }
         };
-        let stop = Stop { signal, session, log: &log, seen: Cell::new(false) };
-        let code = run(&log, &options, &view, &stop);
+        let traversal_signal = match options.traversal_stop_event.as_deref().map(Signal::open_existing) {
+            Some(Ok(signal)) => Some(signal),
+            Some(Err(code)) => {
+                log.line(&format!("the traversal fix's stop signal could not be opened (windows error {code})"));
+                None
+            }
+            None => None,
+        };
+        let stop = Stop::new(signal, traversal_signal, session, &log);
+        let library = match pin_recorder(&options) {
+            Ok(library) => library,
+            Err(message) => {
+                log.line(&format!("{FAILED_PREFIX}{message}"));
+                session.fail(&message);
+                call_off_layer(session, options.api);
+                return EXIT_FAILED;
+            }
+        };
+        let code = match options.api {
+            API_VULKAN => match Layer::register(&log, session, &options, &library, is_elevated()) {
+                Ok(_layer) => run(&log, &options, &view, &stop, &starter, &library),
+                Err(message) => {
+                    log.line(&format!("{FAILED_PREFIX}{message}"));
+                    session.fail(&message);
+                    EXIT_FAILED
+                }
+            },
+            _ => run(&log, &options, &view, &stop, &starter, &library),
+        };
         log.line(&format!("helper finished with exit code {code}"));
         code
     }
@@ -757,7 +1202,7 @@ mod helper {
         use peebify_helpers::common::process::pick_window;
 
         fn args(list: &[&str]) -> Vec<String> {
-            list.iter().map(|a| a.to_string()).collect()
+            ["--game", "bd2"].iter().chain(list).map(|a| a.to_string()).collect()
         }
 
         #[test]
@@ -778,6 +1223,96 @@ mod helper {
             assert_eq!(options.window, "UnrealWindow");
             let blank = args(&["--attach", "a.exe", "--root", "C:\\a", "--out", "r.pack", "--window", " "]);
             assert!(parse_options(&blank).unwrap_err().contains("--window"));
+            let vulkan = args(&["--attach", "a.exe", "--root", "C:\\a", "--out", "r.pack", "--api", "vulkan"]);
+            assert_eq!(parse_options(&vulkan).unwrap().api, API_VULKAN);
+            assert!(closed_early_reason(API_VULKAN).contains("Vulkan layer"));
+            assert!(!closed_early_reason(API_D3D12).contains("Vulkan"));
+        }
+
+        #[test]
+        fn the_traversal_fix_is_read_only_for_direct3d_12_and_a_helper_carries_at_least_one_job() {
+            let base = ["--attach", "a.exe", "--root", "C:\\a", "--out", "r.pack"];
+            let with = |extra: &[&str]| parse_options(&args(&[&base[..], extra].concat()));
+            let both = with(&["--api", "dx12", "--traversal"]).unwrap();
+            assert!(both.traversal && both.records);
+            assert_eq!(both.mode(), MODE_TRAVERSAL);
+            let alone =
+                with(&["--api", "dx12", "--traversal", "--no-record", "--traversal-stop-event", "T"]).unwrap();
+            assert_eq!(alone.mode(), MODE_TRAVERSAL | MODE_NO_RECORD);
+            assert_eq!(alone.traversal_stop_event.as_deref(), Some("T"));
+            assert_eq!(with(&[]).unwrap().mode(), 0, "a recording alone keeps the old zero mode");
+            assert!(with(&["--api", "dx11", "--traversal"]).unwrap_err().contains("dx12"));
+            assert!(with(&["--api", "dx12", "--no-record"]).unwrap_err().contains("--traversal"));
+        }
+
+        #[test]
+        fn a_recording_stop_leaves_a_helper_running_while_its_traversal_fix_is_still_on() {
+            let session: Box<Session> = Box::new(unsafe { core::mem::zeroed() });
+            session.initialize();
+            let log = Log(None);
+            session.set_mode(MODE_TRAVERSAL);
+            let stop = Stop::new(None, None, &session, &log);
+            assert!(!stop.called());
+            session.request_stop();
+            assert!(!stop.called(), "the traversal fix still runs");
+            assert!(stop.recording_called());
+            session.request_traversal_stop();
+            assert!(stop.called(), "both jobs are stopped");
+            session.initialize();
+            session.set_mode(MODE_TRAVERSAL | MODE_NO_RECORD);
+            let alone = Stop::new(None, None, &session, &log);
+            session.request_stop();
+            assert!(!alone.called(), "a recording stop means nothing to a helper that doesn't record");
+            session.request_traversal_stop();
+            assert!(alone.called());
+        }
+
+        #[test]
+        fn the_dll_counts_as_in_the_game_when_it_records_or_when_no_recording_is_wanted() {
+            assert!(in_game(STATUS_RECORDING, true));
+            assert!(!in_game(STATUS_ATTACHED, true), "a recording that hasn't started yet");
+            assert!(in_game(STATUS_ATTACHED, false), "only the traversal fix is wanted");
+            assert!(in_game(STATUS_STOPPED, false), "the recording was stopped before the DLL went in");
+            assert!(!in_game(STATUS_FAILED, false));
+            assert!(!in_game(STATUS_INJECTING, false));
+            assert_eq!(traversal_name(TRAVERSAL_ACTIVE), "placing resources");
+            assert_eq!(traversal_name(0), "off");
+        }
+
+        #[test]
+        fn a_helper_whose_recording_failed_stays_while_the_traversal_fix_runs_in_the_game() {
+            let session = blank();
+            assert!(!fix_runs(&session), "no fix carried");
+            session.set_mode(MODE_TRAVERSAL);
+            session.traversal_stage.store(TRAVERSAL_WAITING, Ordering::Relaxed);
+            assert!(!fix_runs(&session), "an older attempt's stage, before this attempt's DLL came in");
+            session.dll_stage.store(STAGE_MATCHED, Ordering::Relaxed);
+            assert!(fix_runs(&session));
+            session.fail("The recording could not be opened.");
+            assert!(fix_runs(&session), "a failed recording leaves the fix running");
+            session.traversal_stage.store(TRAVERSAL_FAILED, Ordering::Relaxed);
+            assert!(!fix_runs(&session), "the fix could not hook");
+            session.traversal_stage.store(TRAVERSAL_ACTIVE, Ordering::Relaxed);
+            session.request_traversal_stop();
+            assert!(!fix_runs(&session), "the person's switch or the server turned it off");
+
+            use std::os::windows::io::AsRawHandle;
+            let mut game = std::process::Command::new("cmd").args(["/C", "exit"]).spawn().unwrap();
+            game.wait().unwrap();
+            let (log, closed) = (Log(None), game.as_raw_handle());
+            let carried = blank();
+            carried.set_mode(MODE_TRAVERSAL);
+            carried.dll_stage.store(STAGE_MATCHED, Ordering::Relaxed);
+            carried.traversal_stage.store(TRAVERSAL_ACTIVE, Ordering::Relaxed);
+            carried.fail("The recorder could not hook the game.");
+            let stop = Stop::new(None, None, &carried, &log);
+            let kept = watch(&log, &carried, &stop, closed, false);
+            assert!(matches!(kept, Attempt::Ended), "the helper stayed until the game closed");
+            let alone = blank();
+            alone.dll_stage.store(STAGE_MATCHED, Ordering::Relaxed);
+            alone.fail("The recorder could not hook the game.");
+            let stop = Stop::new(None, None, &alone, &log);
+            assert!(matches!(watch(&log, &alone, &stop, closed, false), Attempt::Failed(_)), "a recording alone ends");
         }
 
         #[test]
@@ -804,6 +1339,17 @@ mod helper {
             assert_eq!(options.window, UNITY_WINDOW, "an older launcher's arguments wait for a Unity window as before");
         }
 
+        #[test]
+        fn the_dlls_checksum_is_read_and_without_one_the_dll_is_never_loaded() {
+            let base = ["--attach", "a.exe", "--root", "C:\\a", "--out", "r.pack"];
+            let sum = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+            let given = parse_options(&args(&[&base[..], &["--dll-sha256", sum]].concat())).unwrap();
+            assert_eq!(given.dll_sha256.map(|digest| digest[..3].to_vec()), Some(vec![0xba, 0x78, 0x16]));
+            assert!(parse_options(&args(&[&base[..], &["--dll-sha256", "abc"]].concat())).is_err());
+            let none = parse_options(&args(&base)).unwrap();
+            assert!(pin_recorder(&none).err().is_some_and(|error| error.contains("no checksum")));
+        }
+
         fn blank() -> Box<Session> {
             let session: Box<Session> = Box::new(unsafe { core::mem::zeroed() });
             session.initialize();
@@ -816,7 +1362,7 @@ mod helper {
             let launcher = Signal::manual(&name).unwrap();
             let session = blank();
             let log = Log(None);
-            let stop = Stop { signal: Signal::open_existing(&name).ok(), session: &session, log: &log, seen: Cell::new(false) };
+            let stop = Stop::new(Signal::open_existing(&name).ok(), None, &session, &log);
             assert!(stop.signal.is_some(), "the helper opens the signal the launcher made");
             assert!(!stop.called());
             assert!(!session.stop_requested());
@@ -831,7 +1377,7 @@ mod helper {
         fn a_stop_written_to_shared_memory_is_seen_without_a_signal() {
             let session = blank();
             let log = Log(None);
-            let stop = Stop { signal: None, session: &session, log: &log, seen: Cell::new(false) };
+            let stop = Stop::new(None, None, &session, &log);
             assert!(!stop.called());
             session.request_stop();
             assert!(stop.called());
@@ -851,6 +1397,15 @@ mod helper {
         }
 
         #[test]
+        fn a_refused_vulkan_game_tells_its_waiting_layer_to_drop_what_it_holds() {
+            let session = blank();
+            call_off_layer(&session, API_D3D12);
+            assert!(!session.stop_requested(), "nothing waits in a Direct3D game before the hook");
+            call_off_layer(&session, API_VULKAN);
+            assert!(session.stop_requested());
+        }
+
+        #[test]
         fn bad_arguments_are_named() {
             assert!(parse_options(&args(&["--attach", "a.exe", "--root", "C:\\a"])).unwrap_err().contains("--out"));
             assert!(parse_options(&args(&["--root", "C:\\a", "--out", "r.pack"])).unwrap_err().contains("--attach"));
@@ -858,9 +1413,9 @@ mod helper {
             assert!(parse_options(&args(&["--attach", "a.exe", "--root", " ", "--out", "r.pack"]))
                 .unwrap_err()
                 .contains("--root"));
-            assert!(parse_options(&args(&["--attach", "a.exe", "--out", "r", "--api", "vulkan"]))
+            assert!(parse_options(&args(&["--attach", "a.exe", "--out", "r", "--api", "gl"]))
                 .unwrap_err()
-                .contains("vulkan"));
+                .contains("--api gl"));
             assert!(parse_options(&args(&["--attach", "a.exe", "--out", "r", "--limit-mb", "big"])).is_err());
             assert!(parse_options(&args(&["--attach", "a.exe", "--out", "r", "--wat"]))
                 .unwrap_err()
@@ -968,9 +1523,9 @@ mod helper {
             let name = exe.file_name().unwrap().to_string_lossy().to_string();
             let session = blank();
             let log = Log(None);
-            let stop = Stop { signal: None, session: &session, log: &log, seen: Cell::new(false) };
+            let stop = Stop::new(None, None, &session, &log);
             let own = root_forms(&exe.parent().unwrap().to_string_lossy());
-            match find_game(&log, &stop, &name, &own, None, Duration::ZERO) {
+            match find_game(&log, &stop, &Starter::Untold, &name, &own, None, Duration::ZERO) {
                 Found::Game(pid, process) => {
                     unsafe { CloseHandle(process) };
                     assert_eq!(pid, std::process::id());
@@ -978,7 +1533,8 @@ mod helper {
                 _ => panic!("this test runs from inside its own folder"),
             }
             let elsewhere = root_forms(&std::env::temp_dir().join("peebify-rec-elsewhere").to_string_lossy());
-            assert!(matches!(find_game(&log, &stop, &name, &elsewhere, None, Duration::ZERO), Found::Missing));
+            let missing = find_game(&log, &stop, &Starter::Untold, &name, &elsewhere, None, Duration::ZERO);
+            assert!(matches!(missing, Found::Missing));
         }
 
         #[test]
@@ -1029,6 +1585,86 @@ mod helper {
             assert!(!hook_again(false, STATUS_WAITING, Duration::from_secs(1)), "the hook could not be set at all");
             assert!(!hook_again(true, STATUS_FAILED, Duration::from_secs(20)), "the recorder ran and failed");
             assert!(!hook_again(true, STATUS_STOPPED, Duration::from_secs(20)));
+        }
+
+        #[test]
+        fn the_game_and_the_launcher_are_read_and_a_game_id_that_cant_name_a_section_is_refused() {
+            let raw = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+            let base = ["--attach", "a.exe", "--root", "C:\\a", "--out", "r.pack"];
+            let with = |extra: &[&str]| parse_options(&raw(&[&base[..], extra].concat()));
+            assert!(with(&[]).unwrap_err().contains("--game is required"));
+            let options = with(&["--game", "genshin-cn", "--launcher-pid", "4242"]).unwrap();
+            assert_eq!((options.game.as_str(), options.launcher_pid), ("genshin-cn", Some(4242)));
+            assert_eq!(with(&["--game", "bd2"]).unwrap().launcher_pid, None, "no launcher named");
+            assert!(with(&["--game", "a\\b"]).unwrap_err().contains("--game"));
+            assert!(with(&["--game", ""]).unwrap_err().contains("--game"));
+            assert!(with(&["--game", "bd2", "--launcher-pid", "me"]).unwrap_err().contains("--launcher-pid"));
+            assert!(with(&["--game", "bd2", "--launcher-pid", "0"]).unwrap_err().contains("--launcher-pid"));
+        }
+
+        #[test]
+        fn a_helper_still_waiting_for_its_game_ends_with_its_launcher_but_a_started_game_keeps_it() {
+            use std::process::{Command, Stdio};
+            let mut child = Command::new("cmd")
+                .args(["/C", "pause"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, child.id()) };
+            assert!(!handle.is_null());
+            let starter = Starter::Running(Launcher(handle));
+            let session = blank();
+            let log = Log(None);
+            let stop = Stop::new(None, None, &session, &log);
+            let nowhere = root_forms(&std::env::temp_dir().join("peebify-rec-nowhere").to_string_lossy());
+            let absent = "peebify-no-such-game.exe";
+            assert!(!starter.ended());
+            let waited = find_game(&log, &stop, &starter, absent, &nowhere, None, Duration::ZERO);
+            assert!(matches!(waited, Found::Missing), "a running launcher leaves the wait to its own limit");
+            child.kill().unwrap();
+            child.wait().unwrap();
+            assert!(starter.ended());
+            let started = Instant::now();
+            let waited = find_game(&log, &stop, &starter, absent, &nowhere, None, PROCESS_TIMEOUT);
+            assert!(matches!(waited, Found::Abandoned) && started.elapsed() < Duration::from_secs(5));
+            let exe = std::env::current_exe().unwrap();
+            let name = exe.file_name().unwrap().to_string_lossy().to_string();
+            let own = root_forms(&exe.parent().unwrap().to_string_lossy());
+            match find_game(&log, &stop, &starter, &name, &own, None, Duration::ZERO) {
+                Found::Game(_, process) => unsafe { CloseHandle(process) },
+                _ => panic!("a game that started is recorded even once its launcher has ended"),
+            };
+            session.status.store(STATUS_WAITING, Ordering::Relaxed);
+            assert_eq!(abandoned(&session, &log), EXIT_LAUNCHER_GONE);
+            assert_eq!(session.status.load(Ordering::Relaxed), STATUS_STOPPED);
+            assert!(session.stop_requested(), "a Vulkan layer waiting in some process drops what it holds");
+            assert!(matches!(Starter::of(Some(child.id())), Starter::Gone));
+            assert!(!Starter::Untold.ended(), "a helper not told its launcher waits to its own limit");
+        }
+
+        #[test]
+        fn a_launcher_id_taken_by_a_process_started_after_the_helper_is_not_its_launcher() {
+            assert!(started_first(Some(5), Some(9)));
+            assert!(started_first(Some(9), Some(9)));
+            assert!(!started_first(Some(10), Some(9)), "the launcher ended and its id went to a newer process");
+            assert!(started_first(None, Some(9)) && started_first(Some(10), None), "an unreadable time is trusted");
+            let mut later = std::process::Command::new("cmd").args(["/C", "exit"]).spawn().unwrap();
+            assert!(!matches!(Starter::of(Some(later.id())), Starter::Running(_)), "started after this process");
+            later.wait().unwrap();
+        }
+
+        #[test]
+        fn the_game_is_pointed_at_its_own_section_and_an_elevated_helper_refuses_a_lookup_it_did_not_make() {
+            use peebify_helpers::shaders::session::lookup_game;
+            let (log, pid) = (Log(None), std::process::id());
+            let lookup = point_process(&log, pid, "endfield-cn", false).unwrap();
+            assert_eq!(lookup_game(pid).as_deref(), Some("endfield-cn"));
+            let refused = point_process(&log, pid, "endfield", true).err();
+            assert!(refused.is_some_and(|error| error.contains("another program")));
+            assert_eq!(lookup_game(pid).as_deref(), Some("endfield-cn"), "the refused one changed nothing");
+            drop(lookup);
+            assert_eq!(lookup_game(pid), None, "it goes with the attempt");
         }
     }
 }

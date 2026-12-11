@@ -876,6 +876,8 @@ pub struct Options {
     pub ags: Option<Ags>,
     pub no_flush: bool,
     pub hung_ms: u64,
+    pub pso_seeds: Vec<PathBuf>,
+    pub pso_out: Option<PathBuf>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -903,6 +905,7 @@ pub fn options(mut args: impl Iterator<Item = String>, logical: usize) -> Result
     let mut eased = 0;
     let (mut ags_dll, mut ags_app, mut ags_engine) = (None, None, String::new());
     let (mut no_flush, mut hung_ms) = (false, HUNG_MS);
+    let (mut pso_seeds, mut pso_out) = (Vec::new(), None);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
         match arg.as_str() {
@@ -930,6 +933,8 @@ pub fn options(mut args: impl Iterator<Item = String>, logical: usize) -> Result
             "--ags-engine" => ags_engine = value()?,
             "--no-flush" => no_flush = true,
             "--hung-ms" => hung_ms = value()?.parse().map_err(|_| "bad --hung-ms")?,
+            "--pso-seed" => pso_seeds.push(PathBuf::from(value()?)),
+            "--pso-out" => pso_out = Some(PathBuf::from(value()?)),
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -954,6 +959,8 @@ pub fn options(mut args: impl Iterator<Item = String>, logical: usize) -> Result
         },
         no_flush,
         hung_ms: hung_ms.max(HUNG_MS),
+        pso_seeds,
+        pso_out,
     })
 }
 
@@ -1414,6 +1421,11 @@ mod tests {
         assert_eq!((ordered.order, ordered.eased), (Some(PathBuf::from("o.bin")), 2));
         assert_eq!(plain.eased, 0, "every worker takes items unless the run is eased");
         assert!(parse(&[&base[..], &["--no-flush", "--threads", "4"]].concat(), 8).unwrap().no_flush);
+        assert_eq!((plain.pso_seeds.len(), plain.pso_out), (0, None), "no pipeline cache file unless asked");
+        let files = ["--pso-seed", "a.bin", "--pso-seed", "b.pso", "--pso-out", "c.pso"];
+        let vulkan = parse(&[&base[..], &files].concat(), 8).unwrap();
+        assert_eq!(vulkan.pso_seeds, vec![PathBuf::from("a.bin"), PathBuf::from("b.pso")]);
+        assert_eq!(vulkan.pso_out, Some(PathBuf::from("c.pso")));
     }
 
     #[test]

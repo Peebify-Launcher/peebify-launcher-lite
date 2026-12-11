@@ -15,8 +15,8 @@ use winreg::{RegKey, RegValue};
 use crate::backend::downloads::engine::JobKind;
 use crate::backend::downloads::install::{merge_parts, Preview};
 use crate::backend::downloads::manifest::{
-    Base, Before, Chunk, Cx, Delta, Entry, Hash, Leftovers, Manifest, Patch, Policy, Publisher, Source, Store,
-    MAX_CHUNK_BYTES,
+    Base, Before, Chunk, Cx, Delta, Entry, Hash, Leftovers, Manifest, OfficialLauncher, Patch, Policy, Publisher,
+    Source, Store, MAX_CHUNK_BYTES,
 };
 use crate::backend::downloads::validator::{self, Record, Triage};
 use crate::backend::downloads::{engine, extract};
@@ -24,7 +24,7 @@ use crate::backend::library::game_profiles;
 use crate::backend::library::launch::local_game_version_at;
 use crate::backend::system::fs_util::safe_join;
 use crate::backend::system::host::{self, App};
-use crate::backend::system::{http, remote_config};
+use crate::backend::system::http;
 
 const BUILD_URL: &str = "https://sg-public-api.hoyoverse.com/downloader/sophon_chunk/api/getBuild";
 const HYP_API_URL: &str = "https://sg-hyp-api.hoyoverse.com/hyp/hyp-connect/api";
@@ -671,6 +671,11 @@ impl Publisher for Sophon {
         set_display(profile, size, windowed)
     }
 
+    // Names HoYoPlay, which updates the games it knows wherever they are while it runs, even from the tray.
+    fn official_launcher(&self) -> Option<OfficialLauncher> {
+        Some(OfficialLauncher { name: "HoYoPlay", process: "HYP.exe", beside_game: false })
+    }
+
     // Names the DirectX setup folder some installs ship, which the games' integrity checks flag as tampering.
     fn leftovers<'a>(&'a self, _cx: &'a Cx<'a>, _manifest: &'a Manifest, _before: &'a Before) -> BoxFuture<'a, Leftovers> {
         Box::pin(async { Leftovers { dirs: vec![DX_SETUP.into()], ..Leftovers::default() } })
@@ -689,7 +694,7 @@ fn manifest_of(version: String, categories: &[&Category], assets: Vec<Vec<Asset>
         let store = Arc::new(Store {
             prefix: category.chunk_prefix.as_str().into(),
             compressed: category.chunk_compressed,
-            local: None,
+            local: Vec::new(),
         });
         if let Some(origin) = engine::url_origin(&category.chunk_prefix).filter(|o| !manifest.mirrors.contains(o)) {
             manifest.mirrors.push(origin);
@@ -1041,12 +1046,11 @@ fn note_pre_download(body: &Value, biz: &str, game_id: Option<&str>) {
     log::info!("{message}");
 }
 
-// Returns a HoYoPlay setting of the profile's region: an override or the region's own value, then the global default.
+// Returns a HoYoPlay setting of the profile's region: the region's own value, then the global default.
 fn hoyoplay(profile: &Value, key: &str, fallback: &str) -> Option<String> {
     let family = game_profiles::profile_str(profile, "overrideFamily");
     let global = family.is_empty() || family == HOYOPLAY;
-    game_profiles::endpoint(profile, key)
-        .or_else(|| global.then(|| remote_config::text(HOYOPLAY, key).unwrap_or_else(|| fallback.to_string())))
+    game_profiles::endpoint(profile, key).or_else(|| global.then(|| fallback.to_string()))
 }
 
 // Returns a HoYoPlay setting the profile's region needs, or an error naming the one not known yet.
@@ -1094,7 +1098,7 @@ async fn fetch_branches(profile: &Value, allow_cached: bool) -> Result<Value, St
     Ok(body)
 }
 
-// Returns the profile's HoYoPlay biz and game id, taking the server's overrides first.
+// Returns the profile's HoYoPlay biz and game id.
 fn biz_of(profile: &Value) -> Result<(String, Option<String>), String> {
     let biz = game_profiles::endpoint(profile, "hoyoBiz").ok_or("no hoyoBiz for sophon profile")?;
     Ok((biz, game_profiles::endpoint(profile, "hoyoGameId")))
@@ -1143,8 +1147,9 @@ pub async fn cached_branch_auth_for_profile(profile: &Value) -> Result<BranchAut
 }
 
 // Adds the branch, package id, password and optional tag to an endpoint URL.
-fn build_query(endpoint: &str, auth: &BranchAuth, tag: Option<&str>) -> String {
-    let mut url = url::Url::parse(endpoint).expect("Sophon endpoints are valid URLs");
+fn build_query(endpoint: &str, auth: &BranchAuth, tag: Option<&str>) -> Result<String, String> {
+    let mut url =
+        url::Url::parse(endpoint).map_err(|e| format!("sophon: the build address {endpoint} is not valid: {e}"))?;
     {
         let mut query = url.query_pairs_mut();
         query.append_pair("branch", &auth.branch);
@@ -1154,7 +1159,7 @@ fn build_query(endpoint: &str, auth: &BranchAuth, tag: Option<&str>) -> String {
             query.append_pair("tag", tag);
         }
     }
-    url.to_string()
+    Ok(url.to_string())
 }
 
 // Fetches the current build of the branch.
@@ -1167,7 +1172,7 @@ async fn fetch_build_at(auth: &BranchAuth, tag: Option<&str>) -> Result<Build, S
     if auth.build_url.is_empty() {
         return Err("sophon: this region's build address is not known yet".into());
     }
-    let url = build_query(&auth.build_url, auth, tag);
+    let url = build_query(&auth.build_url, auth, tag)?;
     let body = http::with_retry(
         || http::get_json(&url),
         CONTROL_MAX_RETRIES,
@@ -1456,7 +1461,7 @@ async fn fetch_patch_build(auth: &BranchAuth) -> Result<PatchBuild, String> {
     if auth.patch_url.is_empty() {
         return Err("sophon: this region's patch address is not known yet".into());
     }
-    let url = build_query(&auth.patch_url, auth, None);
+    let url = build_query(&auth.patch_url, auth, None)?;
     let body = http::with_retry(|| post_json(&url), CONTROL_MAX_RETRIES, CONTROL_RETRY_BASE_MS, "sophon getPatchBuild").await?;
     parse_patch_build(&body)
 }
@@ -1947,15 +1952,15 @@ mod sophon_tests {
     fn builds_are_asked_for_by_tag_and_patches_by_branch() {
         let auth = auth_with(&["4.6.0"]);
         assert_eq!(
-            build_query(BUILD_URL, &auth, Some("4.6.0")),
+            build_query(BUILD_URL, &auth, Some("4.6.0")).unwrap(),
             "https://sg-public-api.hoyoverse.com/downloader/sophon_chunk/api/getBuild?branch=main&package_id=p1&password=w1&tag=4.6.0"
         );
         assert_eq!(
-            build_query(BUILD_URL, &auth, None),
+            build_query(BUILD_URL, &auth, None).unwrap(),
             "https://sg-public-api.hoyoverse.com/downloader/sophon_chunk/api/getBuild?branch=main&package_id=p1&password=w1"
         );
         assert_eq!(
-            build_query(PATCH_BUILD_URL, &auth, None),
+            build_query(PATCH_BUILD_URL, &auth, None).unwrap(),
             "https://sg-public-api.hoyoverse.com/downloader/sophon_chunk/api/getPatchBuild?branch=main&package_id=p1&password=w1"
         );
     }

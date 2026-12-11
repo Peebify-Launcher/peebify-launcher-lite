@@ -36,7 +36,7 @@ use crate::views::assets::{
     EASE_STANDARD, EXTERNAL_LINK, EYE_OFF, FOLDER_INPUT, FOLDER_SEARCH, GAMEPAD_2, GLOBE, GRIP_VERTICAL, HARD_DRIVE,
     HISTORY, HOVER_MS, IMAGES, KEY_HINT, LANGUAGES, LAYERS, LIFT_SCALE, LIST_CHECKS, LOG_OUT, MONITOR, PACKAGE, PLAY,
     PLUS, POWER, REFRESH_CW, ROCKET, ROTATE_CCW, SCROLL_TEXT, SETTLE_MS, SHIELD_CHECK, SHIFT_MS, SLIDERS_HORIZONTAL,
-    SWAP_MS, TERMINAL_SQUARE, TRASH_2, VOLUME_2, WRENCH, ZAP,
+    SWAP_MS, TERMINAL_SQUARE, TRASH_2, VOLUME_2, WRENCH, X, ZAP,
 };
 use crate::views::data::{
     base_of, game, is_managed, region, supports_quick_repair, GameId, Setting, SettingsCategory, GRAPHICS_APIS,
@@ -54,10 +54,9 @@ use crate::views::menus::{Hint, HintProps, Placement, Select, SelectProps};
 use crate::views::settings::{absolute, everyone, ExpanderProps, Groups, SettingsExpander};
 use crate::views::store::{
     self, move_to, restart_for_update, seen, set_active_game, set_graphics_api, set_preview, set_settings_cat,
-    set_settings_game, set_view, set_voice_pack, show_shaders_game, Changed, LauncherUpdateStore, Notice, NotifType,
-    Stores, View,
+    set_settings_game, set_view, set_voice_pack, show_shaders_game, Changed, LauncherUpdateStore, Stores, View,
 };
-use crate::views::text::{fmt_bytes, now_ms, t, tv, Arg};
+use crate::views::text::{fmt_bytes, t, tv, Arg};
 use crate::views::widgets::{
     activated, flow, glyph, ink_to, label, lit, plain_box, plain_text, plant_icon, plate, pressable, ActionButton,
     BoxProps, ButtonProps, CardProps, CrossfadeMedia, CrossfadeProps, GroupBox, GroupLabel, GroupProps, Icon, Ink,
@@ -420,12 +419,6 @@ fn named(name: &str) -> [(&'static str, Arg); 1] {
     [("game", Arg::Text(name.to_string()))]
 }
 
-// Pushes a notification and marks the notification list as changed.
-fn notify(stores: &mut Stores, notice: Notice) {
-    stores.notifications.push(notice, now_ms());
-    stores.changed.insert(Changed::NOTIFICATIONS);
-}
-
 // Marks the games as changed so the page redraws with a fresh answer.
 fn heard(cx: &mut Cx<'_>) {
     cx.stores.changed.insert(Changed::GAMES);
@@ -457,6 +450,7 @@ fn config_value(id: GameId, config: &GameConfig) -> Value {
     values.insert(key("autoUpdateSchedule"), json!(config.prefs.auto_update_schedule.as_str()));
     values.insert(key("launchArgs"), json!(config.launch_args));
     values.insert(key("customLauncher"), json!(config.custom_launcher));
+    values.insert(key("customLauncherArgs"), json!(config.custom_launcher_args));
     values.insert(key("launchViaSteam"), json!(config.launch_via_steam));
     values.insert(key("launchEnv"), json!(config.launch_env));
     values.insert(key("beforeLaunch"), json!(config.before_launch));
@@ -465,6 +459,7 @@ fn config_value(id: GameId, config: &GameConfig) -> Value {
     values.insert(key("resolution"), json!(config.resolution));
     values.insert(key("borderless"), json!(config.borderless));
     values.insert(key("serverRegion"), json!(config.server_region));
+    values.insert(key("overlay"), json!(config.overlay));
     json!({ "success": true, "values": values })
 }
 
@@ -1322,7 +1317,7 @@ fn apply_voice(cx: &mut Cx<'_>, id: GameId) {
         .map_or_else(|| voice.as_str().to_string(), |o| o.label());
     let queued = Box::new(move |cx: &mut Cx<'_>, _: &mut Screens| {
         let title = tv("maintenance.voicePack.applyingTitle", &[("language", Arg::Text(language))]);
-        notify(cx.stores, Notice::new(NotifType::Progress, title, t("maintenance.voicePack.applyingText")));
+        store::job_working(cx.stores, id, title, t("maintenance.voicePack.applyingText"));
     });
     download_enqueue(cx, id, Some(queued));
 }
@@ -1538,6 +1533,7 @@ pub(super) struct TextRow {
     saved: String,
     focused: bool,
     worded: String,
+    wide: bool,
 }
 
 impl TextRow {
@@ -1552,7 +1548,13 @@ impl TextRow {
     ) -> TextRow {
         let row = CardRow::plant(cx, parent);
         let (frame, loaded, saved, focused, worded) = (None, None, String::new(), false, String::new());
-        TextRow { row, key, placeholder, read, write, frame, loaded, saved, focused, worded }
+        TextRow { row, key, placeholder, read, write, frame, loaded, saved, focused, worded, wide: false }
+    }
+
+    // Lets the box take the card's spare width instead of its fixed one.
+    pub(super) fn widen(mut self) -> TextRow {
+        self.wide = true;
+        self
     }
 
     // Shows the card and its box, loading the game's saved text when the game changes, or removes them.
@@ -1571,11 +1573,17 @@ impl TextRow {
         let (Some(control), Some(scene)) = (control, cx.scene()) else {
             return;
         };
-        let placeholder = t(self.placeholder);
+        let (placeholder, wide) = (t(self.placeholder), self.wide);
         let (frame, input) = *self.frame.get_or_insert_with(|| {
             let frame = scene.add(control, Content::Box(args_frame(TEXT_INPUT, false)));
             let padding = Edges { top: 9.0, right: 13.0, bottom: 9.0, left: 13.0 };
-            scene.set_style(frame, Style { size: (Dim::Px(ARGS_WIDTH), Dim::Auto), padding, shrink: 0.0, ..flow() });
+            let (width, grow) = if wide { (Dim::Auto, 1.0) } else { (Dim::Px(ARGS_WIDTH), 0.0) };
+            let min = (Dim::Px(ARGS_WIDTH), Dim::Auto);
+            scene.set_style(frame, Style { size: (width, Dim::Auto), min, padding, shrink: 0.0, grow, ..flow() });
+            if wide {
+                let spread = Style { align: Align::Center, grow: 1.0, shrink: 0.0, ..flow() };
+                scene.set_style(control, spread);
+            }
             let input = scene.add(frame, Content::Field(args_look(placeholder.clone())));
             let size = (Dim::Auto, Dim::Px(18.75));
             scene.set_style(input, Style { grow: 1.0, min: (Dim::Px(0.0), Dim::Auto), size, ..flow() });
@@ -1660,7 +1668,7 @@ pub struct LaunchOptions {
     server: CardRow,
     steam: CardRow,
     args: TextRow,
-    launcher: CardRow,
+    program: Program,
     advanced: Advanced,
     uninstall: CardRow,
 }
@@ -1750,11 +1758,11 @@ impl LaunchOptions {
         let (read, write): (fn(&GameConfig) -> String, fn(&mut GameConfig, String)) =
             (|config| config.launch_args.clone(), |config, text| config.launch_args = text);
         let args = TextRow::plant(cx, body, "launchArgs", "maintenance.launchArgs.placeholder", read, write);
-        let launcher = CardRow::plant(cx, body);
+        let program = Program::plant(cx, body);
         let advanced = Advanced::plant(cx, body);
         let danger = SettingsGroup::plant(cx, parent, GroupProps::default());
         let uninstall = CardRow::plant(cx, danger.body.node);
-        LaunchOptions { launch, danger, directx, quality, server, steam, args, launcher, advanced, uninstall }
+        LaunchOptions { launch, danger, directx, quality, server, steam, args, program, advanced, uninstall }
     }
 
     // Refreshes the DirectX, quality, server, Steam, arguments and custom launcher cards for the game.
@@ -1861,24 +1869,7 @@ impl LaunchOptions {
             ..CardProps::default()
         };
         self.args.dress(cx, Some(args), custom, id);
-        let chosen = [("path", Arg::Text(facts.custom_launcher.clone()))];
-        let description = if custom {
-            tv("maintenance.customLauncher.chosen", &chosen)
-        } else {
-            t("maintenance.customLauncher.description")
-        };
-        let pick = if custom { "maintenance.customLauncher.change" } else { "maintenance.customLauncher.choose" };
-        let launcher = CardProps {
-            title: t("maintenance.customLauncher.title"),
-            description: Some(description),
-            icon: icon(ROCKET),
-            ..CardProps::default()
-        };
-        let controls = vec![
-            Control::Button { id: "choose", props: button(t(pick), false), tip: None },
-            Control::Button { id: "clear", props: button(t("maintenance.customLauncher.clear"), !custom), tip: None },
-        ];
-        self.launcher.set(cx, Some((launcher, controls)));
+        self.program.update(cx, id, &facts.custom_launcher);
         self.advanced.update(cx, id, custom);
         self.update_danger(cx, facts);
     }
@@ -1915,10 +1906,10 @@ impl LaunchOptions {
     // Carries out a used control, such as saving DirectX, quality, Steam, a launcher or uninstalling.
     pub fn event(&mut self, cx: &mut Cx<'_>, event: &Event, facts: &Facts) -> bool {
         let id = facts.actions.id;
-        if self.args.event(cx, event, id) || self.advanced.event(cx, event, id) {
+        if self.args.event(cx, event, id) || self.program.event(cx, event, id) || self.advanced.event(cx, event, id) {
             return true;
         }
-        let rows = [&mut self.directx, &mut self.quality, &mut self.server, &mut self.steam, &mut self.launcher];
+        let rows = [&mut self.directx, &mut self.quality, &mut self.server, &mut self.steam];
         let picked = rows.into_iter().chain([&mut self.uninstall]).find_map(|row| row.event(cx, event));
         let Some(picked) = picked else {
             return false;
@@ -1951,13 +1942,6 @@ impl LaunchOptions {
                 let key = format!("games.{}.launchViaSteam", id.as_str());
                 set_config_value(cx, &key, json!(on), move |cx, _, _| load_quality(cx, id, true));
             }
-            Picked::Pressed(which @ ("choose" | "clear")) => {
-                set_custom_launcher(cx, id, which == "choose", move |cx, _, path| {
-                    if let Some(path) = path {
-                        remember_config(cx, id, |config| config.custom_launcher = path.clone());
-                    }
-                });
-            }
             Picked::Pressed("uninstall") => facts.actions.confirm_uninstall(cx),
             _ => return false,
         }
@@ -1966,18 +1950,147 @@ impl LaunchOptions {
 
     // Removes every card row and both groups.
     pub fn remove(self, cx: &mut Cx<'_>) {
-        for row in [self.directx, self.quality, self.server, self.steam, self.args.row, self.launcher, self.uninstall] {
+        for row in [self.directx, self.quality, self.server, self.steam, self.args.row, self.uninstall] {
             row.remove(cx);
         }
+        self.program.remove(cx);
         self.advanced.remove(cx);
         self.launch.remove(cx);
         self.danger.remove(cx);
     }
 }
 
+// ------------ Another Program ------------
+// The card that hands the start to another program: Choose… alone until one is picked, then the program's name and
+// folder under the title and a nested row for the arguments it is started with, such as a switch that skips its window.
+
+struct Program {
+    row: CardRow,
+    chip: Option<(Hint, NodeId, NodeId)>,
+    args: TextRow,
+}
+
+impl Program {
+    // Builds the program card and the empty arguments row under it.
+    fn plant(cx: &mut Cx<'_>, parent: NodeId) -> Program {
+        let row = CardRow::plant(cx, parent);
+        let (read, write): (fn(&GameConfig) -> String, fn(&mut GameConfig, String)) =
+            (|config| config.custom_launcher_args.clone(), |config, text| config.custom_launcher_args = text);
+        let placeholder = "maintenance.customLauncher.argsPlaceholder";
+        let args = TextRow::plant(cx, parent, "customLauncherArgs", placeholder, read, write).widen();
+        Program { row, chip: None, args }
+    }
+
+    // Refreshes the card for the chosen program, or shows the bare card with Choose… when there is none.
+    fn update(&mut self, cx: &mut Cx<'_>, id: GameId, path: &str) {
+        let chosen = !path.is_empty();
+        let card = CardProps {
+            title: t("maintenance.customLauncher.title"),
+            description: (!chosen).then(|| t("maintenance.customLauncher.description")),
+            icon: icon(ROCKET),
+            ..CardProps::default()
+        };
+        let pick = if chosen { "maintenance.customLauncher.change" } else { "maintenance.customLauncher.choose" };
+        let mut controls = vec![Control::Button { id: "choose", props: button(t(pick), false), tip: None }];
+        if chosen {
+            let clear = t("maintenance.customLauncher.clear");
+            let cross = Some(Icon { shape: X, size: 16.0, spin: false });
+            let props = ButtonProps { icon: cross, aria: Some(clear.clone()), ..ButtonProps::default() };
+            controls.push(Control::Button { id: "clear", props, tip: Some(clear) });
+        }
+        self.row.set(cx, Some((card, controls)));
+        self.show_chip(cx, chosen.then_some(path));
+        let args = chosen.then(|| CardProps {
+            title: t("maintenance.customLauncher.argsTitle"),
+            description: Some(t("maintenance.customLauncher.argsDescription")),
+            nested: true,
+            ..CardProps::default()
+        });
+        self.args.dress(cx, args, false, id);
+    }
+
+    // Shows the program's name and folder under the card's title, with the full path on hover, or takes them away.
+    fn show_chip(&mut self, cx: &mut Cx<'_>, path: Option<&str>) {
+        let detail = self.row.card.as_ref().map(|card| card.detail);
+        let (Some(path), Some(detail)) = (path, detail) else {
+            if let Some((hint, _, _)) = self.chip.take() {
+                hint.remove(cx);
+            }
+            return;
+        };
+        let room = PATH_MEASURE * measure_of(cx);
+        let tip = HintProps { tip: Some(path.to_string()), placement: Placement::Bottom, wrap: None };
+        let (name, folder) = match self.chip.as_mut() {
+            Some((hint, name, folder)) => {
+                hint.set(cx, tip);
+                (*name, *folder)
+            }
+            None => {
+                let hint = Hint::plant(cx, detail, tip);
+                let Some(scene) = cx.scene() else {
+                    return;
+                };
+                let margin = Edges { top: Dim::Px(6.0), ..Edges::all(Dim::Px(0.0)) };
+                let shrinks = (Dim::Px(0.0), Dim::Auto);
+                scene.set_style(hint.node, Style { margin, align_self: Some(Align::Start), min: shrinks, ..flow() });
+                let look = plate(white(0.05), Some((white(0.1), false)), RADIUS_TILE);
+                let chip = scene.add(hint.node, Content::Box(look));
+                let padding = Edges { top: 5.0, right: 10.0, bottom: 5.0, left: 10.0 };
+                scene.set_style(chip, Style { align: Align::Center, gap: (8.0, 0.0), padding, min: shrinks, ..flow() });
+                plant_icon(scene, chip, Icon { shape: APP_WINDOW, size: 14.0, spin: false }, white(0.6));
+                let name = scene.add(chip, plain_text());
+                scene.set_style(name, Style { shrink: 0.0, ..flow() });
+                let folder = scene.add(chip, plain_text());
+                for text in [name, folder] {
+                    scene.set_input(text, Input { hit: Hit::None, ..Input::default() });
+                }
+                self.chip = Some((hint, name, folder));
+                (name, folder)
+            }
+        };
+        let file = std::path::Path::new(path);
+        let file_name = file.file_name().map_or_else(|| path.to_string(), |name| name.to_string_lossy().into_owned());
+        let parent = file.parent().map(|parent| parent.display().to_string()).unwrap_or_default();
+        if let Some(scene) = cx.scene() {
+            scene.set_content(name, Content::Text(label(&file_name, super::sans(12.5, 500), white(0.9))));
+            let mut look = label(&parent, super::tailwind_mono(11.5, 400), white(0.45));
+            look.trim = Trim::Ellipsis;
+            scene.set_content(folder, Content::Text(look));
+            let (max, min) = ((Dim::Px(room), Dim::Auto), (Dim::Px(0.0), Dim::Auto));
+            scene.set_style(folder, Style { max, min, ..flow() });
+        }
+    }
+
+    // Saves the arguments or carries out Choose… and Clear, telling whether it took the event.
+    fn event(&mut self, cx: &mut Cx<'_>, event: &Event, id: GameId) -> bool {
+        if let Some((hint, _, _)) = self.chip.as_mut() {
+            hint.event(cx, event);
+        }
+        if self.args.event(cx, event, id) {
+            return true;
+        }
+        let Some(Picked::Pressed(which @ ("choose" | "clear"))) = self.row.event(cx, event) else {
+            return false;
+        };
+        set_custom_launcher(cx, id, which == "choose", move |cx, _, path| {
+            if let Some(path) = path {
+                remember_config(cx, id, |config| config.custom_launcher = path.clone());
+            }
+        });
+        true
+    }
+
+    // Removes the card, its chip and the arguments row.
+    fn remove(mut self, cx: &mut Cx<'_>) {
+        self.show_chip(cx, None);
+        self.row.remove(cx);
+        self.args.row.remove(cx);
+    }
+}
+
 // ------------ Advanced Launch Options ------------
 // The folded Advanced row under Launch options: environment values, commands before the start and after the exit,
-// a higher priority, and for Unity games a window size and a borderless window.
+// a higher priority, the in-game overlay, and for Unity games a window size and a borderless window.
 
 pub struct Advanced {
     expander: SettingsExpander,
@@ -1985,6 +2098,7 @@ pub struct Advanced {
     before: TextRow,
     after: TextRow,
     priority: CardRow,
+    overlay: CardRow,
     size: TextRow,
     borderless: CardRow,
 }
@@ -2043,6 +2157,7 @@ impl Advanced {
             |config, value| config.after_exit = value,
         );
         let priority = CardRow::plant(cx, body);
+        let overlay = CardRow::plant(cx, body);
         let size = TextRow::plant(
             cx,
             body,
@@ -2052,7 +2167,7 @@ impl Advanced {
             |config, value| config.resolution = value,
         );
         let borderless = CardRow::plant(cx, body);
-        Advanced { expander, env, before, after, priority, size, borderless }
+        Advanced { expander, env, before, after, priority, overlay, size, borderless }
     }
 
     // Refreshes the cards for the game, showing the window rows only for a Unity game.
@@ -2073,6 +2188,10 @@ impl Advanced {
         let priority = card(title, description, CHEVRONS_UP, false);
         let toggle = switch(config.high_priority, ready, "maintenance.advanced.priority.title");
         self.priority.set(cx, Some((priority, vec![Control::Toggle { id: "priority", props: toggle }])));
+        let (title, description) = ("maintenance.advanced.overlay.title", "maintenance.advanced.overlay.description");
+        let overlay = card(title, description, LAYERS, false);
+        let toggle = switch(config.overlay, ready, title);
+        self.overlay.set(cx, Some((overlay, vec![Control::Toggle { id: "overlay", props: toggle }])));
         let window = |title: &str, description: &str, shape| {
             let description = if custom { "maintenance.customLauncherOverrides" } else { description };
             card(title, description, shape, custom)
@@ -2101,14 +2220,17 @@ impl Advanced {
         {
             return true;
         }
-        let picked = [&mut self.priority, &mut self.borderless].into_iter().find_map(|row| row.event(cx, event));
+        let toggles = [&mut self.priority, &mut self.overlay, &mut self.borderless];
+        let picked = toggles.into_iter().find_map(|row| row.event(cx, event));
         let (key, on) = match picked {
             Some(Picked::Toggled("priority", on)) => ("highPriority", on),
+            Some(Picked::Toggled("overlay", on)) => ("overlay", on),
             Some(Picked::Toggled("borderless", on)) => ("borderless", on),
             _ => return false,
         };
         remember_config(cx, id, |config| match key {
             "highPriority" => config.high_priority = on,
+            "overlay" => config.overlay = on,
             _ => config.borderless = on,
         });
         set_config_value(cx, &format!("games.{}.{key}", id.as_str()), json!(on), |_, _, _| {});
@@ -2117,7 +2239,8 @@ impl Advanced {
 
     // Removes every card and the expander.
     pub fn remove(self, cx: &mut Cx<'_>) {
-        for row in [self.env.row, self.before.row, self.after.row, self.priority, self.size.row, self.borderless] {
+        let rows = [self.env.row, self.before.row, self.after.row, self.priority, self.overlay, self.size.row];
+        for row in rows.into_iter().chain([self.borderless]) {
             row.remove(cx);
         }
         self.expander.remove(cx);
@@ -4780,6 +4903,7 @@ mod tests {
             prefs: prefs(true, false, UpdateSchedule::Weekly),
             launch_args: "-dx11".into(),
             custom_launcher: "C:/Tools/start.exe".into(),
+            custom_launcher_args: "--direct-launch".into(),
             launch_via_steam: false,
             before_launch: "echo %game_exe%".into(),
             resolution: "1920x1080".into(),

@@ -11,6 +11,8 @@ mod d3d12;
 #[cfg(windows)]
 mod supervise;
 #[cfg(windows)]
+mod vulkan;
+#[cfg(windows)]
 mod warm;
 
 // Runs the shader warm compiler on the NT heap and exits with its result code.

@@ -14,7 +14,9 @@ use peebify_helpers::common::wide;
 use peebify_helpers::shaders::d3d12::{state, Subobject};
 use peebify_helpers::shaders::helper_log::{DLL_LOG_MARK, DLL_LOG_NAME};
 use peebify_helpers::shaders::pack::{self, Key, Record};
-use peebify_helpers::shaders::session::{Session, SessionView, STATUS_FAILED, STATUS_RECORDING, STATUS_STOPPED};
+use peebify_helpers::shaders::session::{
+    lookup_name, section_name, LookupView, Session, SessionView, STATUS_FAILED, STATUS_RECORDING, STATUS_STOPPED,
+};
 use windows::core::{w, Interface, GUID, PCSTR, PCWSTR};
 use windows::Win32::Graphics::Direct3D::Dxc::{
     IDxcBlob, IDxcCompiler3, IDxcIncludeHandler, IDxcResult, CLSID_DxcCompiler, DxcBuffer, DXC_CP_UTF8,
@@ -24,6 +26,8 @@ use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+const PROBE_GAME: &str = "probe12";
 
 // Compiles HLSL with the old compiler and returns the bytecode, panicking with its errors.
 fn compile(source: &str, entry: &str, target: &str) -> Vec<u8> {
@@ -91,6 +95,14 @@ fn stop_recording(session: &Session, out: &str) -> (u32, u64) {
     let kept = recorded_now(session, out);
     println!("stop sent: the recorder stopped after {} ms with {} entries recorded", asked.elapsed().as_millis(), kept.0);
     kept
+}
+
+// Makes the probe's own recorder section and points this process at it for as long as the probe runs.
+fn probe_session() -> SessionView {
+    let lookup = LookupView::create_for_user_named(&lookup_name(std::process::id())).unwrap();
+    assert!(lookup.shared().point_at(PROBE_GAME));
+    std::mem::forget(lookup);
+    SessionView::create_for_user_named(&section_name(PROBE_GAME).unwrap()).unwrap()
 }
 
 // Publishes a session for this process, loads the recorder DLL and waits until it records.
@@ -286,7 +298,7 @@ fn burst(args: &[String]) {
     const PIXEL_SHADERS: usize = 16;
     let (threads, count) = (args[2].parse::<usize>().unwrap(), args[3].parse::<usize>().unwrap());
     let recorder = args.get(4).zip(args.get(5));
-    let view = recorder.map(|_| SessionView::create().unwrap());
+    let view = recorder.map(|_| probe_session());
     let device = make_device();
     if let (Some((dll, out)), Some(view)) = (recorder, &view) {
         let _ = std::fs::remove_file(out);
@@ -360,7 +372,7 @@ fn burst(args: &[String]) {
 fn library(args: &[String]) {
     let (dll, out) = (&args[2], &args[3]);
     let _ = std::fs::remove_file(out);
-    let view = SessionView::create().unwrap();
+    let view = probe_session();
     let device = make_device();
     let device2: ID3D12Device2 = device.cast().unwrap();
     let early = root_signature(&device);
@@ -478,7 +490,7 @@ fn wrap(device: &ID3D12Device2) -> ID3D12Device2 {
 fn wrapped(args: &[String]) {
     let (dll, out, count) = (&args[2], &args[3], args[4].parse::<usize>().unwrap());
     let _ = std::fs::remove_file(out);
-    let view = SessionView::create().unwrap();
+    let view = probe_session();
     let device2: ID3D12Device2 = make_device().cast().unwrap();
     let wrapper = wrap(&device2);
     assert_ne!(wrapper.as_raw(), device2.as_raw());
@@ -568,7 +580,7 @@ fn rays(args: &[String]) {
     let (dll, out, dxc) = (&args[2], &args[3], &args[4]);
     let dxil = dxil_library(dxc, RAYS);
     let _ = std::fs::remove_file(out);
-    let view = SessionView::create().unwrap();
+    let view = probe_session();
     let device = make_device();
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
     let size = core::mem::size_of_val(&options) as u32;
@@ -685,7 +697,7 @@ fn made_again<T: Interface>(what: &str, make: impl Fn() -> T) {
 fn reuse(args: &[String]) {
     let (dll, out) = (&args[2], &args[3]);
     let _ = std::fs::remove_file(out);
-    let view = SessionView::create().unwrap();
+    let view = probe_session();
     let session = view.shared();
     let device = make_device();
     let device2: ID3D12Device2 = device.cast().unwrap();
@@ -746,7 +758,7 @@ fn reuse(args: &[String]) {
 fn reuse_nvapi(args: &[String]) {
     let (dll, out, after) = (&args[2], &args[3], args.get(4).map(String::as_str) == Some("after"));
     let _ = std::fs::remove_file(out);
-    let view = SessionView::create().unwrap();
+    let view = probe_session();
     let load_nvapi = || unsafe { LoadLibraryW(w!("nvapi64.dll")) }.expect("nvapi64.dll (an NVIDIA driver)");
     let device = make_device();
     if !after {
@@ -835,7 +847,7 @@ fn main() {
     let stop_at = (args.get(4).map(String::as_str) == Some("stop")).then_some(count / 2);
     let mut kept = None;
 
-    let view = SessionView::create().unwrap();
+    let view = probe_session();
     let session = view.shared();
     let device = make_device();
     let device2: ID3D12Device2 = device.cast().unwrap();

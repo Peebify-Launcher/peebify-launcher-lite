@@ -29,22 +29,25 @@ const RESOURCES: &[(&str, &str)] = &[
 
 struct Helper {
     file: &'static str,
-    export: Option<&'static str>,
+    exports: &'static [&'static str],
     elevated: bool,
 }
 
 const HELPER_ARTIFACTS: &[Helper] = &[
-    Helper { file: "peebify-fps-helper.exe", export: None, elevated: true },
-    Helper { file: "peebify_helpers.dll", export: Some("WndProc"), elevated: false },
-    Helper { file: "peebify-mod-loader.exe", export: None, elevated: true },
-    Helper { file: "peebify-launch-shim.exe", export: None, elevated: true },
-    Helper { file: "peebify-overlay-helper.exe", export: None, elevated: false },
-    Helper { file: "peebify-gpu-tool.exe", export: None, elevated: true },
-    Helper { file: "peebify-shader-rec.exe", export: None, elevated: true },
-    Helper { file: "peebify_shader_recorder.dll", export: Some("RecorderProc"), elevated: false },
-    Helper { file: "peebify-shader-warm.exe", export: None, elevated: false },
-    Helper { file: "peebify-shader-warm-nt.exe", export: None, elevated: false },
+    Helper { file: "peebify-elevated.exe", exports: &[], elevated: true },
+    Helper { file: "peebify_helpers.dll", exports: &["WndProc"], elevated: false },
+    Helper { file: "peebify-overlay-helper.exe", exports: &[], elevated: false },
+    Helper { file: "peebify-shader-rec.exe", exports: &[], elevated: true },
+    Helper {
+        file: "peebify_shader_recorder.dll",
+        exports: &["RecorderProc", "vkNegotiateLoaderLayerInterfaceVersion"],
+        elevated: false,
+    },
+    Helper { file: "peebify-shader-warm.exe", exports: &[], elevated: false },
+    Helper { file: "peebify-shader-warm-nt.exe", exports: &[], elevated: false },
 ];
+
+const HASHED_DLLS: &[&str] = &["peebify_helpers.dll", "peebify_shader_recorder.dll"];
 
 const HELPER_BINS_BUILD: &[&str] = &["build", "--locked", "-p", "peebify-helpers", "--bins", "--release", "--features", "overlay-runtime"];
 const HELPER_STUB_BUILD: &[&str] =
@@ -283,7 +286,7 @@ impl Build {
             }
             assert_no_redist_imports(&from);
             self.assert_shippable(&from);
-            if let Some(symbol) = helper.export {
+            for symbol in helper.exports {
                 assert_exports(&from, symbol);
             }
         }
@@ -298,9 +301,10 @@ impl Build {
         }
     }
 
-    // Stops the build unless the launcher carries the hash of every elevated helper it ships with.
+    // Stops the build unless the launcher carries the hash of every elevated helper and every DLL those helpers load.
     fn assert_helper_digests(&self, launcher_exe: &Path, helper_dir: &Path) {
-        let listed: Vec<&Helper> = HELPER_ARTIFACTS.iter().filter(|h| h.elevated).collect();
+        let hashed = |h: &&Helper| h.elevated || HASHED_DLLS.contains(&h.file);
+        let listed: Vec<&Helper> = HELPER_ARTIFACTS.iter().filter(hashed).collect();
         let elevated: Vec<PathBuf> = listed.iter().map(|h| helper_dir.join(h.file)).filter(|f| f.exists()).collect();
         let problems = ship_guard::helper_digest_problems(launcher_exe, &elevated, listed.len());
         if !problems.is_empty() {

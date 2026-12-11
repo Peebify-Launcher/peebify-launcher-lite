@@ -200,7 +200,7 @@ mod chrome {
     use super::motion::{self, Curve, Spec};
     use super::widgets::focus_ring;
     use super::{
-        decode_rgba, logo_rgba, semibold_font, text, tx, warmed, Badge, Mood, Rail, Step, BG, DANGER, INK,
+        decode_rgba, logo_rgba, semibold_font, text, tx, warmed, Badge, Mood, Rail, Step, BG, DANGER,
         PANEL_PAD_BOTTOM, PANEL_PAD_TOP, PANEL_PAD_X, PANEL_TINT, RAIL_PAD_BOTTOM, RAIL_PAD_TOP, RAIL_PAD_X, RAIL_W,
         WALLPAPER_BLUR_JPG, WALLPAPER_JPG,
     };
@@ -642,35 +642,44 @@ mod chrome {
         out
     }
 
-    // Paints the logo badge: an animated check when done, or a red alert mark when failed.
+    // Paints the logo badge: a green check when done, an amber mark for warnings, or a red cross when failed.
     fn paint_badge(painter: &egui::Painter, center: egui::Pos2, badge: Badge) {
         let ctx = painter.ctx().clone();
         let id = egui::Id::unique("peebify-badge");
         let ring = Color32::from_rgb(14, 15, 24);
         let icon = |x: f32, y: f32, scale: f32| center + egui::vec2(x - 12.0, y - 12.0) * (10.0 / 24.0) * scale;
-
-        let (fade, scale, stroke) = badge_pop(&ctx, id.with("ok"), badge == Badge::Done, 360);
-        if fade > 0.001 {
-            let mut p = painter.clone();
-            p.multiply_opacity(fade);
-            p.circle_filled(center, 10.0 * scale, ring);
-            p.circle_filled(center, 8.0 * scale, Color32::WHITE);
-            let check = [icon(20.0, 6.0, scale), icon(9.0, 17.0, scale), icon(4.0, 12.0, scale)];
-            let drawn = partial_path(&check, stroke);
-            if drawn.len() > 1 {
-                p.add(egui::Shape::line(drawn, egui::Stroke::new(1.6 * scale, INK)));
+        let kinds = [
+            (Badge::Done, "ok", 360, Color32::from_rgb(0x6e, 0xe7, 0xb7), Color32::from_rgb(0x0b, 0x2a, 0x1f)),
+            (Badge::Warnings, "warn", 280, Color32::from_rgb(0xfc, 0xd3, 0x4d), Color32::from_rgb(0x2a, 0x20, 0x05)),
+            (Badge::Failed, "err", 200, Color32::from_rgb(0xf8, 0x71, 0x71), Color32::from_rgb(0x2a, 0x0d, 0x0d)),
+        ];
+        for (kind, key, delay, fill, ink) in kinds {
+            let (fade, scale, stroke) = badge_pop(&ctx, id.with(key), badge == kind, delay);
+            if fade <= 0.001 {
+                continue;
             }
-        }
-
-        let (fade, scale, _) = badge_pop(&ctx, id.with("err"), badge == Badge::Failed, 200);
-        if fade > 0.001 {
             let mut p = painter.clone();
             p.multiply_opacity(fade);
             p.circle_filled(center, 10.0 * scale, ring);
-            p.circle_filled(center, 8.0 * scale, DANGER);
-            let stroke = egui::Stroke::new(1.6 * scale, Color32::WHITE);
-            p.line_segment([icon(12.0, 5.5, scale), icon(12.0, 13.0, scale)], stroke);
-            p.circle_filled(icon(12.0, 18.5, scale), 0.95 * scale, Color32::WHITE);
+            p.circle_filled(center, 8.0 * scale, fill);
+            let pen = egui::Stroke::new(1.6 * scale, ink);
+            match kind {
+                Badge::Done => {
+                    let check = [icon(20.0, 6.0, scale), icon(9.0, 17.0, scale), icon(4.0, 12.0, scale)];
+                    let drawn = partial_path(&check, stroke);
+                    if drawn.len() > 1 {
+                        p.add(egui::Shape::line(drawn, pen));
+                    }
+                }
+                Badge::Warnings => {
+                    p.line_segment([icon(12.0, 6.5, scale), icon(12.0, 13.0, scale)], pen);
+                    p.circle_filled(icon(12.0, 17.5, scale), 0.95 * scale, ink);
+                }
+                _ => {
+                    p.line_segment([icon(17.0, 7.0, scale), icon(7.0, 17.0, scale)], pen);
+                    p.line_segment([icon(7.0, 7.0, scale), icon(17.0, 17.0, scale)], pen);
+                }
+            }
         }
     }
 
@@ -786,13 +795,13 @@ mod chrome {
 mod progress;
 
 // ------------ Shared Widgets ------------
-// Text, cards, checkboxes, the folder field, the buttons and the progress bar.
+// Text, cards, checkboxes, the folder field, the buttons, the percent figure and the progress bar.
 mod widgets {
     use eframe::egui::{self, Color32, CornerRadius, RichText};
 
     use super::chrome::{gradient, lerp_color, partial_path, with_alpha};
     use super::motion::{self, Curve, Spec};
-    use super::{semibold_font, text, tx, DANGER, DANGER_TEXT, INK, NOTICE};
+    use super::{mono_font, semibold_font, text, tx, DANGER, DANGER_TEXT, INK, NOTICE};
 
     // Lays out the given content from the bottom of the page upward, for the button row.
     pub fn footer(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
@@ -845,37 +854,20 @@ mod widgets {
         );
     }
 
-    // Draws a one pixel divider that fades out at both ends.
-    pub fn hairline(ui: &mut egui::Ui) {
-        let (rect, _) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
-        gradient(
-            ui.painter(),
-            rect,
-            false,
-            &[
-                (0.0, Color32::TRANSPARENT),
-                (0.12, tx(0.14)),
-                (0.88, tx(0.14)),
-                (1.0, Color32::TRANSPARENT),
-            ],
-        );
-    }
-
     // Adds a row with a colored dot and wrapping text beside it.
     pub fn bullet_row(ui: &mut egui::Ui, color: Color32, body: &str) {
         let width = ui.available_width();
         ui.horizontal_top(|row| {
-            let line = text::SM * 1.5;
-            let (dot, _) = row.allocate_exact_size(egui::vec2(5.0, line), egui::Sense::hover());
+            let line = text::MD * 1.5;
+            let (dot, _) = row.allocate_exact_size(egui::vec2(6.0, line), egui::Sense::hover());
             row.painter().circle_filled(
-                egui::pos2(dot.min.x + 2.5, dot.min.y + line / 2.0),
-                2.5,
+                egui::pos2(dot.min.x + 3.0, dot.min.y + line / 2.0),
+                3.0,
                 color,
             );
-            row.add_space(9.0);
-            row.allocate_ui(egui::vec2(width - 14.0, 0.0), |col| {
-                col.add(wrapped_label(body, text::SM, color, 1.5));
+            row.add_space(10.0);
+            row.allocate_ui(egui::vec2(width - 16.0, 0.0), |col| {
+                col.add(wrapped_label(body, text::MD, tx(0.72), 1.5));
             });
         });
     }
@@ -922,7 +914,8 @@ mod widgets {
                 .max_height(max_height)
                 .auto_shrink([false, true])
                 .show(card, |text| {
-                    text.add(wrapped_label(body, text::SM, tx(0.82), 1.55).selectable(true));
+                    let detail = RichText::new(body).font(mono_font(text::SM)).color(tx(0.60)).line_height(Some(17.0));
+                    text.add(egui::Label::new(detail).wrap().selectable(true));
                 });
         });
     }
@@ -954,7 +947,7 @@ mod widgets {
                 .id(id)
                 .frame(egui::Frame::NONE)
                 .text_color(tx(0.85))
-                .font(egui::FontId::new(text::MD, egui::FontFamily::Proportional))
+                .font(mono_font(12.0))
                 .align(egui::Align2::LEFT_CENTER)
                 .margin(egui::Margin::ZERO),
         )
@@ -1133,29 +1126,7 @@ mod widgets {
         }
     }
 
-    // Draws the white main button, or the outlined one while the page is disabled.
-    pub fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-        if !ui.is_enabled() {
-            return secondary_button(ui, label);
-        }
-        pill_button(
-            ui,
-            label,
-            Pill {
-                text: INK,
-                text_hover: INK,
-                fill: Color32::WHITE,
-                fill_hover: tx(0.88),
-                stroke: Color32::WHITE,
-                stroke_hover: Color32::WHITE,
-                pad: 20.0,
-                height: 38.0,
-                min_width: 0.0,
-            },
-        )
-    }
-
-    // Draws the outlined secondary button.
+    // Draws the outlined button every action but Uninstall uses.
     pub fn secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         pill_button(ui, label, secondary_pill(20.0, 38.0, 0.0))
     }
@@ -1213,6 +1184,42 @@ mod widgets {
             .clone()
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         response
+    }
+
+    // Adds a percent as a large figure with a smaller, dimmer percent sign.
+    pub fn percent_figure(ui: &mut egui::Ui, percent: f32) {
+        let mut job = egui::text::LayoutJob::default();
+        let format = |font_id: egui::FontId, color: Color32| egui::TextFormat {
+            font_id,
+            color,
+            valign: egui::Align::BOTTOM,
+            ..Default::default()
+        };
+        let figure = (percent.max(0.0).round() as i32).to_string();
+        job.append(&figure, 0.0, format(semibold_font(28.0), Color32::WHITE));
+        job.append("%", 0.0, format(egui::FontId::new(14.0, egui::FontFamily::Proportional), tx(0.55)));
+        ui.label(job);
+    }
+
+    // Adds content in the space left above a reserved strip, part way down by the given share.
+    pub fn float_block(ui: &mut egui::Ui, id: egui::Id, reserve: f32, share: f32, body: impl FnOnce(&mut egui::Ui)) {
+        let known = ui.ctx().data(|d| d.get_temp::<f32>(id));
+        let free = ui.available_height() - reserve - known.unwrap_or(0.0);
+        ui.add_space((free * share).max(0.0));
+        let height = ui
+            .scope(|g| {
+                if known.is_none() {
+                    g.multiply_opacity(0.0);
+                }
+                body(g);
+            })
+            .response
+            .rect
+            .height();
+        if known.is_none_or(|known| (known - height).abs() > 0.5) {
+            ui.ctx().data_mut(|d| d.insert_temp(id, height));
+            ui.ctx().request_repaint();
+        }
     }
 
     pub const BAR_STEADY: Spec = Spec::new(160, Curve::Linear);
@@ -1282,8 +1289,8 @@ pub use progress::{
     run_window, spawn_engine, warnings_card, Copied, Failure, Pacer,
 };
 pub use widgets::{
-    action_row, bullet_row, card, checkbox, danger_button, footer, hairline, link, meta_label, paragraph, primary_button,
-    progress_bar, secondary_button, small_button, sub_note, text_field, wrapped_label, Tone,
+    action_row, bullet_row, card, checkbox, danger_button, float_block, footer, link, meta_label, paragraph,
+    percent_figure, progress_bar, secondary_button, small_button, sub_note, text_field, Tone,
 };
 
 const APP_ICON_ID: u16 = 32512;
@@ -1301,6 +1308,9 @@ pub mod text {
 }
 
 pub const WINDOW: [f32; 2] = [820.0, 540.0];
+pub const PAGE_TITLE_GAP: f32 = 10.0;
+pub const PAGE_TITLE_SIZE: f32 = 28.0;
+pub const ACTIONS_RESERVE: f32 = 58.0;
 
 const RAIL_W: f32 = 312.0;
 const RAIL_PAD_X: f32 = 26.0;
@@ -1319,6 +1329,7 @@ const PANEL_TINT: Color32 = Color32::from_rgb(0x0e, 0x0f, 0x18);
 const INK: Color32 = Color32::from_rgb(0x12, 0x13, 0x1e);
 
 const SEMIBOLD: &str = "peebify-semibold";
+const MONO: &str = "peebify-mono";
 
 // Returns the text color at the given opacity.
 pub fn tx(alpha: f32) -> Color32 {
@@ -1373,6 +1384,7 @@ pub enum Badge {
     #[default]
     None,
     Done,
+    Warnings,
     Failed,
 }
 
@@ -1495,9 +1507,9 @@ fn load_icon() -> Option<egui::IconData> {
 }
 
 // ------------ Warm Start ------------
-// Reading the two fonts and decoding the wallpapers takes a noticeable moment, so a thread starts on it before the
+// Reading the fonts and decoding the wallpapers takes a noticeable moment, so a thread starts on it before the
 // window is created and the first frame takes the results. Anything it did not get is loaded the usual way.
-const FONT_FILES: [&str; 2] = ["segoeui.ttf", "seguisb.ttf"];
+const FONT_FILES: [&str; 3] = ["segoeui.ttf", "seguisb.ttf", "consola.ttf"];
 const FALLBACK_FONT: &str = "arial.ttf";
 const WALLS: [(&str, &[u8]); 2] = [("wall", WALLPAPER_JPG), ("wall-blur", WALLPAPER_BLUR_JPG)];
 
@@ -1550,7 +1562,7 @@ fn font_dir() -> std::path::PathBuf {
         .join("Fonts")
 }
 
-// Loads Segoe UI and its semibold, or Arial when Segoe is missing, into the egui font families.
+// Loads Segoe UI, its semibold and Consolas, or Arial when Segoe is missing, into the egui font families.
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let font_dir = font_dir();
@@ -1572,6 +1584,7 @@ fn install_fonts(ctx: &egui::Context) {
 
     let regular = load("peebify-ui", FONT_FILES[0]);
     let semibold = load(SEMIBOLD, FONT_FILES[1]);
+    let mono = load(MONO, FONT_FILES[2]);
     let fallback = !regular && load("peebify-fallback", FALLBACK_FONT);
 
     let mut chain = Vec::new();
@@ -1582,7 +1595,11 @@ fn install_fonts(ctx: &egui::Context) {
         chain.push("peebify-fallback".to_owned());
     }
     fonts.families.insert(egui::FontFamily::Proportional, chain.clone());
-    fonts.families.insert(egui::FontFamily::Monospace, chain.clone());
+    let mut mono_chain = chain.clone();
+    if mono {
+        mono_chain.insert(0, MONO.to_owned());
+    }
+    fonts.families.insert(egui::FontFamily::Monospace, mono_chain);
     if semibold {
         chain.insert(0, SEMIBOLD.to_owned());
     }
@@ -1606,6 +1623,11 @@ pub fn semibold_font(size: f32) -> egui::FontId {
     egui::FontId::new(size, egui::FontFamily::Name(SEMIBOLD.into()))
 }
 
+// Returns the monospace font used for paths and error details at the given size.
+pub fn mono_font(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Monospace)
+}
+
 // Adds a semibold page title after the given gap.
 pub fn page_title(ui: &mut egui::Ui, gap: f32, text: &str, size: f32) {
     ui.scope(|g| {
@@ -1616,7 +1638,7 @@ pub fn page_title(ui: &mut egui::Ui, gap: f32, text: &str, size: f32) {
 
 // Adds a small line of text in the given color.
 pub fn caption(ui: &mut egui::Ui, body: impl Into<String>, color: Color32) {
-    ui.label(RichText::new(body).size(text::XS).color(color));
+    ui.label(RichText::new(body).size(12.0).color(color));
 }
 
 // Installs the fonts and the dark Peebify theme for setup's widgets.

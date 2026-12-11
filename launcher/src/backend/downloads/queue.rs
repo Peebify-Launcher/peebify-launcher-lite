@@ -13,6 +13,7 @@ use tokio::sync::oneshot;
 
 use crate::backend::system::fs_util;
 use crate::backend::system::host::{self, App};
+use crate::views::text::{has, t, tv, Arg};
 
 type JobFuture = Pin<Box<dyn Future<Output = Value> + Send + 'static>>;
 
@@ -1194,6 +1195,7 @@ pub fn publish_in_order(
     let update = update.into();
     let live = live_job(app, &game_id);
     let was_paused = BOARD.lock().jobs.iter().any(|j| j.game_id == game_id && j.paused);
+    let was_ended = BOARD.lock().jobs.iter().any(|j| j.game_id == game_id && j.phase.is_terminal());
     let Some((job, snaps)) = BOARD
         .lock()
         .apply(&game_id, source, &update, &payload, &live)
@@ -1204,9 +1206,75 @@ pub fn publish_in_order(
     for snap in snaps {
         emit(app, snap);
     }
+    if job.phase.is_terminal() && !was_ended {
+        toast_job(app, &job);
+    }
+    if let Some(state) = app.try_backend() {
+        state.window.update_tray_tip();
+    }
     if job.paused != was_paused && !job.phase.is_terminal() {
         save_queue(app);
     }
+}
+
+const TOASTED_DONE: [&str; 5] = ["install", "update", "repair", "move", "uninstall"];
+
+// Shows a Windows toast for a job that finished or failed, worded as the notification center words it.
+fn toast_job(app: &App, job: &Job) {
+    use crate::backend::system::platform::{launch_link, notify, open_link, Toast};
+
+    let kind = if job.base.is_empty() { job.kind.as_str() } else { job.base.as_str() };
+    let done = job.phase == Phase::Done;
+    let wanted = if done { TOASTED_DONE.contains(&kind) } else { job.phase == Phase::Error && kind != "predownload" };
+    if !wanted {
+        return;
+    }
+    let (title, body) = job_words(job, kind, done);
+    let game = job.game_id.as_str();
+    let playable = done && matches!(kind, "install" | "update");
+    let page = if playable { "home" } else { "downloads" };
+    let mut toast = Toast::new(format!("job-{game}"), title, body).opens(open_link(page, Some(game)));
+    if playable {
+        toast = toast.button(t("home.startBar.buttons.launch"), launch_link(game));
+    }
+    notify(app, toast);
+}
+
+// Gives the title and text for a finished or failed job from the language files.
+fn job_words(job: &Job, kind: &str, done: bool) -> (String, String) {
+    use crate::backend::library::game_profiles::{display_name, profile};
+
+    let name = display_name(profile(&job.game_id));
+    let vars = [("game", Arg::Text(name.to_string())), ("kind", Arg::Text(kind.to_string()))];
+    let pick = |key: String, other: &str| tv(if has(&key) { &key } else { other }, &vars);
+    if done {
+        let text = job.message.clone().filter(|message| !message.is_empty());
+        let text = text.unwrap_or_else(|| pick(format!("app.jobDone.text.{kind}"), "app.jobDone.textOther"));
+        (pick(format!("app.jobDone.title.{kind}"), "app.jobDone.titleOther"), text)
+    } else {
+        let text = job.error.clone().filter(|error| !error.is_empty()).unwrap_or_else(|| t("common.genericError"));
+        (pick(format!("app.jobFailed.title.{kind}"), "app.jobFailed.titleOther"), text)
+    }
+}
+
+pub(crate) struct Headline {
+    pub game_id: String,
+    pub kind: String,
+    pub percent: f64,
+    pub paused: bool,
+}
+
+// Returns the job under way that the tray names: the first on the board that is neither waiting nor ended.
+pub(crate) fn headline() -> Option<Headline> {
+    let board = BOARD.lock();
+    let job = board.jobs.iter().find(|j| !j.phase.is_terminal() && j.phase != Phase::Queued && !j.parked)?;
+    let kind = if job.base.is_empty() { &job.kind } else { &job.base };
+    Some(Headline { game_id: job.game_id.clone(), kind: kind.clone(), percent: job.percent, paused: job.paused })
+}
+
+// Counts the jobs on the board that have not ended.
+pub(crate) fn jobs_left() -> usize {
+    BOARD.lock().jobs.iter().filter(|j| !j.phase.is_terminal()).count()
 }
 
 // Returns the event source a job type reports its progress on.

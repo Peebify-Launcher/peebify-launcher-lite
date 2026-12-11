@@ -21,7 +21,7 @@ use crate::backend::downloads::engine::{note_write, BeforeWrite, JobCore, JobKin
 use crate::backend::downloads::extract::Extracted;
 use crate::backend::downloads::install::{file_url, Preview};
 use crate::backend::downloads::validator::{update_game_config_file, FileCheck, Record, Triage};
-use crate::backend::games::{bd2, bluepoch, dna, gf2, hypergryph, kuro, nte, sophon, yostar};
+use crate::backend::games::{bd2, bluepoch, dna, gf2, hypergryph, kuro, nte, silverpalace, sophon, yostar};
 use crate::backend::library::game_profiles::InstallMode;
 use crate::backend::library::launch::local_game_version_at;
 use crate::backend::system::fs_util::{
@@ -112,7 +112,7 @@ pub(crate) struct Segment {
 pub(crate) struct Store {
     pub(in crate::backend) prefix: Box<str>,
     pub(in crate::backend) compressed: bool,
-    pub(in crate::backend) local: Option<PathBuf>,
+    pub(in crate::backend) local: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -655,6 +655,14 @@ fn staged_chunk(dir: &Path, name: &str) -> Option<PathBuf> {
     fits.then(|| dir.join(name))
 }
 
+// Returns the staged copy of a chunk from the first staging folder holding it, or the only folder's path for it.
+fn staged_in(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    match dirs {
+        [one] => staged_chunk(one, name),
+        many => many.iter().filter_map(|dir| staged_chunk(dir, name)).find(|path| path.is_file()),
+    }
+}
+
 // Checks a chunked file and returns the entry narrowed to the chunks that fail, or nothing when whole.
 pub(in crate::backend::downloads) fn scan_chunks(
     path: &Path,
@@ -831,7 +839,7 @@ fn build_chunk_jobs(files: &[Entry]) -> (Vec<Target>, Vec<ChunkJob>, Vec<peebify
                         size_hint: chunk.compressed_size,
                     });
                     jobs.push(ChunkJob {
-                        local: store.local.as_deref().and_then(|dir| staged_chunk(dir, &name)),
+                        local: staged_in(&store.local, &name),
                         name,
                         compressed: store.compressed,
                         md5: chunk.md5,
@@ -1177,6 +1185,12 @@ pub(in crate::backend) struct Policy {
     pub(in crate::backend) nested: bool,
 }
 
+pub(in crate::backend) struct OfficialLauncher {
+    pub(in crate::backend) name: &'static str,
+    pub(in crate::backend) process: &'static str,
+    pub(in crate::backend) beside_game: bool,
+}
+
 pub(in crate::backend) trait Publisher: Send + Sync {
     // Builds the manifest of what the game should hold for this job.
     fn manifest<'a>(&'a self, cx: &'a Cx<'a>) -> BoxFuture<'a, Result<Manifest, String>>;
@@ -1263,6 +1277,14 @@ pub(in crate::backend) trait Publisher: Send + Sync {
         Vec::new()
     }
 
+    // Readies the game's own files just before a launch, by default doing nothing.
+    fn before_launch(&self, _profile: &Value, _root: &Path) {}
+
+    // Names the publisher's own launcher, which may write the game's files while it runs, by default none.
+    fn official_launcher(&self) -> Option<OfficialLauncher> {
+        None
+    }
+
     // Forgets any pending work only this game tracks, by default nothing.
     fn forget_pending(&self, _app: &App, _profile_id: &str) {}
 
@@ -1294,6 +1316,7 @@ pub(in crate::backend) fn publisher(profile: &Value) -> Arc<dyn Publisher> {
         InstallMode::Netease => Arc::new(nte::Nte),
         InstallMode::Bd2 => Arc::new(bd2::Bd2::default()),
         InstallMode::Dna => Arc::new(dna::Dna),
+        InstallMode::SilverPalace => Arc::new(silverpalace::SilverPalace),
     }
 }
 
@@ -1351,6 +1374,7 @@ mod tests {
             "an install nothing recorded"
         );
         assert_eq!(policy(&|d| dna::Dna.policy(d)), (false, true, true, false));
+        assert_eq!(policy(&|d| silverpalace::SilverPalace.policy(d)), (false, true, true, false));
     }
 
     #[test]
@@ -1364,6 +1388,7 @@ mod tests {
         assert!(!hypergryph::Hypergryph.keeps_local_index());
         assert!(!bd2::Bd2::default().keeps_local_index());
         assert!(!dna::Dna.keeps_local_index());
+        assert!(!silverpalace::SilverPalace.keeps_local_index());
     }
 
     #[test]
@@ -1448,7 +1473,7 @@ mod tests {
                 chunk
             })
             .collect();
-        let store = Arc::new(Store { prefix: "https://cdn.example.com/chunks/".into(), compressed, local: None });
+        let store = Arc::new(Store { prefix: "https://cdn.example.com/chunks/".into(), compressed, local: Vec::new() });
         Entry {
             path: name.into(),
             size: offset,

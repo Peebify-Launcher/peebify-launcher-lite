@@ -1,8 +1,9 @@
 // ------------ Warm Supervision ------------
 // Runs the replay workers over the pack's items and watches them for stops, a removed device, hung workers, devices
-// that won't close and the memory budget, reporting progress twice a second and, on AMD, what the driver has saved.
+// that won't close and the memory budget, reporting progress twice a second and what the driver or the file has saved.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,6 +23,7 @@ use windows::Win32::System::Threading::{
 };
 
 use super::d3d12::{Ags, Commit};
+use super::vulkan::Context;
 use crate::warm::{emit, note, Backend};
 
 const MAX_D3D11_DEVICES: usize = 4;
@@ -35,6 +37,7 @@ const LEFT_CLOSING: &str = "a worker's device didn't close within 3 minutes, so 
 const GATE_STEP: Duration = Duration::from_millis(20);
 const MARK_STEP: Duration = Duration::from_millis(250);
 const MARKS_QUEUED: usize = 4;
+const SAVE_GAP: Duration = Duration::from_secs(30);
 const MB: u64 = 1024 * 1024;
 
 pub struct Signal(HANDLE);
@@ -72,8 +75,8 @@ unsafe impl Send for Signal {}
 unsafe impl Sync for Signal {}
 
 // Returns how many workers to run, at most four for Direct3D 11 and never more than the items.
-pub fn workers(direct3d12: bool, threads: usize, total: usize) -> usize {
-    let cap = if direct3d12 { threads } else { MAX_D3D11_DEVICES };
+pub fn workers(pipelines: bool, threads: usize, total: usize) -> usize {
+    let cap = if pipelines { threads } else { MAX_D3D11_DEVICES };
     threads.min(cap).min(total.max(1))
 }
 
@@ -109,7 +112,8 @@ pub struct Run {
     pub items: Vec<Record<'static>>,
     pub blobs: HashMap<Key, &'static [u8]>,
     pub adapter: IDXGIAdapter1,
-    pub direct3d12: bool,
+    pub pipelines: bool,
+    pub vulkan: Option<Arc<Context>>,
     pub workers: usize,
     pub eased: usize,
     pub memory_mb: u64,
@@ -396,7 +400,7 @@ fn worker(shared: Arc<Shared>, slot: Arc<Slot>) {
         return;
     }
     slot.watch(Watched::Device, shared.now(), &[]);
-    let mut backend = match Backend::new(run.direct3d12, &run.adapter, run.below_normal, run.ags) {
+    let mut backend = match Backend::new(run) {
         Ok(backend) => backend,
         Err(e) => {
             if shared.lose(slot.seat) && !shared.halted() {
@@ -438,7 +442,7 @@ fn worker(shared: Arc<Shared>, slot: Arc<Slot>) {
                     }
                 }
             }
-            let room = batch.len() < batch_len(run.direct3d12, index, run.isolate);
+            let room = batch.len() < batch_len(run.pipelines, index, run.isolate);
             if room && !shared.halted() && shared.work_left() {
                 slot.rest();
                 continue;
@@ -474,14 +478,20 @@ fn confirm(shared: &Shared, slot: &Slot, backend: &mut Backend, batch: &mut Batc
 }
 
 // ------------ Commit Marks ------------
-// On AMD's Direct3D 12 a thread of its own commits as items finish, since a commit may block in the driver.
-// Each commit is tagged with the first item not yet final and reported in order once confirmed.
-type Keeper = Arc<Mutex<Option<ID3D12Device>>>;
+// On AMD's Direct3D 12 a thread of its own commits as items finish, since a commit may block in the driver; a Vulkan
+// run saves Unity's cache file instead, at most every 30 seconds. Each mark names the first item not yet final.
+pub enum Keeper {
+    Commit(ID3D12Device),
+    Save(Arc<Context>, PathBuf),
+}
 
-// Commits the cache as items finish and reports each saved mark in order until the device is taken back.
-fn mark(shared: Arc<Shared>, keeper: Keeper) {
+type Kept = Arc<Mutex<Option<Keeper>>>;
+
+// Commits or saves the cache as items finish and reports each saved mark in order until the keeper is taken back.
+fn mark(shared: Arc<Shared>, keeper: Kept) {
     let every = mark_every(shared.total());
     let (mut queued, mut last_done, mut last_at) = (VecDeque::<(usize, Commit)>::new(), 0, 0);
+    let mut last_save = Instant::now();
     loop {
         std::thread::sleep(MARK_STEP);
         while queued.front().is_some_and(|(_, commit)| commit.saved(0)) {
@@ -489,31 +499,44 @@ fn mark(shared: Arc<Shared>, keeper: Keeper) {
                 emit(&format!(r#"{{"event":"written","at":{at}}}"#));
             }
         }
-        let device = keeper.lock().expect("lock");
-        let Some(device) = device.as_ref() else {
+        let kept = keeper.lock().expect("lock");
+        let Some(kept) = kept.as_ref() else {
             return;
         };
         let done = shared.done();
-        if shared.halted() || done < last_done + every || queued.len() >= MARKS_QUEUED {
+        let resting = matches!(kept, Keeper::Save(..)) && last_save.elapsed() < SAVE_GAP;
+        if shared.halted() || done < last_done + every || queued.len() >= MARKS_QUEUED || resting {
             continue;
         }
         let at = first_unfinished(&shared.states());
         if at <= last_at {
             continue;
         }
-        match Commit::start(device) {
-            Ok(commit) => queued.push_back((at, commit)),
-            Err(hr) => {
-                note(&format!("the graphics driver couldn't commit its cache ({hr:#010x}), so marking ends here"));
-                return;
-            }
+        match kept {
+            Keeper::Commit(device) => match Commit::start(device) {
+                Ok(commit) => queued.push_back((at, commit)),
+                Err(hr) => {
+                    note(&format!("the graphics driver couldn't commit its cache ({hr:#010x}), so marking ends here"));
+                    return;
+                }
+            },
+            Keeper::Save(context, path) => match context.save(path) {
+                Ok(()) => {
+                    emit(&format!(r#"{{"event":"written","at":{at}}}"#));
+                    last_save = Instant::now();
+                }
+                Err(why) => {
+                    note(&format!("the pipeline cache couldn't be saved ({why}), so marking ends here"));
+                    return;
+                }
+            },
         }
         (last_done, last_at) = (done, at);
     }
 }
 
-// Starts the commit marking thread when there is a keeper device, noting when it cannot start.
-fn start_marking(shared: &Arc<Shared>, keeper: &Keeper) {
+// Starts the marking thread when there is a keeper, noting when it cannot start.
+fn start_marking(shared: &Arc<Shared>, keeper: &Kept) {
     if keeper.lock().expect("lock").is_none() {
         return;
     }
@@ -693,9 +716,9 @@ struct Memory {
 }
 
 impl Memory {
-    // Starts the memory watch from the helper's current use, with a budget only for Direct3D 12.
+    // Starts the memory watch from the helper's current use, with a budget only for one pipeline per create.
     fn start(run: &Run) -> Memory {
-        let budget = (run.direct3d12 && run.memory_mb > 0)
+        let budget = (run.pipelines && run.memory_mb > 0)
             .then(|| Budget::new(run.memory_mb, run.workers, 0).eased(eased(run.eased, run.workers)));
         let growth = Growth::default();
         Memory { base: private_mb(), peak: 0, budget, budget_mb: run.memory_mb, low_since: None, growth, lost: 0 }
@@ -746,7 +769,7 @@ impl Memory {
 }
 
 // Runs the workers to the end under supervision and returns the counts, failures and how the run ended.
-pub fn run(run: Run, stop: &[Signal], keeper: Option<ID3D12Device>) -> Outcome {
+pub fn run(run: Run, stop: &[Signal], keeper: Option<Keeper>) -> Outcome {
     let (workers, allowed) = (run.workers, eased(run.eased, run.workers));
     let mut memory = Memory::start(&run);
     let shared = Arc::new(Shared {
@@ -774,7 +797,7 @@ pub fn run(run: Run, stop: &[Signal], keeper: Option<ID3D12Device>) -> Outcome {
     for seat in 0..if shared.halted() { 0 } else { first } {
         crew.hire(&shared, seat);
     }
-    let keeper: Keeper = Arc::new(Mutex::new(keeper));
+    let keeper: Kept = Arc::new(Mutex::new(keeper));
     start_marking(&shared, &keeper);
     let (mut clock, mut passes, mut last_pass) = (0u64, 0u64, Instant::now());
     let (mut last_done, mut last_clock, mut rate) = (0usize, 0u64, 0.0f64);

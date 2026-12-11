@@ -22,8 +22,8 @@ use crate::views::actions::quality_label;
 use crate::views::app::{Cx, Screens};
 use crate::views::data::{game, game_meta, GameId};
 use crate::views::ipc::{
-    apply_queue_jobs, captures_changed, check_game_update, cloud_status_of, compile_shaders, download_enqueue,
-    download_state, fps_unlock_status, game_launch_failed, game_started, game_stopped, games_detected,
+    answer_quit, apply_queue_jobs, as_media_item, captures_changed, check_game_update, cloud_status_of, compile_shaders,
+    download_enqueue, download_state, fps_unlock_status, game_launch_failed, game_started, game_stopped, games_detected,
     get_running_game_ids, get_settings, id_of, installation_complete, list_games, mod_ini_changed, mod_progress,
     mods_load_failed, mods_notice, mods_status_changed, network_status_changed, open_leftover_folder, queue_state,
     remote_media, renderer_power_save, shader_ask, shader_fold_waits, shader_progress, shader_queue, shader_recorded,
@@ -32,7 +32,7 @@ use crate::views::ipc::{
     ShaderRecordedStatus, ENDED_PHASES,
 };
 use crate::views::shader_data::{api_label, failure_key, finished_notice, fmt_count, FinishedNotice};
-use crate::views::store::{self, job_failure_key, Changed, Confirm, Notice, NotifType, Run, Stores, View};
+use crate::views::store::{self, job_key, Changed, Confirm, Notice, NotifType, Run, Stores, Target, View};
 use crate::views::text::{fmt_bytes, has, now_ms, t, tv, Arg};
 use crate::views::widgets::{flow, label, pad, plain_box, plate};
 use crate::views::{white, RADIUS_SMALL, RADIUS_TINY};
@@ -73,6 +73,7 @@ pub enum Route {
     PowerSave,
     Restored,
     SettingsChanged,
+    OpenView,
     ModsLoadFailed,
     ModsNotice,
     ModToolsUpdating,
@@ -92,6 +93,7 @@ pub enum Route {
     ShaderRecorded,
     LauncherUpdate,
     LauncherUpdateDiscarded,
+    QuitAsk,
 }
 
 // Returns the route for a backend event name, or nothing for events the views do not handle.
@@ -116,6 +118,7 @@ pub fn route_of(name: &str) -> Option<Route> {
         "renderer-power-save" => Route::PowerSave,
         "window-restored" => Route::Restored,
         "settings-changed" => Route::SettingsChanged,
+        "open-view" => Route::OpenView,
         "mods-load-failed" => Route::ModsLoadFailed,
         "mods-notice" => Route::ModsNotice,
         "mods-tools-updating" => Route::ModToolsUpdating,
@@ -131,7 +134,11 @@ pub fn route_of(name: &str) -> Option<Route> {
         | "overlay-record-failed"
         | "overlay-record-cancelled" => Route::OverlayRecord,
         "overlay-fullscreen-blocked" => Route::OverlayBlocked,
-        "overlay-capture" | "overlay-capture-deleted" => Route::Captures,
+        "overlay-capture"
+        | "overlay-capture-deleted"
+        | "overlay-capture-added"
+        | "overlay-replay-saved"
+        | "overlay-thumbs-ready" => Route::Captures,
         "shader-progress" => Route::ShaderProgress,
         "shader-queue" => Route::ShaderQueue,
         "shader-cloud" => Route::ShaderCloud,
@@ -140,8 +147,28 @@ pub fn route_of(name: &str) -> Option<Route> {
         "shader-recorded" => Route::ShaderRecorded,
         "launcher-update-available" => Route::LauncherUpdate,
         "launcher-update-discarded" => Route::LauncherUpdateDiscarded,
+        "quit-confirm" => Route::QuitAsk,
         _ => return None,
     })
+}
+
+// Opens the page a toast or the tray asked for, on its game when one is named, or the notification panel.
+fn open_view(cx: &mut Cx<'_>, payload: &Value) {
+    if let Some(id) = payload["gameId"].as_str().and_then(|id| id.parse::<GameId>().ok()) {
+        store::set_active_game(cx, id);
+    }
+    match payload["page"].as_str() {
+        Some("notifications") => {
+            cx.stores.notifications.set_open(true);
+            cx.stores.changed.insert(Changed::NOTIFICATIONS);
+        }
+        Some(page) => {
+            if let Ok(view) = page.parse::<View>() {
+                store::set_view(cx, view);
+            }
+        }
+        None => {}
+    }
 }
 
 // Sends a backend event to the store or handler that keeps it, ignoring names with no route.
@@ -171,6 +198,7 @@ pub fn route(cx: &mut Cx<'_>, screens: &mut Screens, name: &str, payload: &Value
             store::settings_changed(cx, payload);
             refresh_captures(cx, name, payload);
         }
+        Route::OpenView => open_view(cx, payload),
         Route::ModsLoadFailed | Route::ModsNotice | Route::ModToolsUpdating => mods_notes(cx.stores, route, payload),
         Route::ModsStatusChanged => {
             let changed = mods_status_changed(payload);
@@ -202,7 +230,49 @@ pub fn route(cx: &mut Cx<'_>, screens: &mut Screens, name: &str, payload: &Value
         | Route::ShaderRecorded => shaders_event(cx, route, payload),
         Route::LauncherUpdate => store::update_available(cx, payload),
         Route::LauncherUpdateDiscarded => store::update_discarded(cx),
+        Route::QuitAsk => ask_quit(cx.stores, payload),
     }
+}
+
+// ------------ Quit Prompt ------------
+// Quitting while risky work runs asks in the launcher's own dialog; Cancel takes the focus, and closing it any other
+// way, or another dialog taking its place, answers Cancel so the backend can ask again next time.
+
+// Returns the warning key for a risky job kind the backend names, or nothing for a kind it does not know.
+pub fn quit_warning_key(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "move" => "app.quit.move",
+        "uninstall" => "app.quit.uninstall",
+        "unpack" => "app.quit.unpack",
+        "patch" => "app.quit.patch",
+        "repair" => "app.quit.repair",
+        _ => return None,
+    })
+}
+
+// Words the quit prompt's warning for a risky job kind and its game, with a plain line for an unknown kind.
+pub fn quit_warning(kind: &str, game_id: Option<&str>) -> String {
+    let name = game_id.map_or_else(|| t("app.theGame"), game_or_the_game);
+    tv(quit_warning_key(kind).unwrap_or("app.quit.other"), &[("name", Arg::Text(name))])
+}
+
+// Opens the quit prompt for the risky job the backend names and sends the choice back.
+fn ask_quit(stores: &mut Stores, p: &Value) {
+    let kind = p.get("kind").and_then(Value::as_str).unwrap_or_default();
+    let confirm = Confirm {
+        title: t("app.quit.title"),
+        message: quit_warning(kind, p.get("gameId").and_then(Value::as_str)),
+        confirm_label: Some(t("app.quit.quitAnyway")),
+        cancel_label: None,
+        danger: true,
+        on_confirm: Rc::new(|cx: &mut Cx<'_>, _: &mut Screens| answer_quit(cx, "quit")),
+    };
+    let extra = store::ConfirmExtra {
+        label: t("app.quit.keepInTray"),
+        run: Rc::new(|cx: &mut Cx<'_>, _: &mut Screens| answer_quit(cx, "tray")),
+        on_cancel: Rc::new(|cx: &mut Cx<'_>, _: &mut Screens| answer_quit(cx, "cancel")),
+    };
+    store::open_extra_confirm(stores, confirm, extra);
 }
 
 // ------------ Heard So Far ------------
@@ -565,6 +635,9 @@ fn tell_mods_notice(stores: &mut Stores, kind: ModsNoticeKind, id: &str, message
         ModsNoticeKind::Unconfirmed => {
             (NotifType::Info, t("app.modsNotice.unconfirmedTitle"), tv("app.modsNotice.unconfirmedText", &game()))
         }
+        ModsNoticeKind::GameUpdated => {
+            (NotifType::Info, tv("app.modsNotice.gameUpdatedTitle", &game()), t("app.modsNotice.gameUpdatedText"))
+        }
         ModsNoticeKind::Restarted { mods, fps } => {
             let text = match (mods, fps) {
                 (true, true) => "app.modsNotice.restartedBoth",
@@ -596,6 +669,14 @@ fn tell_overlay_blocked(stores: &mut Stores) {
 // Reloads the capture gallery after a capture change, or marks it missed while power saving.
 fn refresh_captures(cx: &mut Cx<'_>, name: &str, p: &Value) {
     if !captures_changed(name, p) || !cx.stores.media.hydrated {
+        return;
+    }
+    if let Some(item) = p.get("item").and_then(as_media_item) {
+        store::edit_media(cx, |media| media.insert(item));
+        return;
+    }
+    if let Some(path) = p["path"].as_str().filter(|_| name == "overlay-capture-deleted") {
+        store::edit_media(cx, |media| media.remove(path));
         return;
     }
     if cx.stores.ui.power_save {
@@ -733,6 +814,7 @@ pub struct JobNotice {
     pub text: String,
     pub key: Option<String>,
     pub action: Option<JobAction>,
+    pub target: Target,
 }
 
 // Builds the notice for a finished or failed job, or nothing while the job still runs.
@@ -743,6 +825,7 @@ pub fn job_notice_of(job: &QueueJob, kind: &str) -> Option<JobNotice> {
     match job.phase.as_str() {
         "done" => {
             let leftovers = job.warning && (kind == "uninstall" || kind == "move");
+            let playable = matches!(kind, "install" | "update");
             let text = message.unwrap_or_else(|| {
                 kind_text(&format!("app.jobDone.text.{kind}"), "app.jobDone.textOther", &name, kind)
             });
@@ -759,8 +842,9 @@ pub fn job_notice_of(job: &QueueJob, kind: &str) -> Option<JobNotice> {
                 kind: if job.warning { NotifType::Warning } else { NotifType::Success },
                 title: kind_text(&format!("app.jobDone.title.{kind}"), "app.jobDone.titleOther", &name, kind),
                 text,
-                key: None,
+                key: Some(job_key(&job.game_id)),
                 action: game.filter(|_| leftovers).map(JobAction::OpenFolder),
+                target: Target { view: if playable { View::Home } else { View::Downloads }, game },
             })
         }
         "error" => {
@@ -771,8 +855,9 @@ pub fn job_notice_of(job: &QueueJob, kind: &str) -> Option<JobNotice> {
                 kind: NotifType::Error,
                 title: kind_text(&format!("app.jobFailed.title.{kind}"), "app.jobFailed.titleOther", &name, kind),
                 text: job.error.clone().filter(|error| !error.is_empty()).unwrap_or_else(|| t("common.genericError")),
-                key: Some(job_failure_key(&job.game_id)),
+                key: Some(job_key(&job.game_id)),
                 action: Some(update.unwrap_or(JobAction::OpenDownloads)),
+                target: Target { view: View::Downloads, game },
             })
         }
         _ => None,
@@ -800,7 +885,8 @@ pub fn job_notice(stores: &mut Stores, job: &QueueJob, kind: &str) {
     let Some(made) = job_notice_of(job, kind) else {
         return;
     };
-    let mut notice = Notice::new(made.kind, made.title, made.text).key(made.key);
+    let target = made.target;
+    let mut notice = Notice::new(made.kind, made.title, made.text).key(made.key).target(target.view, target.game);
     if let Some(action) = &made.action {
         let (label, run) = action_run(action);
         notice = notice.action(label, run);
@@ -851,11 +937,11 @@ pub fn shader_finished_notice(stores: &mut Stores, item: &ShaderFinishedItem, no
 fn recorded_text(rec: &ShaderRecorded, vars: &[(&str, Arg)]) -> (NotifType, String) {
     let said = |key: &str| tv(key, vars);
     match rec.status {
-        ShaderRecordedStatus::Busy => (NotifType::Info, said("app.shaderRecorded.busy")),
         ShaderRecordedStatus::Modded => (NotifType::Info, said("app.shaderRecorded.modded")),
         ShaderRecordedStatus::Missing => (NotifType::Warning, said("app.shaderRecorded.missing")),
         ShaderRecordedStatus::Unchecked => (NotifType::Warning, said("app.shaderRecorded.unchecked")),
         ShaderRecordedStatus::AntiCheat => (NotifType::Warning, said("app.shaderRecorded.antiCheat")),
+        ShaderRecordedStatus::KeptOut => (NotifType::Warning, said("app.shaderRecorded.keptOut")),
         ShaderRecordedStatus::Stopped => (NotifType::Info, said("app.shaderRecorded.stopped")),
         ShaderRecordedStatus::Full => (NotifType::Info, said("app.shaderRecorded.full")),
         ShaderRecordedStatus::NoPipelines => (NotifType::Warning, said("app.shaderRecorded.noPipelines")),
@@ -895,7 +981,13 @@ pub fn shader_recorded_notice(stores: &mut Stores, rec: &ShaderRecorded) {
     }
     let vars = [("game", Arg::Text(game_or_the_game(&rec.game_id)))];
     let title = match rec.status {
-        ShaderRecordedStatus::AntiCheat => tv("app.shaderRecorded.turnedOffTitle", &vars),
+        ShaderRecordedStatus::AntiCheat | ShaderRecordedStatus::KeptOut => {
+            tv("app.shaderRecorded.turnedOffTitle", &vars)
+        }
+        ShaderRecordedStatus::HelperExited
+        | ShaderRecordedStatus::Failed
+        | ShaderRecordedStatus::NotStarted
+        | ShaderRecordedStatus::NotAttached => tv("app.shaderRecorded.failedTitle", &vars),
         _ => tv("app.shaderRecorded.title", &vars),
     };
     let (kind, mut text) = recorded_text(rec, &vars);
@@ -1260,6 +1352,7 @@ mod tests {
         assert_eq!(route_of("overlay-closed"), Some(Route::OverlayShown(false)));
         assert_eq!(route_of("overlay-hotkeys-registered"), Some(Route::OverlayStatus));
         assert_eq!(route_of("overlay-record-stopped"), Some(Route::OverlayRecord));
+        assert_eq!(route_of(crate::backend::system::window::QUIT_ASK_EVENT), Some(Route::QuitAsk));
         for gone in ["main-window-revealed", "ui-scale-transition", "window-ready-to-show", "overlay-page-ready", ""] {
             assert_eq!(route_of(gone), None, "{gone}");
         }
@@ -1441,6 +1534,31 @@ mod tests {
         };
         assert_eq!((asked.message.as_str(), asked.cancel_label.clone()), ("The file was damaged.", Some(None)));
         assert_eq!(asked.confirm_label, Some(t("common.ok")));
+    }
+
+    #[test]
+    fn the_quit_prompt_words_each_risky_job_and_offers_the_tray() {
+        for kind in ["move", "uninstall", "unpack", "patch", "repair"] {
+            let key = quit_warning_key(kind).expect(kind);
+            assert!(has(key), "{key}");
+        }
+        assert_eq!(quit_warning_key("download"), None);
+        let moving = quit_warning("move", Some("wuwa"));
+        assert_eq!(moving, tv("app.quit.move", &[("name", Arg::Text(wuwa()))]));
+        assert!(moving.contains(&wuwa()), "{moving}");
+        assert_eq!(quit_warning("something", None), tv("app.quit.other", &[("name", Arg::Text(t("app.theGame")))]));
+        let mut stores = Stores::default();
+        ask_quit(&mut stores, &serde_json::json!({ "kind": "repair", "gameId": "wuwa" }));
+        let Some(store::Modal::Confirm(asked)) = &stores.modal.modal else {
+            panic!("no quit prompt opened");
+        };
+        assert_eq!((asked.title.clone(), asked.danger), (t("app.quit.title"), true));
+        assert_eq!(asked.confirm_label, Some(t("app.quit.quitAnyway")));
+        assert_eq!(asked.message, tv("app.quit.repair", &[("name", Arg::Text(wuwa()))]));
+        assert_eq!(stores.modal.extra.as_ref().map(|extra| extra.label.clone()), Some(t("app.quit.keepInTray")));
+        let again = asked.clone();
+        store::open_confirm(&mut stores, again);
+        assert!(stores.modal.extra.is_none(), "another dialog drops the second choice");
     }
 
     #[test]
@@ -1662,7 +1780,7 @@ mod app_notices_tests {
         assert_eq!(note.kind, NotifType::Error);
         assert_eq!(note.title, tv("app.jobFailed.title.install", &named(&game())));
         assert_eq!(note.text, "Disk full.");
-        assert_eq!(note.key.as_deref(), Some(job_failure_key("wuwa").as_str()));
+        assert_eq!(note.key.as_deref(), Some(job_key("wuwa").as_str()));
         assert_eq!(note.action.as_ref().map(|action| action.label.clone()), Some(t("app.openDownloads")));
     }
 
@@ -1684,7 +1802,7 @@ mod app_notices_tests {
         let made = job_notice_of(&needs, "repair").unwrap();
         assert_eq!((made.kind, made.text.as_str()), (NotifType::Error, "Update first."));
         assert_eq!(made.title, tv("app.jobFailed.title.repair", &named(&game())));
-        assert_eq!(made.key, Some(job_failure_key("wuwa")));
+        assert_eq!(made.key, Some(job_key("wuwa")));
         assert_eq!(made.action, Some(JobAction::Update(GameId::Wuwa)));
         assert_eq!(action_run(&JobAction::Update(GameId::Wuwa)).0, t("common.update"));
     }
@@ -1844,7 +1962,6 @@ mod app_notices_tests {
     #[test]
     fn tells_each_status_with_its_own_type_and_text() {
         let cases = [
-            (ShaderRecordedStatus::Busy, NotifType::Info, "app.shaderRecorded.busy"),
             (ShaderRecordedStatus::Modded, NotifType::Info, "app.shaderRecorded.modded"),
             (ShaderRecordedStatus::Missing, NotifType::Warning, "app.shaderRecorded.missing"),
             (ShaderRecordedStatus::Unchecked, NotifType::Warning, "app.shaderRecorded.unchecked"),
@@ -1928,6 +2045,23 @@ mod app_notices_tests {
                 (NotifType::Warning, tv("app.shaderRecorded.noAttach", &named(&game_meta(Some("zzz")).name))),
                 (NotifType::Warning, tv("app.shaderRecorded.failedInGame", &named(&game()))),
             ]
+        );
+        let titles: Vec<String> = rows(&stores).into_iter().map(|(_, title, _)| title).collect();
+        assert!(titles.iter().all(|title| title.starts_with("Recording failed for")), "{titles:?}");
+    }
+
+    #[test]
+    fn a_game_that_keeps_the_recorder_out_says_recording_was_turned_off() {
+        let mut stores = Stores::default();
+        shader_recorded_notice(&mut stores, &recorded(|r| r.status = ShaderRecordedStatus::KeptOut));
+        let shown: Vec<(NotifType, String, String)> = rows(&stores);
+        assert_eq!(
+            shown,
+            [(
+                NotifType::Warning,
+                tv("app.shaderRecorded.turnedOffTitle", &named(&game())),
+                tv("app.shaderRecorded.keptOut", &named(&game())),
+            )]
         );
     }
 }

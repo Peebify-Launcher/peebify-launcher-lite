@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use peebify_helpers::mods::{describe_exit, Mode, EXE_NAME, EXIT_OK, EXIT_STOPPED, STOP_ALL_EVENT};
+use peebify_helpers::common::MODE_MODS;
+use peebify_helpers::mods::{describe_exit, Mode, EXE_NAME, EXIT_OK, EXIT_STOPPED, RUNNING_EVENT, STOP_ALL_EVENT};
 use serde_json::{json, Value};
 
 use crate::backend::library::game_profiles;
@@ -757,6 +758,35 @@ fn checksum_arg(integrity: &BTreeMap<String, String>, option: &str, name: &str) 
     }
 }
 
+const TIDY_RECORD_FILE: &str = "tidy-record.json";
+
+// Tidies the mod folders changed since the last launch of this loader, keeping each loader's record in one file.
+fn tidy_since_last(
+    mods: &Path,
+    rules: &super::game_settings::Rules,
+    record_file: Option<&Path>,
+    variant: &str,
+) -> super::game_settings::Report {
+    let Some(record_file) = record_file else {
+        return super::game_settings::tidy(mods, rules);
+    };
+    let mut records: BTreeMap<String, super::game_settings::TidyRecord> = fs_util::read_json_store(record_file)
+        .ok()
+        .flatten()
+        .and_then(|stored| serde_json::from_value(stored).ok())
+        .unwrap_or_default();
+    let record = records.entry(variant.to_string()).or_default();
+    let report = super::game_settings::tidy_changed(mods, rules, record);
+    let saved = serde_json::to_vec(&records).map_err(|e| e.to_string()).and_then(|body| {
+        record_file.parent().map_or(Ok(()), |dir| std::fs::create_dir_all(dir).map_err(|e| e.to_string()))?;
+        fs_util::write_atomic(record_file, &body)
+    });
+    if let Err(e) = saved {
+        log::warn!("xxmi: could not save the tidy record, so the next launch tidies every mod again: {e}");
+    }
+    report
+}
+
 // Installs and checks the mod tools, writes the ini and starts the loader armed for the game.
 pub async fn prepare_and_spawn(
     app: &App,
@@ -797,8 +827,8 @@ pub async fn prepare_and_spawn(
         ensure_variant(root, &variant, progress).await?;
         match verify_off_thread(root).await? {
             Ok(integrity) => integrity,
-            Err(IntegrityError::Mismatch(name)) => {
-                log::warn!("xxmi: {name} does not match its recorded checksum, so the mod tools are reinstalled");
+            Err(IntegrityError::Mismatch(name) | IntegrityError::Unrecorded(name)) => {
+                log::warn!("xxmi: {name} has no matching recorded checksum, so the mod tools are reinstalled");
                 forget_version(root, CORE_KEY)?;
                 ensure_variant(root, &variant, progress).await?;
                 verify_off_thread(root).await?.map_err(IntegrityError::message)?
@@ -837,7 +867,9 @@ pub async fn prepare_and_spawn(
             mods_dir(root, &variant),
             super::game_settings::Rules::of(profile, &dir),
         );
-        host::spawn_blocking(move || super::game_settings::tidy(&mods, &rules))
+        let record_file = state.map(|state| state.user_data.join("mods").join(TIDY_RECORD_FILE));
+        let tidy_variant = variant.clone();
+        host::spawn_blocking(move || tidy_since_last(&mods, &rules, record_file.as_deref(), &tidy_variant))
             .await
             .unwrap_or_default()
     };
@@ -854,8 +886,8 @@ pub async fn prepare_and_spawn(
     let mode = Mode::parse(game_profiles::mod_loader_mode(profile)).unwrap_or(Mode::Hook);
 
     displace_active_loader(app, &profile_id).await;
-    if process::is_process_running(EXE_NAME).await {
-        log::warn!("xxmi: a {EXE_NAME} from an earlier run is still waiting, so it is stopped first");
+    if process::named_event_exists(RUNNING_EVENT) {
+        log::warn!("xxmi: a mod loader from an earlier run is still waiting, so it is stopped first");
         kill_orphan_loader().await;
     }
 
@@ -883,10 +915,12 @@ pub async fn prepare_and_spawn(
             .to_string_lossy()
             .to_string()
     };
-    let mut args = vec!["--dll".to_string(), elevated(&root.join(LOADER_DLL))];
+    let mut args = vec![MODE_MODS.to_string(), "--dll".to_string(), elevated(&root.join(LOADER_DLL))];
     args.extend(checksum_arg(&integrity, "--dll-sha256", LOADER_DLL));
     args.extend(["--module".to_string(), elevated(&dir.join("d3d11.dll"))]);
     args.extend(checksum_arg(&integrity, "--module-sha256", "d3d11.dll"));
+    args.extend(["--compiler".to_string(), elevated(&dir.join("d3dcompiler_47.dll"))]);
+    args.extend(checksum_arg(&integrity, "--compiler-sha256", "d3dcompiler_47.dll"));
     args.extend([
         "--target".to_string(),
         target.clone(),
@@ -972,7 +1006,7 @@ pub async fn prepare_and_spawn(
     });
     set_in_game(app, &profile_id, true);
     watch_loader(app.clone(), profile_id, log_path, process, confirm_timeout);
-    log::info!("{EXE_NAME} is armed for {target} — starting the game");
+    log::info!("The mod loader is armed for {target} — starting the game");
     Ok(())
 }
 
@@ -1027,7 +1061,6 @@ fn watch_loader(
                     .try_backend()
                     .is_some_and(|state| state.game.is_game_running_id(&game_id));
                 let message = loader_failure_message(display, code, game_running);
-                crate::backend::system::platform::notify_if_backgrounded(&app, "Mods didn't load", &message);
                 let _ = app.emit(
                     "mods-load-failed",
                     json!({ "gameId": game_id, "error": error, "message": message }),
@@ -1067,7 +1100,6 @@ async fn displace_active_loader(app: &App, game_id: &str) {
     let error = "Another game with mods was launched before it finished starting.".to_string();
     log::warn!("xxmi: stopped the mod loader for {other} because {game_id} launched with mods");
     let message = format!("{display} will run without mods. {error}");
-    crate::backend::system::platform::notify_if_backgrounded(app, "Mods didn't load", &message);
     let _ = app.emit(
         "mods-load-failed",
         json!({ "gameId": other, "error": error, "message": message }),
@@ -1077,11 +1109,11 @@ async fn displace_active_loader(app: &App, game_id: &str) {
 // Stops a loader left over from an earlier run, waiting a few seconds for it to exit.
 pub async fn kill_orphan_loader() {
     stop_active_loader().await;
-    if !process::is_process_running(EXE_NAME).await {
+    if !process::named_event_exists(RUNNING_EVENT) {
         return;
     }
     let Some(stop_all) = stop_all_event() else {
-        log::warn!("An orphaned {EXE_NAME} is still running. It exits on its own once its wait runs out.");
+        log::warn!("An orphaned mod loader is still running. It exits on its own once its wait runs out.");
         return;
     };
     stop_all.set();
@@ -1089,13 +1121,13 @@ pub async fn kill_orphan_loader() {
     let mut running = true;
     while running && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        running = process::is_process_running(EXE_NAME).await;
+        running = process::named_event_exists(RUNNING_EVENT);
     }
     stop_all.reset();
     if running {
-        log::warn!("An orphaned {EXE_NAME} did not stop when asked. It exits on its own once its wait runs out.");
+        log::warn!("An orphaned mod loader did not stop when asked. It exits on its own once its wait runs out.");
     } else {
-        log::info!("Stopped an orphaned {EXE_NAME}");
+        log::info!("Stopped an orphaned mod loader");
     }
 }
 
@@ -1103,7 +1135,7 @@ pub async fn kill_orphan_loader() {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use crate::backend::mods::xxmi_tools::{file_sha256, link_core_libs, verify_integrity};
+    use crate::backend::mods::xxmi_tools::{file_sha256, link_core_libs, record_integrity, verify_integrity};
 
     use super::{CORE_FILES, *};
 
@@ -1224,6 +1256,7 @@ pub(super) mod tests {
             std::fs::write(dir.join(name), name.as_bytes()).unwrap();
         }
         std::fs::write(dir.join("zzmi").join("d3d11.dll"), b"stale").unwrap();
+        record_integrity(&dir).unwrap();
         let integrity = verify_integrity(&dir).unwrap();
         link_core_libs(&dir, "zzmi", false).unwrap();
         let module = dir.join("zzmi").join("d3d11.dll");

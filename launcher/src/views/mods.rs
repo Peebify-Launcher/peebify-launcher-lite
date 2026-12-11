@@ -35,14 +35,15 @@ use crate::views::assets::{
     self, fade, icon_fallback, icon_src_for, X, ALERT_TRIANGLE, ARROW_UP_CIRCLE, CHECK, COPY, EYE, FADE_MS, FOLDER_COG,
     FOLDER_OPEN, GAUGE, HOVER_MS, LAYERS, LIST_MINUS, LIST_PLUS, LOADER_2, LOCK, MONITOR_OFF, MORE_HORIZONTAL, PENCIL,
     PLAY, PLUS, PUZZLE, REFRESH_CW, SEARCH, SETTINGS_2, SLIDERS_HORIZONTAL, SPRING_START, TARGET, TIMER, TRASH_2,
-    UPLOAD, WAND_2,
+    UNDO_2, UPLOAD, WAND_2,
 };
 use crate::views::data::{game, mods_settings, GameId};
 use crate::views::ipc::{
     choose_mods_path, delete_mod, get_loader_settings, get_mods_status, import_mod_archive, open_mods_folder, parse,
-    reset_mods_path, set_config_value, set_fps_unlock, set_loader_setting, set_mod_enabled, update_game_banana_mod,
-    ApplyProfileResult, FpsUnlock, FpsUnlockPatch, FpsUnlockState, FpsUnlockStatus, Imported, LoaderSetting,
-    LoaderSettingKind, ModEntry, ModProfile, ModProgress, ModSourceKind, ModSupportedGame, ModUpdate, ModsStatus,
+    reset_mods_path, roll_back_mod, roll_back_mod_tools, set_config_value, set_fps_unlock, set_loader_setting,
+    set_mod_enabled, update_game_banana_mod, ApplyProfileResult, FpsUnlock, FpsUnlockPatch, FpsUnlockState,
+    FpsUnlockStatus, Imported, LoaderSetting, LoaderSettingKind, ModEntry, ModProfile, ModProgress, ModSourceKind,
+    ModSupportedGame, ModUpdate, ModsStatus,
 };
 use crate::views::menus::{
     menu_panel, menu_surface, Fold, Hint, HintProps, MenuItem, MenuOut, MenuProps, Placement, PopoverMenu, Select,
@@ -64,7 +65,7 @@ use crate::views::widgets::{
 };
 use crate::views::{
     black, hairline, ipc, pill, white, ACCENT_B, CLEAR, DANGER_SOFT, RADIUS_KEY, RADIUS_SMALL, RADIUS_TILE, RADIUS_UI,
-    RED, SHADOW_2XL, START, START_PRESSED, START_RAISED, Z_BANNER,
+    RED, SHADOW_2XL, START, START_PRESSED, START_RAISED, WARNING, Z_BANNER,
 };
 
 // ------------ Mods Page ------------
@@ -317,6 +318,7 @@ enum Ask {
     OpenFolder,
     ChangeFolder,
     ResetFolder,
+    RollBackTools,
     Setup(bool),
     Tab(ModsTab),
     Part(PartOut),
@@ -841,6 +843,13 @@ impl ModsPage {
                 let folder = status.toolchain_path.clone();
                 confirm_folder(cx, matches!(ask, Ask::ResetFolder), folder, version_variant(&status));
             }
+            Ask::RollBackTools => roll_back_mod_tools(cx, id, move |cx, _, done| {
+                if done {
+                    let text = tv("mods.page.toasts.rolledBackText", &[("game", Arg::Text(game(id).name.to_string()))]);
+                    push(cx, NotifType::Success, t("mods.page.toasts.rolledBackTitle"), text);
+                }
+                store::refresh_if_current(cx, id.as_str());
+            }),
             Ask::Setup(open) => self.setup_open = Some(open),
             Ask::Tab(tab) => store::set_mods_tab(cx.stores, tab),
             Ask::Part(PartOut::Took) => {}
@@ -1249,10 +1258,30 @@ struct Tools {
     rescan_button: ActionButton,
     loader_slot: NodeId,
     loader: Vec<LoaderRow>,
+    roll_back_slot: NodeId,
+    roll_back: Option<(SettingCard, ActionButton)>,
     folder: SettingCard,
     open: ActionButton,
     change: ActionButton,
     reset: ActionButton,
+}
+
+// Returns the loader roll back card and button when an earlier loader version is kept, or none.
+fn roll_back_props(facts: &Facts) -> Option<(CardProps, ButtonProps)> {
+    let previous = facts.status.previous_version.as_ref().filter(|_| facts.tools)?;
+    let version = format!("{} {previous}", version_variant(&facts.status));
+    let card = CardProps {
+        title: t("mods.page.setup.rollBackTitle"),
+        description: Some(tv("mods.page.setup.rollBackDescription", &[("version", Arg::Text(version))])),
+        icon: icon(UNDO_2),
+        ..CardProps::default()
+    };
+    let button = ButtonProps {
+        label: t("mods.page.setup.rollBack"),
+        disabled: !facts.current || facts.status.tools_installing,
+        ..ButtonProps::default()
+    };
+    Some((card, button))
 }
 
 // Returns the setup expander's props with its summary line and open state.
@@ -1345,6 +1374,7 @@ impl Tools {
         let rescan = SettingCard::plant(cx, body, card);
         let rescan_button = ActionButton::plant(cx, rescan.control, button);
         let loader_slot = column(cx, body, flow());
+        let roll_back_slot = column(cx, body, flow());
         let folder = SettingCard::plant(cx, body, folder_props(facts));
         let [open, change, reset] = folder_buttons(facts);
         let open = ActionButton::plant(cx, folder.control, open);
@@ -1361,6 +1391,8 @@ impl Tools {
             rescan_button,
             loader_slot,
             loader: Vec::new(),
+            roll_back_slot,
+            roll_back: None,
             folder,
             open,
             change,
@@ -1396,6 +1428,22 @@ impl Tools {
         self.rescan.set(cx, card);
         self.rescan_button.set(cx, button);
         self.set_loader(cx, facts);
+        match (roll_back_props(facts), self.roll_back.as_mut()) {
+            (Some((card, button)), Some((drawn, press))) => {
+                drawn.set(cx, card);
+                press.set(cx, button);
+            }
+            (Some((card, button)), None) => {
+                let drawn = SettingCard::plant(cx, self.roll_back_slot, card);
+                let press = ActionButton::plant(cx, drawn.control, button);
+                self.roll_back = Some((drawn, press));
+            }
+            (None, _) => {
+                if let Some((drawn, _)) = self.roll_back.take() {
+                    drawn.remove(cx);
+                }
+            }
+        }
         self.folder.set(cx, folder_props(facts));
         let [open, change, reset] = folder_buttons(facts);
         self.open.set(cx, open);
@@ -1468,6 +1516,9 @@ impl Tools {
             if let Some(value) = row.event(cx, event) {
                 asks.push(Ask::Loader(row.shape.0.clone(), value));
             }
+        }
+        if self.roll_back.as_mut().is_some_and(|(_, press)| press.event(cx, event).is_some()) {
+            asks.push(Ask::RollBackTools);
         }
         for (button, ask) in [
             (&mut self.open, Ask::OpenFolder),
@@ -2480,6 +2531,16 @@ pub fn updates_for(updates: &[ModUpdate], shown: bool, mods: &[ModEntry]) -> Vec
 // Importing, rescanning, checking and installing updates, switching mods, moving them in and out of a profile, and
 // uninstalling. Only one install runs per game; a second asks to wait.
 
+// Returns the imported mods' names, saying how many extra variants of an archive were left off.
+fn imported_text(installed: &[String]) -> String {
+    let names: Vec<&str> = installed.iter().map(|folder| folder.strip_prefix("DISABLED ").unwrap_or(folder)).collect();
+    let off = installed.iter().filter(|folder| folder.starts_with("DISABLED ")).count();
+    match off {
+        0 => names.join(", "),
+        off => format!("{} {}", names.join(", "), tv("mods.hub.variantsOff", &count(off))),
+    }
+}
+
 // Imports mod archives, picked or dropped, refusing while another install runs, and reports the result.
 fn run_import(cx: &mut Cx<'_>, id: GameId, paths: Option<Vec<String>>) {
     let key = format!("{}:import", id.as_str());
@@ -2502,7 +2563,7 @@ fn run_import(cx: &mut Cx<'_>, id: GameId, paths: Option<Vec<String>>) {
                 } else {
                     tv("mods.hub.importedTitle", &count(installed.len()))
                 };
-                let text = if failed.is_empty() { installed.join(", ") } else { failed.join("; ") };
+                let text = if failed.is_empty() { imported_text(&installed) } else { failed.join("; ") };
                 push(cx, kind, title, text);
             }
             None => refresh_all(cx, id),
@@ -2699,6 +2760,19 @@ fn set_membership(cx: &mut Cx<'_>, id: GameId, profile: Option<(String, String)>
             return toggle_enabled(cx, id, &now, inside, Some(planted));
         }
         edit_work_from(cx, id, planted, |work| work.busy = false);
+    });
+}
+
+// Puts back the files a mod had before its last update and says so.
+fn roll_back(cx: &mut Cx<'_>, id: GameId, entry: ModEntry) {
+    edit_work(cx, id, |work| work.busy = true);
+    let planted = planted(cx, id);
+    roll_back_mod(cx, id, &entry.folder_name, move |cx, _, done| {
+        edit_work_from(cx, id, planted, |work| work.busy = false);
+        if done {
+            let text = tv("mods.hub.rolledBackText", &[("name", Arg::Text(entry.name.clone()))]);
+            push(cx, NotifType::Success, t("mods.hub.rolledBackTitle"), text);
+        }
     });
 }
 
@@ -2900,9 +2974,9 @@ impl ModsHub {
             plain(text, ARROW_UP_CIRCLE, checking, checking || !loaded || busy)
         });
         keep(cx, &mut self.toolbar.check, bar, 3, check);
-        let all = (updates.len() > 1).then(|| {
-            let text =
-                if now.updating_all { t("common.updating") } else { tv("mods.hub.updateAll", &count(updates.len())) };
+        let ready = updates.iter().filter(|update| !update.removed).count();
+        let all = (ready > 1).then(|| {
+            let text = if now.updating_all { t("common.updating") } else { tv("mods.hub.updateAll", &count(ready)) };
             let disabled = now.updating_all || now.updating.is_some() || downloading.is_some() || busy;
             ButtonProps { label: text, variant: Variant::Accent, disabled, ..ButtonProps::default() }
         });
@@ -2955,10 +3029,14 @@ impl ModsHub {
         };
         match out {
             ListOut::Took => {}
+            ListOut::Toggle { entry, on } if profile.as_ref().is_some_and(|(shown, active)| shown == active) => {
+                set_membership(cx, id, profile, entry, on)
+            }
             ListOut::Toggle { entry, on } => toggle_enabled(cx, id, &entry, on, None),
             ListOut::Add(entry) => set_membership(cx, id, profile, entry, true),
             ListOut::Remove(entry) => set_membership(cx, id, profile, entry, false),
             ListOut::Uninstall(entry) => uninstall(cx, id, entry),
+            ListOut::RollBack(entry) => roll_back(cx, id, entry),
             ListOut::Update(entry) => update_one(cx, id, entry),
             ListOut::Retry => store::refresh(cx, id.as_str()),
             ListOut::Browse => return Some(HubOut::Browse),
@@ -3000,7 +3078,8 @@ impl ModsHub {
         } else if self.toolbar.update_all.as_mut().is_some_and(|button| button.event(cx, event).is_some()) {
             let store = &cx.stores.mods;
             let shown = store.updates_game.as_deref() == Some(id.as_str());
-            let queue = updates_for(&store.updates, shown, &store.mods).into_iter().map(|u| u.mod_id).collect();
+            let listed = updates_for(&store.updates, shown, &store.mods);
+            let queue = listed.into_iter().filter(|u| !u.removed).map(|u| u.mod_id).collect();
             update_all(cx, id, queue);
         } else {
             return None;
@@ -3008,14 +3087,15 @@ impl ModsHub {
         Some(HubOut::Took)
     }
 
-    // Outlines the Library while files are held over it and imports the archives dropped.
+    // Outlines the Library while files are held over it and imports the archives and folders dropped.
     fn files(&mut self, cx: &mut Cx, over: bool, paths: &[PathBuf]) {
         self.dragging(cx, over);
         if over || paths.is_empty() {
             return;
         }
+        let importable = |path: &&PathBuf| path.is_dir() || is_archive(&path.to_string_lossy());
         let archives: Vec<String> =
-            paths.iter().map(|path| path.to_string_lossy().into_owned()).filter(|path| is_archive(path)).collect();
+            paths.iter().filter(importable).map(|path| path.to_string_lossy().into_owned()).collect();
         if archives.is_empty() {
             push(cx, NotifType::Warning, t("mods.hub.notModFileTitle"), t("mods.hub.notModFileText"));
             return;
@@ -3825,8 +3905,8 @@ impl Skeleton {
 }
 
 // ------------ Row Rules ------------
-// With no profile picked, or the active one, the switch turns a mod on and off, else it moves it in or out.
-// The menu offers the profile move, Show in Browse for GameBanana mods and Uninstall.
+// With no profile picked, or the active one, the switch turns a mod on and off and the active profile follows.
+// For another profile it moves the mod in or out. The menu offers the profile move, Browse, Roll back and Uninstall.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RowSwitch {
@@ -3863,6 +3943,7 @@ enum RowAction {
     RemoveFromProfile,
     AddToProfile(String),
     ShowInBrowse,
+    RollBack,
     Uninstall,
 }
 
@@ -3886,6 +3967,9 @@ fn menu_for(
     if gamebanana && entry.source.gb_mod_id.is_some() {
         menu.push(RowAction::ShowInBrowse);
     }
+    if entry.can_roll_back && !busy {
+        menu.push(RowAction::RollBack);
+    }
     menu.push(RowAction::Uninstall);
     menu
 }
@@ -3898,6 +3982,7 @@ fn menu_item(action: &RowAction) -> MenuItem {
             (tv("mods.row.addTo", &[("profile", Arg::Text(name.clone()))]), LIST_PLUS, false)
         }
         RowAction::ShowInBrowse => (t("mods.row.showInBrowse"), SEARCH, false),
+        RowAction::RollBack => (t("mods.row.rollBack"), UNDO_2, false),
         RowAction::Uninstall => (t("common.uninstall"), TRASH_2, true),
     };
     MenuItem { label: text, icon: Some(Icon { shape, size: 14.0, spin: false }), danger, disabled: false }
@@ -4256,6 +4341,7 @@ pub(super) enum ListOut {
     Add(ModEntry),
     Remove(ModEntry),
     Uninstall(ModEntry),
+    RollBack(ModEntry),
     Update(ModEntry),
     Retry,
     Browse,
@@ -4556,6 +4642,9 @@ impl ModsHubList {
                     return ListOut::Took;
                 };
                 match out {
+                    RowOut::Update if self.props.updates.get(&key).is_some_and(|update| update.removed) => {
+                        ListOut::OpenGameBanana(entry)
+                    }
                     RowOut::Update => ListOut::Update(entry),
                     RowOut::Toggle(on) => {
                         let rows = if from == ListKind::Profile { self.profile.rows() } else { self.installed.rows() };
@@ -4632,6 +4721,7 @@ impl ModsHubList {
             RowAction::RemoveFromProfile => ListOut::Remove(entry),
             RowAction::AddToProfile(_) => ListOut::Add(entry),
             RowAction::ShowInBrowse => ListOut::OpenGameBanana(entry),
+            RowAction::RollBack => ListOut::RollBack(entry),
             RowAction::Uninstall => ListOut::Uninstall(entry),
         })
     }
@@ -4772,6 +4862,10 @@ struct Thumbs {
 
 // Returns the cached picture for an address, or starts one fetch and returns none until it lands.
 fn thumb_source(cx: &mut Cx, url: &str) -> Option<Source> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        let path = PathBuf::from(url);
+        return path.is_absolute().then_some(Source::File(path));
+    }
     if cx.ui.slot::<Thumbs>().failed.contains(url) {
         return None;
     }
@@ -4932,6 +5026,19 @@ pub fn meta_line(entry: &ModEntry) -> String {
     parts.into_iter().flatten().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(", ")
 }
 
+// Returns the name's tooltip, with the mod's own toggle keys after it when it defines any.
+pub fn name_tip(entry: &ModEntry) -> String {
+    if entry.keys.is_empty() {
+        return entry.name.clone();
+    }
+    tv("mods.row.nameWithKeys", &[("name", Arg::Text(entry.name.clone())), ("keys", Arg::Text(entry.keys.join(", ")))])
+}
+
+// Returns the clash pill's tooltip naming the switched-on mods that change the same textures.
+pub fn clash_tip(entry: &ModEntry) -> String {
+    tv("mods.row.clashTip", &[("names", Arg::Text(entry.clashes_with.join(", ")))])
+}
+
 pub struct RowBody {
     pub thumb: Thumb,
     pub line: NodeId,
@@ -4939,7 +5046,8 @@ pub struct RowBody {
     name: NodeId,
     meta: NodeId,
     compact: bool,
-    shown: Option<(String, bool, String)>,
+    clash: Option<Hint>,
+    shown: Option<(String, bool, String, String)>,
 }
 
 impl RowBody {
@@ -4969,7 +5077,7 @@ impl RowBody {
             }
             None => (parent, parent),
         };
-        let tip = HintProps { tip: Some(entry.name.clone()), placement: Placement::Bottom, wrap: None };
+        let tip = HintProps { tip: Some(name_tip(entry)), placement: Placement::Bottom, wrap: None };
         let hint = Hint::plant(cx, line, tip);
         let (name, meta) = match cx.scene() {
             Some(scene) => {
@@ -4983,19 +5091,20 @@ impl RowBody {
             }
             None => (parent, parent),
         };
-        let mut body = RowBody { thumb, line, hint, name, meta, compact, shown: None };
+        let mut body = RowBody { thumb, line, hint, name, meta, compact, clash: None, shown: None };
         body.set(cx, entry);
         body
     }
 
-    // Updates the thumbnail, name and meta line, redrawing text only when they changed.
+    // Updates the thumbnail, name, clash pill and meta line, redrawing text only when they changed.
     pub fn set(&mut self, cx: &mut Cx, entry: &ModEntry) {
         self.thumb.set(cx, entry.thumbnail_url.as_deref(), !entry.enabled);
-        let shown = (entry.name.clone(), entry.enabled, meta_line(entry));
+        self.set_clash(cx, entry);
+        let shown = (entry.name.clone(), entry.enabled, meta_line(entry), name_tip(entry));
         if self.shown.as_ref() == Some(&shown) {
             return;
         }
-        let tip = HintProps { tip: Some(entry.name.clone()), placement: Placement::Bottom, wrap: None };
+        let tip = HintProps { tip: Some(shown.3.clone()), placement: Placement::Bottom, wrap: None };
         self.hint.set(cx, tip);
         if let Some(scene) = cx.scene() {
             let tint = if entry.enabled { white(1.0) } else { white(0.55) };
@@ -5010,13 +5119,47 @@ impl RowBody {
         self.shown = Some(shown);
     }
 
-    // Passes the event to the name's tooltip and the thumbnail, telling whether either took it.
-    pub fn event(&mut self, cx: &mut Cx, event: &Event) -> bool {
-        self.hint.event(cx, event) | self.thumb.event(cx, event)
+    // Shows the calm clash pill beside the name of a switched-on mod that shares textures, at the full size only.
+    fn set_clash(&mut self, cx: &mut Cx, entry: &ModEntry) {
+        let wanted = !self.compact && entry.enabled && !entry.clashes_with.is_empty();
+        let tip = HintProps { tip: Some(clash_tip(entry)), placement: Placement::Bottom, wrap: None };
+        match (wanted, self.clash.as_mut()) {
+            (true, Some(hint)) => hint.set(cx, tip),
+            (true, None) => {
+                let hint = Hint::plant(cx, self.line, tip);
+                if let Some(scene) = cx.scene() {
+                    scene.set_style(hint.node, Style { shrink: 0.0, ..flow() });
+                    let tint = |a: f32| Color { a, ..WARNING };
+                    let plain = plate(tint(0.1), Some((tint(0.4), false)), 0.0);
+                    let look = BoxLook { radius: pill(10.5 * 1.5 + 4.0), ..plain };
+                    let chip = scene.add(hint.node, Content::Box(look));
+                    scene.set_style(chip, Style { padding: pad(9.0, 2.0), ..flow() });
+                    let text = scene.add(chip, plain_text());
+                    scene.set_style(text, flow());
+                    let words = label(&t("mods.row.clash"), super::sans(10.5, 500), white(0.85));
+                    scene.set_content(text, Content::Text(words));
+                }
+                self.clash = Some(hint);
+            }
+            (false, _) => {
+                if let Some(hint) = self.clash.take() {
+                    hint.remove(cx);
+                }
+            }
+        }
     }
 
-    // Removes the chip together with its tooltip.
+    // Passes the event to the name's and clash pill's tooltips and the thumbnail, telling whether any took it.
+    pub fn event(&mut self, cx: &mut Cx, event: &Event) -> bool {
+        let clash = self.clash.as_mut().is_some_and(|hint| hint.event(cx, event));
+        self.hint.event(cx, event) | clash | self.thumb.event(cx, event)
+    }
+
+    // Removes the chip together with its tooltips.
     pub fn remove(self, cx: &mut Cx) {
+        if let Some(hint) = self.clash {
+            hint.remove(cx);
+        }
         self.hint.remove(cx);
     }
 }
@@ -5422,9 +5565,10 @@ pub struct Badge {
     update: Option<ModUpdate>,
 }
 
-// Returns the update badge's tooltip, naming the new version when it is known.
+// Returns the update badge's tooltip, naming the new version when it is known or the removed file.
 fn badge_tip(update: &ModUpdate) -> HintProps {
     let tip = match update.version.as_deref() {
+        _ if update.removed => t("mods.row.fileRemovedTitle"),
         Some(version) => tv("mods.row.updateVersionTitle", &[("version", Arg::Text(version.to_string()))]),
         None => t("mods.row.updateTitle"),
     };
@@ -5461,6 +5605,7 @@ impl Badge {
         }
         self.hint.set(cx, badge_tip(update));
         let shown = match update.version.as_deref() {
+            _ if update.removed => t("mods.row.fileRemoved"),
             Some(version) => tv("mods.row.updateBadgeVersion", &[("version", Arg::Text(version.to_string()))]),
             None => t("common.update"),
         };

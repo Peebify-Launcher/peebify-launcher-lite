@@ -198,12 +198,20 @@ fn elsewhere_notice(registered: &std::path::Path) -> String {
     )
 }
 
-// Adds a truncated folder path that shows in full on hover.
-fn path_line(ui_: &mut egui::Ui, path: &str) {
-    ui_.add(
-        egui::Label::new(RichText::new(path).size(ui::text::MD).color(ui::tx(0.80))).truncate(),
-    )
-    .on_hover_text(path);
+// Draws the card naming the install folder, its path in full on hover and an optional size or problem line.
+fn path_card(ui_: &mut egui::Ui, label: &str, path: &str, line: Option<(String, egui::Color32)>) {
+    ui::card(ui_, ui::Tone::Plain, 15, |card| {
+        ui::meta_label(card, label);
+        card.add_space(6.0);
+        card.add(
+            egui::Label::new(RichText::new(path).font(ui::mono_font(ui::text::MD)).color(ui::tx(0.85))).truncate(),
+        )
+        .on_hover_text(path);
+        if let Some((line, color)) = line {
+            card.add_space(6.0);
+            card.label(RichText::new(line).size(12.0).color(color));
+        }
+    });
 }
 
 impl WizardApp {
@@ -483,7 +491,11 @@ impl eframe::App for WizardApp {
                 badge: ui::Badge::Done,
                 ..rail
             },
-            Screen::Warnings => ui::Rail { step: Some(ui::Step::Ready), ..rail },
+            Screen::Warnings => ui::Rail {
+                step: Some(ui::Step::Ready),
+                badge: ui::Badge::Warnings,
+                ..rail
+            },
             Screen::Failed => ui::Rail {
                 error: true,
                 muted: true,
@@ -509,9 +521,9 @@ impl eframe::App for WizardApp {
 }
 
 impl WizardApp {
-    // Draws the Welcome page with its notices, the target folder and the Install and Customize buttons.
+    // Draws the Welcome page with its notices, the target folder card and the Install and Customize buttons.
     fn page_welcome(&mut self, ui_: &mut egui::Ui) {
-        ui::page_title(ui_, 16.0, "Setup", 29.0);
+        ui::page_title(ui_, ui::PAGE_TITLE_GAP, "Setup", ui::PAGE_TITLE_SIZE);
 
         let (replacing, elsewhere, blocker, size) = match self.shown_check() {
             Some(check) => (
@@ -539,50 +551,41 @@ impl WizardApp {
         notices.extend(elsewhere);
 
         ui_.scope(|g| {
-            g.add_space(14.0);
+            g.add_space(12.0);
             ui::paragraph(
                 g,
                 "Let's begin the setup and make the official launchers irrelevant, \
                  feel free to fill out your preferences along the way.",
                 ui::text::BODY,
                 ui::tx(0.68),
-                340.0,
+                380.0,
             );
             for (i, notice) in notices.iter().enumerate() {
-                g.add_space(if i == 0 { 16.0 } else { 10.0 });
+                g.add_space(if i == 0 { 20.0 } else { 10.0 });
                 ui::bullet_row(g, ui::NOTICE, notice);
             }
         });
 
         let ok = self.install_ready();
         let path = self.target_path();
+        let line = match (blocker, size) {
+            (Some(blocker), _) => Some((blocker, ui::DANGER_TEXT)),
+            (None, Some(size)) => Some((size, ui::tx(0.55))),
+            (None, None) => None,
+        };
+        ui::float_block(ui_, egui::Id::unique("welcome-path"), ui::ACTIONS_RESERVE, 0.5, |g| {
+            path_card(g, "Goes to", &path, line);
+        });
         let mut start = false;
         let mut customize = false;
         ui::footer(ui_, |foot| {
-            foot.scope(|foot| {
-                ui::action_row(foot, true, |row| {
-                    start = row
-                        .add_enabled_ui(ok, |row| ui::primary_button(row, "Install"))
-                        .inner
-                        .clicked();
-                    row.add_space(10.0);
-                    customize = ui::secondary_button(row, "Customize").clicked();
-                });
-            });
-            foot.add_space(14.0);
-            foot.scope(|foot| {
-                if let Some(blocker) = blocker {
-                    ui::caption(foot, blocker, ui::DANGER_TEXT);
-                    foot.add_space(3.0);
-                } else if let Some(size) = size {
-                    ui::caption(foot, size, ui::tx(0.56));
-                    foot.add_space(3.0);
-                }
-                path_line(foot, &path);
-                foot.add_space(3.0);
-                ui::meta_label(foot, "Goes to");
-                foot.add_space(14.0);
-                ui::hairline(foot);
+            ui::action_row(foot, false, |row| {
+                start = row
+                    .add_enabled_ui(ok, |row| ui::secondary_button(row, "Install"))
+                    .inner
+                    .clicked();
+                row.add_space(10.0);
+                customize = ui::secondary_button(row, "Customize").clicked();
             });
         });
 
@@ -595,16 +598,16 @@ impl WizardApp {
 
     // Draws the Preferences page with the folder field, Browse, the option boxes and Install.
     fn page_options(&mut self, ui_: &mut egui::Ui, frame: &eframe::Frame) {
-        ui::page_title(ui_, 8.0, "Preferences", 22.0);
+        ui::page_title(ui_, ui::PAGE_TITLE_GAP, "Preferences", ui::PAGE_TITLE_SIZE);
 
         ui_.scope(|g| {
-            g.add_space(18.0);
+            g.add_space(22.0);
             g.label(
                 RichText::new("Install folder")
                     .size(ui::text::SM)
                     .color(ui::tx(0.60)),
             );
-            g.add_space(7.0);
+            g.add_space(8.0);
             g.horizontal(|row| {
                 row.spacing_mut().item_spacing.x = 0.0;
                 let width = row.available_width() - 8.0 - 84.0;
@@ -628,17 +631,17 @@ impl WizardApp {
                     }
                 }
             });
-            g.add_space(7.0);
+            g.add_space(8.0);
             self.target_feedback(g);
         });
 
         ui_.scope(|g| {
-            g.add_space(22.0);
+            g.add_space(26.0);
             ui::checkbox(g, &mut self.desktop_shortcut, "Desktop shortcut");
-            g.add_space(14.0);
+            g.add_space(16.0);
             ui::checkbox(g, &mut self.launch_after, "Open when finished");
             if self.vc_redist_missing {
-                g.add_space(14.0);
+                g.add_space(16.0);
                 ui::checkbox(g, &mut self.install_vc_redist, "Visual C++ runtime");
                 g.add_space(3.0);
                 ui::sub_note(
@@ -653,18 +656,16 @@ impl WizardApp {
         let mut back = false;
         let mut start = false;
         ui::footer(ui_, |foot| {
-            foot.scope(|foot| {
-                ui::action_row_split(
-                    foot,
-                    |left| back = ui::secondary_button(left, "Back").clicked(),
-                    |right| {
-                        start = right
-                            .add_enabled_ui(ok, |row| ui::primary_button(row, "Install"))
-                            .inner
-                            .clicked();
-                    },
-                );
-            });
+            ui::action_row_split(
+                foot,
+                |left| back = ui::secondary_button(left, "Back").clicked(),
+                |right| {
+                    start = right
+                        .add_enabled_ui(ok, |row| ui::secondary_button(row, "Install"))
+                        .inner
+                        .clicked();
+                },
+            );
         });
 
         if back {
@@ -728,7 +729,7 @@ impl WizardApp {
 
     // Draws the progress page with the paced bar and a Cancel button until the install commits.
     fn page_progress(&mut self, ui_: &mut egui::Ui) {
-        ui::page_title(ui_, 14.0, "Installing", 25.0);
+        ui::page_title(ui_, ui::PAGE_TITLE_GAP, "Installing", ui::PAGE_TITLE_SIZE);
         let percent = self.pacer.percent();
         let label = if self.cancelling {
             "Stopping…"
@@ -736,26 +737,26 @@ impl WizardApp {
             self.pacer.phase()
         }
         .to_string();
-        ui::progress_block(ui_, "install-progress", &label, percent);
+        ui::float_block(ui_, egui::Id::unique("install-progress-block"), ui::ACTIONS_RESERVE, 0.5, |g| {
+            ui::progress_block(g, "install-progress", &label, percent);
+        });
 
         let stoppable = !self.cancelling && !self.committed && self.rx.is_some();
         let mut stop = false;
         if self.rx.is_some() {
             ui::footer(ui_, |foot| {
-                foot.scope(|foot| {
-                    ui::action_row(foot, true, |row| {
-                        let button = row
-                            .add_enabled_ui(stoppable, |row| ui::secondary_button(row, "Cancel"))
-                            .inner;
-                        let button = if self.committed {
-                            button.on_disabled_hover_text(
-                                "Too late to cancel now, setup is finishing up.",
-                            )
-                        } else {
-                            button
-                        };
-                        stop = button.clicked();
-                    });
+                ui::action_row(foot, false, |row| {
+                    let button = row
+                        .add_enabled_ui(stoppable, |row| ui::secondary_button(row, "Cancel"))
+                        .inner;
+                    let button = if self.committed {
+                        button.on_disabled_hover_text(
+                            "Too late to cancel now, setup is finishing up.",
+                        )
+                    } else {
+                        button
+                    };
+                    stop = button.clicked();
                 });
             });
         }
@@ -767,7 +768,7 @@ impl WizardApp {
 
     // Draws the finished page with Launch or a closing countdown and an Open folder button.
     fn page_done(&mut self, ui_: &mut egui::Ui, ctx: &egui::Context) {
-        ui::page_title(ui_, 16.0, "All set", 32.0);
+        ui::page_title(ui_, ui::PAGE_TITLE_GAP, "All set", ui::PAGE_TITLE_SIZE);
         let launched = self.launched_at.is_some();
         ui_.scope(|g| {
             g.add_space(12.0);
@@ -780,7 +781,7 @@ impl WizardApp {
                 },
                 ui::text::BODY,
                 ui::tx(0.68),
-                330.0,
+                380.0,
             );
         });
 
@@ -799,23 +800,16 @@ impl WizardApp {
         };
 
         let path = self.target_path();
+        ui::float_block(ui_, egui::Id::unique("done-path"), ui::ACTIONS_RESERVE, 0.5, |g| {
+            path_card(g, "Installed at", &path, None);
+        });
         let mut primary = false;
         let mut open_folder = false;
         ui::footer(ui_, |foot| {
-            foot.scope(|foot| {
-                ui::action_row(foot, true, |row| {
-                    primary = ui::primary_button(row, &label).clicked();
-                    row.add_space(10.0);
-                    open_folder = ui::secondary_button(row, "Open folder").clicked();
-                });
-            });
-            foot.add_space(14.0);
-            foot.scope(|foot| {
-                path_line(foot, &path);
-                foot.add_space(3.0);
-                ui::meta_label(foot, "Installed at");
-                foot.add_space(14.0);
-                ui::hairline(foot);
+            ui::action_row(foot, false, |row| {
+                primary = ui::secondary_button(row, &label).clicked();
+                row.add_space(10.0);
+                open_folder = ui::secondary_button(row, "Open folder").clicked();
             });
         });
 
@@ -837,7 +831,7 @@ impl WizardApp {
 
     // Draws the installed with errors page, listing warnings with Finish, Open folder and Open log.
     fn page_warnings(&mut self, ui_: &mut egui::Ui, ctx: &egui::Context) {
-        ui::page_title(ui_, 12.0, "Installed, but with errors", 28.0);
+        ui::page_title(ui_, ui::PAGE_TITLE_GAP, "Installed, but with errors", ui::PAGE_TITLE_SIZE);
         let warnings = self.warnings.clone();
         ui_.scope(|g| {
             g.add_space(20.0);
@@ -847,9 +841,9 @@ impl WizardApp {
                 g,
                 "Nothing here stops the launcher from running, so feel free to ignore and \
                  gamble away.",
-                ui::text::BASE,
-                ui::tx(0.62),
-                330.0,
+                ui::text::BODY,
+                ui::tx(0.68),
+                380.0,
             );
         });
 
@@ -857,17 +851,15 @@ impl WizardApp {
         let mut open_folder = false;
         let mut open_log = false;
         ui::footer(ui_, |foot| {
-            foot.scope(|foot| {
-                ui::action_row_split(
-                    foot,
-                    |left| open_log = ui::link(left, "Open log").clicked(),
-                    |right| {
-                        close = ui::primary_button(right, "Finish").clicked();
-                        right.add_space(10.0);
-                        open_folder = ui::secondary_button(right, "Open folder").clicked();
-                    },
-                );
-            });
+            ui::action_row_split(
+                foot,
+                |left| open_log = ui::link(left, "Open log").clicked(),
+                |right| {
+                    close = ui::secondary_button(right, "Finish").clicked();
+                    right.add_space(10.0);
+                    open_folder = ui::secondary_button(right, "Open folder").clicked();
+                },
+            );
         });
 
         if open_log {

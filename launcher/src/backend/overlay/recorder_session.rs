@@ -2,7 +2,8 @@
 // Everything one clip needs while it records: the capture pool, the GPU converter, the
 // encoder and the audio mixer. The frame loop and the finishing steps live in its impl.
 
-use std::path::PathBuf;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -23,9 +24,10 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::Audio::{
-    eCapture, eConsole, eRender, ActivateAudioInterfaceAsync, EDataFlow, IActivateAudioInterfaceAsyncOperation,
-    IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient,
-    IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
+    eCapture, eCommunications, eConsole, eRender, ActivateAudioInterfaceAsync, EDataFlow, ERole,
+    IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
+    IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator,
+    MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
     AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
     AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
@@ -41,7 +43,10 @@ use windows::Win32::Media::MediaFoundation::{
     MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_D3D_MANAGER, MF_TRANSCODE_CONTAINERTYPE,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IStream, CLSCTX_ALL, COINIT_MULTITHREADED,
+};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 use windows::Win32::System::Variant::VT_BLOB;
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
@@ -51,10 +56,17 @@ use crate::backend::overlay::capture::Region;
 use crate::backend::overlay::recorder;
 use crate::backend::overlay::recorder::{
     audio_target, audio_warning, build_converter, configure_encoder, crop_region, denied_by_windows, discard,
-    encoding_params, frames_since, is_disk_full, now_qpc_100ns, pack, partial_path, plan_frame, subtype_for,
-    sweep_partials, tag_bt709, target_bitrate, Command, Discard, RecSettings, AUDIO_BYTES_PER_SECOND,
-    AUDIO_CHUNK_FRAMES, AUDIO_READY_WAIT, REGION_CHECK, RING, SLEEP_GAP_100NS,
+    encoding_params, frames_since, is_disk_full, join_segments, now_qpc_100ns, pack, partial_path, peak_bitrate,
+    plan_frame, stream_len, subtype_for, sweep_partials, tag_bt709, target_bitrate, Command, Discard, RecSettings,
+    Segment, SendBox, AUDIO_BYTES_PER_SECOND, AUDIO_CHUNK_FRAMES, AUDIO_READY_WAIT, REGION_CHECK, RING,
+    SLEEP_GAP_100NS,
 };
+use crate::backend::system::host::App;
+
+const DISK_RESERVE: u64 = 2 << 30;
+const SPACE_CHECK: Duration = Duration::from_secs(5);
+const LONGEST_CLIP: Duration = Duration::from_secs(4 * 60 * 60);
+const LOW_SPACE: &str = "Recording stopped because the drive the clips are saved to has less than 2 GB free.";
 
 pub(super) struct Session {
     pub(super) path: PathBuf,
@@ -86,6 +98,8 @@ pub(super) struct Session {
     source: (u32, u32),
     region: Region,
     region_checked: std::time::Instant,
+    space_checked: Instant,
+    started: Instant,
     output: (u32, u32),
     slot: usize,
     origin: Option<u64>,
@@ -103,17 +117,28 @@ pub(super) struct Session {
     decimated: u64,
     skipped: u64,
     audio_failures: u64,
+    replay: Option<Ring>,
+    slept: bool,
 }
 
 impl Session {
-    // Sets up a clip's capture, converter, encoder and audio, refusing a game in exclusive fullscreen.
-    pub(super) fn begin(hwnd: i64, game_id: &str, settings: &RecSettings) -> Result<Self, String> {
+    // Sets up a clip's capture, encoder and audio, or the replay buffer's when given the app, refusing fullscreen.
+    pub(super) fn begin(
+        hwnd: i64,
+        game_id: &str,
+        settings: &RecSettings,
+        replay: Option<&App>,
+    ) -> Result<Self, String> {
         let raw = hwnd as *mut core::ffi::c_void;
         if super::windows::is_exclusive_fullscreen(raw) {
             return Err(
                 "The game is in exclusive fullscreen, which Windows cannot record. Switch it to Borderless or Windowed."
                     .to_string(),
             );
+        }
+        let free = crate::backend::system::fs_util::free_bytes_for(&settings.directory);
+        if replay.is_none() && free.is_some_and(|free| free < DISK_RESERVE) {
+            return Err("The drive the clips are saved to has less than 2 GB free. Free up space, then record.".into());
         }
 
         unsafe {
@@ -210,11 +235,15 @@ impl Session {
             let directory = settings
                 .directory
                 .join(super::capture::game_folder(game_id));
-            std::fs::create_dir_all(&directory).map_err(|e| {
-                super::capture::save_error("Could not create the captures folder", &directory, &e)
-            })?;
-            sweep_partials(&directory, &settings.directory);
-            let path = super::capture::capture_path(&directory, game_id, "mp4");
+            let path = if replay.is_some() {
+                PathBuf::new()
+            } else {
+                std::fs::create_dir_all(&directory).map_err(|e| {
+                    super::capture::save_error("Could not create the captures folder", &directory, &e)
+                })?;
+                sweep_partials(&directory, &settings.directory);
+                super::capture::capture_path(&directory, game_id, "mp4")
+            };
 
             let attrs = recorder::create_attributes(4)
                 .map_err(|e| format!("could not prepare the recorder: {e}"))?;
@@ -243,21 +272,27 @@ impl Session {
                 .iter()
                 .flat_map(|codec| [(*codec, true), (*codec, false)]);
             for (attempt, (codec, color)) in attempts.enumerate() {
-                let partial = partial_path(&path, attempt);
-                let wide = crate::backend::system::process::wide_path(&partial);
-                let writer = recorder::create_sink_writer(&wide, &attrs).map_err(|e| {
-                    if denied_by_windows(&e) {
-                        super::capture::blocked_message(&directory)
-                    } else {
-                        format!("could not create the video file: {e}")
-                    }
-                })?;
+                let (writer, memory, partial) = if replay.is_some() {
+                    let (writer, memory) = memory_writer(&attrs)?;
+                    (writer, Some(memory), PathBuf::new())
+                } else {
+                    let partial = partial_path(&path, attempt);
+                    let wide = crate::backend::system::process::wide_path(&partial);
+                    let writer = recorder::create_sink_writer(&wide, &attrs).map_err(|e| {
+                        if denied_by_windows(&e) {
+                            super::capture::blocked_message(&directory)
+                        } else {
+                            format!("could not create the video file: {e}")
+                        }
+                    })?;
+                    (writer, None, partial)
+                };
                 let bitrate = target_bitrate(dst_w, dst_h, settings.fps, codec, &settings.quality);
                 match Self::add_video(&writer, codec, (dst_w, dst_h), settings.fps, bitrate, color)
                 {
                     Ok((stream, tuned)) => {
-                        pending.0 = Some(partial.clone());
-                        chosen = Some((writer, stream, codec, bitrate, tuned, color, partial));
+                        pending.0 = memory.is_none().then(|| partial.clone());
+                        chosen = Some((writer, stream, codec, bitrate, tuned, color, partial, memory));
                         break;
                     }
                     Err(e) => {
@@ -270,11 +305,13 @@ impl Session {
                         }
                         last = e;
                         drop(writer);
-                        discard(&partial);
+                        if memory.is_none() {
+                            discard(&partial);
+                        }
                     }
                 }
             }
-            let Some((writer, video_stream, codec, bitrate, tuned, color_tagged, partial)) = chosen
+            let Some((writer, video_stream, codec, bitrate, tuned, color_tagged, partial, memory)) = chosen
             else {
                 return Err(format!("This machine cannot encode video. {last}"));
             };
@@ -290,10 +327,14 @@ impl Session {
             let audio_names: Vec<String> = settings.audio.iter().map(|s| s.name.clone()).collect();
             let mut warnings = settings.warnings.clone();
 
+            let added = match replay {
+                Some(_) => Ok(None),
+                None => Self::add_audio(&writer).map(Some),
+            };
             let (audio_stream, audio, audio_rx) = if settings.audio.is_empty() {
                 (None, Vec::new(), None)
             } else {
-                match Self::add_audio(&writer) {
+                match added {
                     Ok(stream) => {
                         let (tx, rx) = std::sync::mpsc::channel();
                         let mut started = Vec::new();
@@ -330,7 +371,7 @@ impl Session {
                             );
                             (None, Vec::new(), None)
                         } else {
-                            (Some(stream), started, Some(rx))
+                            (stream, started, Some(rx))
                         }
                     }
                     Err(e) => {
@@ -348,12 +389,29 @@ impl Session {
                 .BeginWriting()
                 .map_err(|e| format!("could not start writing the video: {e}"))?;
             pending.0 = None;
+            let replay = match (replay, memory) {
+                (Some(app), Some(memory)) => {
+                    let spec = Spec {
+                        attrs: attrs.clone(),
+                        codec: codec.clone(),
+                        size: (dst_w, dst_h),
+                        fps: settings.fps,
+                        bitrate,
+                        color: color_tagged,
+                    };
+                    Some(Ring::start(app, spec, memory, game_id, &settings.directory))
+                }
+                _ => None,
+            };
 
             Ok(Self {
-                thumb: super::capture::thumb_path(&settings.directory, &path),
+                thumb: match replay {
+                    Some(_) => PathBuf::new(),
+                    None => super::capture::thumb_path(&settings.directory, &path),
+                },
                 path,
                 partial,
-                thumb_done: false,
+                thumb_done: replay.is_some(),
                 device,
                 winrt,
                 context,
@@ -379,6 +437,8 @@ impl Session {
                 source,
                 region,
                 region_checked: std::time::Instant::now(),
+                space_checked: Instant::now(),
+                started: Instant::now(),
                 output: (dst_w, dst_h),
                 slot: 0,
                 origin: None,
@@ -396,6 +456,8 @@ impl Session {
                 decimated: 0,
                 skipped: 0,
                 audio_failures: 0,
+                replay,
+                slept: false,
             })
         }
     }
@@ -481,7 +543,7 @@ impl Session {
     }
 
     // Adds the video stream to the writer, telling whether the rate control settings were taken.
-    unsafe fn add_video(
+    pub(super) unsafe fn add_video(
         writer: &IMFSinkWriter,
         codec: &str,
         size: (u32, u32),
@@ -510,7 +572,7 @@ impl Session {
     }
 
     // Adds the AAC audio stream fed with stereo PCM to the writer.
-    unsafe fn add_audio(writer: &IMFSinkWriter) -> Result<u32, String> {
+    pub(super) unsafe fn add_audio(writer: &IMFSinkWriter) -> Result<u32, String> {
         let out = Self::audio_type(&MFAudioFormat_AAC, AUDIO_BYTES_PER_SECOND)?;
         out.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0).ok();
         let stream = writer
@@ -525,22 +587,42 @@ impl Session {
         Ok(stream)
     }
 
-    // Runs the frame loop until a command, sleep, window close or resize ends it, with the reason.
-    pub(super) fn pump(&mut self, rx: &Receiver<Command>) -> Result<Option<String>, String> {
+    // Runs the frame loop until a command, sleep, window close or resize ends it, queueing commands meant for later.
+    pub(super) fn pump(
+        &mut self,
+        app: &App,
+        rx: &Receiver<Command>,
+        queue: &mut VecDeque<Command>,
+    ) -> Result<Option<String>, String> {
         let interval = std::time::Duration::from_micros(1_000_000 / self.fps.max(1) as u64 / 2);
         self.last_tick = now_qpc_100ns();
         loop {
+            let replaying = self.replay.is_some();
             match rx.try_recv() {
-                Ok(Command::Toggle { .. }) | Ok(Command::Stop) | Ok(Command::Shutdown) => {
-                    return Ok(None)
+                Ok(Command::SaveReplay) if replaying => self.save_replay(app),
+                Ok(Command::SaveReplay) => {
+                    let error = "Instant replay pauses while a clip records.";
+                    let _ = app.emit("overlay-replay-failed", serde_json::json!({ "error": error }));
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => return Ok(None),
+                Ok(Command::Stop) if replaying => {}
+                Ok(command @ (Command::Replay { .. } | Command::ReplayOff)) if !replaying => queue.push_back(command),
+                Ok(command) => {
+                    if replaying {
+                        queue.push_back(command);
+                    }
+                    return Ok(None);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    queue.push_back(Command::Shutdown);
+                    return Ok(None);
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
 
             let now = now_qpc_100ns();
             let gap = now.saturating_sub(self.last_tick);
             if gap > SLEEP_GAP_100NS {
+                self.slept = true;
                 self.audio_cap = self
                     .origin
                     .map(|origin| frames_since(self.last_tick, origin));
@@ -559,6 +641,9 @@ impl Session {
                 return Ok(Some(
                     "Recording stopped because the game window closed.".to_string(),
                 ));
+            }
+            if let Some(reason) = self.out_of_room() {
+                return Ok(Some(reason));
             }
 
             self.drain_audio(false);
@@ -602,6 +687,26 @@ impl Session {
                 Err(_) => std::thread::sleep(interval),
             }
         }
+    }
+
+    // Returns why the clip must end now: its drive is nearly full, checked every few seconds, or it is too long.
+    fn out_of_room(&mut self) -> Option<String> {
+        if self.replay.is_some() {
+            return None;
+        }
+        if self.started.elapsed() >= LONGEST_CLIP {
+            log::info!("recorder: the clip reached {} hours, ending it", LONGEST_CLIP.as_secs() / 3600);
+            return Some("Recording stopped because the clip reached 4 hours.".to_string());
+        }
+        if self.space_checked.elapsed() < SPACE_CHECK {
+            return None;
+        }
+        self.space_checked = Instant::now();
+        let free = crate::backend::system::fs_util::free_bytes_for(&self.partial)?;
+        (free < DISK_RESERVE).then(|| {
+            log::warn!("recorder: only {} MB free on the clip's drive, ending the clip", free >> 20);
+            LOW_SPACE.to_string()
+        })
     }
 
     // Rebuilds the converter when the game area inside the window has changed.
@@ -697,7 +802,7 @@ impl Session {
                 return Ok(());
             }
 
-            if !self.thumb_done {
+            if !self.thumb_done && slot >= i64::from(self.fps / 2) {
                 self.thumb_done = true;
                 self.snapshot_thumbnail(&bgra);
             }
@@ -742,7 +847,7 @@ impl Session {
         Ok(())
     }
 
-    // Saves the clip's thumbnail from the first frame on a background thread.
+    // Saves the clip's thumbnail from the frame half a second in, on a background thread.
     unsafe fn snapshot_thumbnail(&self, texture: &ID3D11Texture2D) {
         let Ok(frame) = super::capture::read_texture(
             &self.device,
@@ -764,8 +869,17 @@ impl Session {
         });
     }
 
-    // Queues one ring texture to the encoder for a run of frame slots.
-    unsafe fn submit(&self, index: usize, slot: i64, span: i64) -> Result<(), String> {
+    // Queues one ring texture to the encoder for a run of frame slots, starting the next replay segment when due.
+    unsafe fn submit(&mut self, index: usize, slot: i64, span: i64) -> Result<(), String> {
+        let mut time = slot;
+        if let Some(base) = self.replay.as_ref().map(|ring| ring.base) {
+            let length = slot - base;
+            let segment = SEGMENT_SECONDS * i64::from(self.fps.max(1));
+            if length >= segment && !self.rotate(slot, false) && length >= segment * 4 {
+                return Err("the replay could not start its next segment".to_string());
+            }
+            time = slot - self.replay.as_ref().map_or(0, |ring| ring.base);
+        }
         let buffer: IMFMediaBuffer =
             recorder::create_dxgi_surface_buffer(&ID3D11Texture2D::IID, &self.nv12[index], 0)
                 .map_err(|e| format!("could not wrap the frame: {e}"))?;
@@ -780,7 +894,7 @@ impl Session {
             .AddBuffer(&buffer)
             .map_err(|e| format!("could not queue the frame: {e}"))?;
         let ticks = 10_000_000i64 / self.fps.max(1) as i64;
-        sample.SetSampleTime(slot * ticks).ok();
+        sample.SetSampleTime(time * ticks).ok();
         sample.SetSampleDuration(span.max(1) * ticks).ok();
         self.writer
             .WriteSample(self.video_stream, &sample)
@@ -796,7 +910,7 @@ impl Session {
 
     // Mixes the audio that has arrived and writes it up to the current target.
     fn drain_audio(&mut self, flush: bool) {
-        let (Some(stream), Some(origin)) = (self.audio_stream, self.origin) else {
+        let Some(origin) = self.origin.filter(|_| self.audio_rx.is_some()) else {
             return;
         };
         let sources = self.audio_names.len();
@@ -820,7 +934,13 @@ impl Session {
         }
 
         let pcm = mixer.take(up_to);
-        if !pcm.is_empty() {
+        if pcm.is_empty() {
+            return;
+        }
+        if let Some(ring) = self.replay.as_mut() {
+            self.audio_written += (pcm.len() / CHANNELS as usize) as u64;
+            ring.keep_pcm(&pcm);
+        } else if let Some(stream) = self.audio_stream {
             self.write_audio(stream, &pcm);
         }
     }
@@ -846,40 +966,8 @@ impl Session {
     }
 
     // Copies one chunk of PCM into a sample and writes it to the audio stream.
-    unsafe fn write_audio_sample(
-        &self,
-        stream: u32,
-        pcm: &[i16],
-        time: u64,
-        duration: u64,
-    ) -> Result<(), String> {
-        let bytes: &[u8] =
-            std::slice::from_raw_parts(pcm.as_ptr() as *const u8, std::mem::size_of_val(pcm));
-        let len = u32::try_from(bytes.len()).map_err(|_| "the audio chunk is too large")?;
-        let buffer = recorder::create_memory_buffer(len)
-            .map_err(|e| format!("no audio buffer: {e}"))?;
-        let mut target: *mut u8 = std::ptr::null_mut();
-        let mut max = 0u32;
-        buffer
-            .Lock(&mut target, Some(&mut max), None)
-            .map_err(|e| format!("could not lock the audio buffer: {e}"))?;
-        if target.is_null() || (max as usize) < bytes.len() {
-            let _ = buffer.Unlock();
-            return Err("the audio buffer is too small".to_string());
-        }
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), target, bytes.len());
-        let _ = buffer.Unlock();
-        let _ = buffer.SetCurrentLength(len);
-
-        let sample = recorder::create_sample().map_err(|e| format!("no audio sample: {e}"))?;
-        sample
-            .AddBuffer(&buffer)
-            .map_err(|e| format!("could not queue the audio: {e}"))?;
-        sample.SetSampleTime(time as i64).ok();
-        sample.SetSampleDuration(duration as i64).ok();
-        self.writer
-            .WriteSample(stream, &sample)
-            .map_err(|e| format!("could not write the audio: {e}"))
+    unsafe fn write_audio_sample(&self, stream: u32, pcm: &[i16], time: u64, duration: u64) -> Result<(), String> {
+        write_pcm_sample(&self.writer, stream, pcm, time, duration)
     }
 
     // Stops the audio, flushes it and finalizes the file, returning the clip length in milliseconds.
@@ -906,7 +994,10 @@ impl Session {
                 }
             }
         }
-        let finalized = unsafe { self.writer.Finalize() };
+        let finalized = match self.replay {
+            Some(_) => Ok(()),
+            None => unsafe { self.writer.Finalize() },
+        };
         if let Some(token) = self.closed_token.take() {
             let _ = self.item.RemoveClosed(token);
         }
@@ -923,6 +1014,345 @@ impl Session {
             });
         }
         Ok((self.last_slot as u64 + 1) * 1000 / self.fps.max(1) as u64)
+    }
+}
+
+// Copies one chunk of PCM into a sample and writes it to an audio stream of the writer.
+pub(super) unsafe fn write_pcm_sample(
+    writer: &IMFSinkWriter,
+    stream: u32,
+    pcm: &[i16],
+    time: u64,
+    duration: u64,
+) -> Result<(), String> {
+    let bytes: &[u8] =
+        std::slice::from_raw_parts(pcm.as_ptr() as *const u8, std::mem::size_of_val(pcm));
+    let len = u32::try_from(bytes.len()).map_err(|_| "the audio chunk is too large")?;
+    let buffer = recorder::create_memory_buffer(len)
+        .map_err(|e| format!("no audio buffer: {e}"))?;
+    let mut target: *mut u8 = std::ptr::null_mut();
+    let mut max = 0u32;
+    buffer
+        .Lock(&mut target, Some(&mut max), None)
+        .map_err(|e| format!("could not lock the audio buffer: {e}"))?;
+    if target.is_null() || (max as usize) < bytes.len() {
+        let _ = buffer.Unlock();
+        return Err("the audio buffer is too small".to_string());
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), target, bytes.len());
+    let _ = buffer.Unlock();
+    let _ = buffer.SetCurrentLength(len);
+
+    let sample = recorder::create_sample().map_err(|e| format!("no audio sample: {e}"))?;
+    sample
+        .AddBuffer(&buffer)
+        .map_err(|e| format!("could not queue the audio: {e}"))?;
+    sample.SetSampleTime(time as i64).ok();
+    sample.SetSampleDuration(duration as i64).ok();
+    writer
+        .WriteSample(stream, &sample)
+        .map_err(|e| format!("could not write the audio: {e}"))
+}
+
+// ------------ Instant Replay ------------
+// While instant replay is on, the encoder writes five-second MP4 segments into memory. A finisher thread seals each
+// one and keeps the last half minute, and a save joins them with the mixed audio of the same span into a clip.
+const REPLAY_SECONDS: i64 = 30;
+const SEGMENT_SECONDS: i64 = 5;
+const PCM_SECONDS: u64 = (REPLAY_SECONDS + 3 * SEGMENT_SECONDS) as u64;
+const PREBUILD_WAIT: Duration = Duration::from_secs(3);
+
+#[derive(Clone)]
+struct Spec {
+    attrs: windows::Win32::Media::MediaFoundation::IMFAttributes,
+    codec: String,
+    size: (u32, u32),
+    fps: u32,
+    bitrate: u32,
+    color: bool,
+}
+
+type Built = (IMFSinkWriter, IStream, u32);
+
+enum Job {
+    Seal { writer: IMFSinkWriter, stream: IStream, first: i64, last: i64 },
+    Save { end: i64, pcm_from: u64, pcm: Vec<i16>, path: PathBuf },
+}
+
+struct Ring {
+    spec: Spec,
+    stream: IStream,
+    base: i64,
+    next: Option<Receiver<SendBox<Result<Built, String>>>>,
+    jobs: Sender<SendBox<Job>>,
+    pcm: VecDeque<i16>,
+    game_id: String,
+    root: PathBuf,
+}
+
+impl Ring {
+    // Starts the finisher thread and the next segment's encoder for a replay that has begun writing its first one.
+    fn start(app: &App, spec: Spec, stream: IStream, game_id: &str, root: &Path) -> Self {
+        let (jobs, rx) = std::sync::mpsc::channel();
+        let cap = u64::from(peak_bitrate(spec.bitrate)) / 8 * (REPLAY_SECONDS + 2 * SEGMENT_SECONDS) as u64;
+        let (app, folder, fps) = (app.clone(), root.to_path_buf(), spec.fps);
+        let spawned = std::thread::Builder::new()
+            .name("overlay-replay".into())
+            .spawn(move || finisher(app, folder, fps, cap, rx));
+        if let Err(e) = spawned {
+            log::warn!("recorder: the replay could not start its finisher ({e})");
+        }
+        let next = Some(prebuild(&spec));
+        Self {
+            spec,
+            stream,
+            base: 0,
+            next,
+            jobs,
+            pcm: VecDeque::new(),
+            game_id: game_id.to_string(),
+            root: root.to_path_buf(),
+        }
+    }
+
+    // Keeps newly mixed audio, dropping what is older than the replay can use.
+    fn keep_pcm(&mut self, pcm: &[i16]) {
+        self.pcm.extend(pcm.iter().copied());
+        let most = (PCM_SECONDS * u64::from(SAMPLE_RATE * CHANNELS)) as usize;
+        if self.pcm.len() > most {
+            let extra = self.pcm.len() - most;
+            self.pcm.drain(..extra);
+        }
+    }
+}
+
+// Creates a sink writer that writes an MP4 into memory, with the memory it writes to.
+unsafe fn memory_writer(
+    attrs: &windows::Win32::Media::MediaFoundation::IMFAttributes,
+) -> Result<(IMFSinkWriter, IStream), String> {
+    let memory = CreateStreamOnHGlobal(Default::default(), true)
+        .map_err(|e| format!("could not set aside memory for the replay: {e}"))?;
+    let bytes = recorder::create_byte_stream(&memory)?;
+    let writer = recorder::create_stream_sink_writer(&bytes, attrs)
+        .map_err(|e| format!("could not prepare the replay: {e}"))?;
+    Ok((writer, memory))
+}
+
+// Creates and starts the encoder for one replay segment.
+unsafe fn build_segment(spec: &Spec) -> Result<Built, String> {
+    let (writer, memory) = memory_writer(&spec.attrs)?;
+    let (video, tuned) = Session::add_video(&writer, &spec.codec, spec.size, spec.fps, spec.bitrate, spec.color)?;
+    configure_encoder(&writer, video, spec.bitrate, spec.fps, tuned);
+    writer.BeginWriting().map_err(|e| format!("could not start the replay segment: {e}"))?;
+    Ok((writer, memory, video))
+}
+
+// Builds the next segment's encoder on its own thread, so the frame loop never waits for one.
+fn prebuild(spec: &Spec) -> Receiver<SendBox<Result<Built, String>>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let spec = SendBox(spec.clone());
+    let spawned = std::thread::Builder::new().name("overlay-replay-encoder".into()).spawn(move || {
+        let spec = spec.into_inner();
+        unsafe {
+            let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            let started = recorder::start_up().is_ok();
+            let _ = tx.send(SendBox(build_segment(&spec)));
+            drop(spec);
+            if started {
+                recorder::shut_down();
+            }
+            if com {
+                CoUninitialize();
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        log::warn!("recorder: could not prepare the next replay segment ({e})");
+    }
+    rx
+}
+
+impl Session {
+    // Tells whether the game window closed during the session.
+    pub(super) fn window_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    // Starts a fresh replay segment at the slot and hands the old one to the finisher, telling whether it did.
+    fn rotate(&mut self, slot: i64, wait: bool) -> bool {
+        use std::sync::mpsc::RecvTimeoutError;
+        let Some(ring) = self.replay.as_mut() else {
+            return false;
+        };
+        let received = match ring.next.as_ref() {
+            Some(next) if wait => next.recv_timeout(PREBUILD_WAIT),
+            Some(next) => next.try_recv().map_err(|e| match e {
+                std::sync::mpsc::TryRecvError::Empty => RecvTimeoutError::Timeout,
+                std::sync::mpsc::TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
+            }),
+            None => Err(RecvTimeoutError::Disconnected),
+        };
+        let built = match received {
+            Ok(built) => built.into_inner(),
+            Err(RecvTimeoutError::Timeout) => return false,
+            Err(RecvTimeoutError::Disconnected) => {
+                ring.next = Some(prebuild(&ring.spec));
+                return false;
+            }
+        };
+        ring.next = Some(prebuild(&ring.spec));
+        let (writer, stream, video) = match built {
+            Ok(built) => built,
+            Err(e) => {
+                log::warn!("recorder: the next replay segment could not start ({e})");
+                return false;
+            }
+        };
+        let writer = std::mem::replace(&mut self.writer, writer);
+        let stream = std::mem::replace(&mut ring.stream, stream);
+        self.video_stream = video;
+        let _ = ring.jobs.send(SendBox(Job::Seal { writer, stream, first: ring.base, last: slot }));
+        ring.base = slot;
+        true
+    }
+
+    // Hands the replay's last half minute to the finisher to save as a clip, telling the overlay when it cannot.
+    fn save_replay(&mut self, app: &App) {
+        let refuse = |error: &str| {
+            let _ = app.emit("overlay-replay-failed", serde_json::json!({ "error": error }));
+        };
+        if self.last_slot < 0 {
+            return refuse("Nothing has been recorded yet.");
+        }
+        self.drain_audio(false);
+        let end = self.last_slot + 1;
+        if self.replay.as_ref().is_some_and(|ring| end > ring.base) && !self.rotate(end, true) {
+            return refuse("The replay could not be saved right now. Try again in a moment.");
+        }
+        let written = self.audio_written;
+        let Some(ring) = self.replay.as_mut() else {
+            return;
+        };
+        let directory = ring.root.join(super::capture::game_folder(&ring.game_id));
+        let path = super::capture::capture_path(&directory, &ring.game_id, "mp4");
+        let pcm: Vec<i16> = ring.pcm.iter().copied().collect();
+        let pcm_from = written.saturating_sub((pcm.len() / CHANNELS as usize) as u64);
+        log::info!("recorder: saving the instant replay as {}", path.display());
+        let _ = ring.jobs.send(SendBox(Job::Save { end, pcm_from, pcm, path }));
+    }
+}
+
+// Seals segments as they are handed over, keeps the last half minute of them and saves a clip when asked.
+fn finisher(app: App, root: PathBuf, fps: u32, cap: u64, jobs: Receiver<SendBox<Job>>) {
+    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+    let started = unsafe { recorder::start_up().is_ok() };
+    let mut kept: VecDeque<Segment> = VecDeque::new();
+    while let Ok(job) = jobs.recv() {
+        match job.into_inner() {
+            Job::Seal { writer, stream, first, last } => {
+                let sealed = unsafe { writer.Finalize() }
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| unsafe { stream_len(&stream) });
+                drop(writer);
+                match sealed {
+                    Ok(bytes) => {
+                        kept.push_back(Segment { stream, first, last, bytes });
+                        let spans: Vec<(i64, i64, u64)> = kept.iter().map(|s| (s.first, s.last, s.bytes)).collect();
+                        kept.drain(..surplus(&spans, fps, cap));
+                    }
+                    Err(e) => {
+                        log::warn!("recorder: a replay segment was lost, so the replay starts over ({e})");
+                        kept.clear();
+                    }
+                }
+            }
+            Job::Save { end, pcm_from, pcm, path } => save_clip(&app, &root, &kept, fps, end, (pcm_from, &pcm), &path),
+        }
+    }
+    drop(kept);
+    unsafe {
+        if started {
+            recorder::shut_down();
+        }
+        if com {
+            CoUninitialize();
+        }
+    }
+}
+
+// Returns how many of the oldest segments can go: those the last half minute no longer needs or past the cap.
+fn surplus(spans: &[(i64, i64, u64)], fps: u32, cap: u64) -> usize {
+    let Some(&(_, end, _)) = spans.last() else {
+        return 0;
+    };
+    let wanted = REPLAY_SECONDS * i64::from(fps.max(1));
+    let mut bytes: u64 = spans.iter().map(|s| s.2).sum();
+    let mut dropped = 0;
+    while dropped + 1 < spans.len() && (end - spans[dropped + 1].0 >= wanted || bytes > cap) {
+        bytes -= spans[dropped].2;
+        dropped += 1;
+    }
+    dropped
+}
+
+// Returns the mixed audio between two frame counts, silent where the kept audio does not reach back that far.
+fn replay_audio((pcm_from, pcm): (u64, &[i16]), from: u64, to: u64) -> Vec<i16> {
+    let channels = CHANNELS as usize;
+    let kept_to = pcm_from + (pcm.len() / channels) as u64;
+    if pcm.is_empty() || to <= from {
+        return Vec::new();
+    }
+    let silence = pcm_from.saturating_sub(from).min(to - from) as usize;
+    let mut out = vec![0i16; silence * channels];
+    let (start, stop) = (from.max(pcm_from), to.min(kept_to));
+    if stop > start {
+        out.extend_from_slice(&pcm[(start - pcm_from) as usize * channels..(stop - pcm_from) as usize * channels]);
+    }
+    out
+}
+
+// Joins the kept segments up to the save point into a clip with its audio and tells the overlay how it went.
+fn save_clip(app: &App, root: &Path, kept: &VecDeque<Segment>, fps: u32, end: i64, pcm: (u64, &[i16]), path: &Path) {
+    let ready: Vec<&Segment> = kept.iter().filter(|s| s.last <= end).collect();
+    let spans: Vec<(i64, i64, u64)> = ready.iter().map(|s| (s.first, s.last, s.bytes)).collect();
+    let chosen = &ready[surplus(&spans, fps, u64::MAX)..];
+    let saved = (|| -> Result<u64, String> {
+        let first = chosen.first().ok_or("The replay holds nothing yet.")?.first;
+        let rate = u64::from(SAMPLE_RATE);
+        let span = |slot: i64| slot.max(0) as u64 * rate / u64::from(fps.max(1));
+        let audio = replay_audio(pcm, span(first), span(end));
+        let directory = path.parent().ok_or("The captures folder is missing.")?;
+        std::fs::create_dir_all(directory)
+            .map_err(|e| super::capture::save_error("Could not create the captures folder", directory, &e))?;
+        let partial = partial_path(path, 0);
+        let joined = unsafe { join_segments(chosen, fps, &audio, &partial) }
+            .and_then(|length| crate::backend::system::fs_util::finalize_replace(&partial, path).map(|()| length));
+        if joined.is_err() {
+            discard(&partial);
+        }
+        joined
+    })();
+    match saved {
+        Ok(length) => {
+            log::info!("recorder: saved the instant replay as {} ({:.1}s)", path.display(), length as f64 / 1000.0);
+            if let Err(e) = super::capture::make_thumbnail(root, path) {
+                log::debug!("recorder: no thumbnail for the replay: {e}");
+            }
+            let _ = app.emit(
+                "overlay-replay-saved",
+                serde_json::json!({
+                    "path": path.to_string_lossy(),
+                    "durationMs": length,
+                    "item": super::capture::capture_entry(root, path, Some(length)),
+                }),
+            );
+            super::capture::keep_clips(app);
+        }
+        Err(e) => {
+            log::warn!("recorder: the instant replay was not saved ({e})");
+            let error = format!("The replay could not be saved. {e}");
+            let _ = app.emit("overlay-replay-failed", serde_json::json!({ "error": error }));
+        }
     }
 }
 
@@ -1159,6 +1589,15 @@ fn flow_of(kind: SourceKind) -> EDataFlow {
     }
 }
 
+// Returns the default device role for a source: the communications microphone, the console for the rest.
+fn role_of(kind: SourceKind) -> ERole {
+    if matches!(kind, SourceKind::Microphone) {
+        eCommunications
+    } else {
+        eConsole
+    }
+}
+
 // Returns an audio device's id, or nothing when Windows gives none.
 unsafe fn device_id(device: &IMMDevice) -> Option<String> {
     let id = device.GetId().ok()?;
@@ -1170,7 +1609,7 @@ unsafe fn device_id(device: &IMMDevice) -> Option<String> {
 // Returns the id of the current default device for a source.
 unsafe fn default_device_id(enumerator: &IMMDeviceEnumerator, kind: SourceKind) -> Option<String> {
     let device = enumerator
-        .GetDefaultAudioEndpoint(flow_of(kind), eConsole)
+        .GetDefaultAudioEndpoint(flow_of(kind), role_of(kind))
         .ok()?;
     device_id(&device)
 }
@@ -1266,7 +1705,7 @@ unsafe fn open_stream(kind: SourceKind) -> Result<Stream, String> {
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                     .map_err(|e| format!("no audio device enumerator: {e}"))?;
             let device = enumerator
-                .GetDefaultAudioEndpoint(flow_of(kind), eConsole)
+                .GetDefaultAudioEndpoint(flow_of(kind), role_of(kind))
                 .map_err(|e| format!("no default audio device: {e}"))?;
             let id = device_id(&device);
             let (client, source) = endpoint_client(&device, kind)?;
@@ -1798,6 +2237,30 @@ impl Mixer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------ Instant Replay Tests ------------
+    // Which segments the replay keeps and saves, and the audio cut to the same span.
+
+    #[test]
+    fn the_replay_keeps_just_enough_segments_for_half_a_minute() {
+        let fps = 60;
+        let seg = |i: i64| (i * 300, (i + 1) * 300, 10u64);
+        let spans: Vec<_> = (0..9).map(seg).collect();
+        assert_eq!(surplus(&spans, fps, u64::MAX), 3, "six segments of five seconds cover the last half minute");
+        assert_eq!(surplus(&spans[..5], fps, u64::MAX), 0, "a short replay keeps everything");
+        assert_eq!(surplus(&spans, fps, 25), 7, "the memory cap drops more but always keeps the newest");
+        assert_eq!(surplus(&[], fps, 0), 0);
+    }
+
+    #[test]
+    fn replay_audio_is_cut_to_the_video_span_with_silence_before_what_was_kept() {
+        let pcm: Vec<i16> = (1..=8).collect();
+        assert_eq!(replay_audio((10, &pcm), 11, 13), vec![3, 4, 5, 6]);
+        assert_eq!(replay_audio((10, &pcm), 8, 11), vec![0, 0, 0, 0, 1, 2]);
+        assert_eq!(replay_audio((10, &pcm), 12, 99), vec![5, 6, 7, 8]);
+        assert!(replay_audio((10, &[]), 0, 5).is_empty());
+        assert!(replay_audio((10, &pcm), 5, 5).is_empty());
+    }
 
     // ------------ Audio Capture Tests ------------
     // Packets lined up on the clock with gaps filled, sources mixed, the resampler, surround downmixes and the soft

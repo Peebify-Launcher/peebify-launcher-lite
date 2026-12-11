@@ -5,6 +5,7 @@
 mod build_installer;
 mod comments;
 mod dna_wallpaper;
+mod endpoints;
 mod pack;
 
 // ------------ PE Reader ------------
@@ -297,7 +298,9 @@ const USAGE: &str = "usage: cargo xtask <command>
   build [--skip-app-build] [--strict] [--helpers-only]
                           the release installer in dist/installer, signed when a key is set up (cargo build-exe)
   update [--dry-run]      every semver-compatible update, then what is still a major behind (cargo update-all)
-  signing-key             a new release signing key (never replaces one)
+  signing-key [--backup]  a new release signing key, or a backup key in its own file (never replaces one)
+  endpoints key [--backup] | endpoints sign <list.json> [--serial <n>] [--days <n>] [--backup] [--out <folder>]
+                          a new game endpoint signing key, or the signed endpoints-lite.json and .sig for the server
   dna-wallpaper [<sheet>] DNA's still and animated wallpaper from the official sprite sheet
   comments [<folder>]     every Rust file in the repo or in <folder> against the comment rule, failing on any problem";
 
@@ -310,6 +313,7 @@ fn main() {
         Some("update") => update::main(rest),
         Some("signing-key") => signing_key::main(rest),
         Some("dna-wallpaper") => dna_wallpaper::main(rest),
+        Some("endpoints") => endpoints::main(rest),
         Some("comments") => comments::main(rest),
         Some("help" | "--help" | "-h") => println!("{USAGE}"),
         Some(other) => {

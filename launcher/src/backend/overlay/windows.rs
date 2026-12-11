@@ -23,7 +23,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::backend::now_ms;
 use crate::backend::overlay::{hud, FEEDBACK_HOLD_MS};
 use crate::backend::system::host::{self, App};
-use crate::backend::system::platform;
 
 pub(crate) const DRAWER_LABEL: &str = "overlay";
 
@@ -38,12 +37,16 @@ const GAME_EVENT_RANGES: [(u32, u32); 3] = [
     (EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY),
     (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
 ];
-const FEEDBACK_EVENTS: [&str; 7] = [
+const FEEDBACK_EVENTS: [&str; 11] = [
     "overlay-capture",
     "overlay-capture-failed",
     "overlay-record-started",
     "overlay-record-stopped",
     "overlay-record-failed",
+    "overlay-replay-saved",
+    "overlay-replay-failed",
+    "overlay-starting",
+    "overlay-shot-busy",
     "mods-load-failed",
     "fps-unlock-status",
 ];
@@ -847,11 +850,6 @@ fn reconcile(
                 "overlay: the game is in exclusive fullscreen, so the overlay cannot draw over it"
             );
             let _ = app.emit(FULLSCREEN_BLOCKED_EVENT, serde_json::Value::Null);
-            platform::notify_if_backgrounded(
-                app,
-                "Peebify overlay",
-                "Switch the game to Borderless or Windowed for the overlay to appear.",
-            );
         }
     }
 }

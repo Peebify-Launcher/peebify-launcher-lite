@@ -152,6 +152,12 @@ pub(crate) fn videos_dir() -> Option<PathBuf> {
     known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Videos)
 }
 
+// Returns the user's Downloads folder, or the desktop when Windows names none.
+pub(crate) fn downloads_dir() -> Option<PathBuf> {
+    known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Downloads)
+        .or_else(|| known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Desktop))
+}
+
 // Returns the launcher's data folder under roaming AppData, or the debug override when one is set.
 pub(crate) fn user_data_dir(roaming: Option<PathBuf>) -> Option<PathBuf> {
     crate::backend::debug_user_data_override().or_else(|| roaming.map(|dir| dir.join("Peebify Launcher")))
@@ -330,10 +336,10 @@ pub(crate) fn relaunch_wanted() -> bool {
     EXIT.relaunch()
 }
 
-// Returns the arguments for a restart without the quit-for-update flag.
+// Returns the arguments for a restart without the quit-for-update and after-recovery flags.
 pub(crate) fn relaunch_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
     args.into_iter()
-        .filter(|arg| arg != platform::QUIT_FOR_UPDATE_FLAG)
+        .filter(|arg| arg != platform::QUIT_FOR_UPDATE_FLAG && arg != crate::AFTER_RECOVERY_FLAG)
         .collect()
 }
 

@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Foundation::Size;
@@ -45,7 +46,6 @@ const STORM_WINDOW: Duration = Duration::from_secs(60);
 const STORM_LOSSES: usize = 3;
 const WARP_AFTER: u32 = 3;
 const TRIM_AFTER: Duration = Duration::from_secs(1);
-const HOLD: Duration = Duration::from_secs(300);
 
 type Wake = Box<dyn Fn() + Send + Sync>;
 
@@ -89,6 +89,28 @@ pub(crate) fn retry_after(failures: u32) -> Duration {
         3 => Duration::from_secs(3),
         _ => Duration::from_secs(5),
     }
+}
+
+// ------------ Picture Budgets ------------
+// On WARP, an integrated card or one with under 2 GiB of its own memory, pictures live in system memory, so the
+// thumbnail, still and film budgets are halved there.
+
+const OWN_MEMORY: usize = 2 * 1024 * 1024 * 1024;
+static SHARED_MEMORY: AtomicBool = AtomicBool::new(false);
+
+// Returns how many parts the picture budgets are cut into: two while pictures live in system memory, else one.
+pub(crate) fn budget_share() -> u64 {
+    if SHARED_MEMORY.load(Ordering::Relaxed) {
+        2
+    } else {
+        1
+    }
+}
+
+// Tells whether a device keeps its pictures in system memory, leaving a card whose memory can't be read as dedicated.
+fn shares_memory(warp: bool, dxgi: &IDXGIDevice) -> bool {
+    let own = unsafe { dxgi.GetAdapter() }.and_then(|adapter| unsafe { adapter.GetDesc() });
+    warp || own.is_ok_and(|desc| desc.DedicatedVideoMemory < OWN_MEMORY)
 }
 
 // ------------ Surface Keys ------------
@@ -355,7 +377,8 @@ impl Calls for Direct {
         let factory = self.factory()?;
         let d3d = device(warp)?;
         let dxgi: IDXGIDevice = d3d.cast().map_err(|error| error.code())?;
-        let d2d = unsafe { factory.CreateDevice(&dxgi) }.map_err(|error| error.code())?;
+        SHARED_MEMORY.store(shares_memory(warp, &dxgi), Ordering::Relaxed);
+        let d2d =unsafe { factory.CreateDevice(&dxgi) }.map_err(|error| error.code())?;
         let interop: ICompositorInterop = compositor.cast().map_err(|error| error.code())?;
         let graphics = unsafe { interop.CreateGraphicsDevice(&d2d) }.map_err(|error| error.code())?;
         let watch = watch(&d3d, wake);
@@ -416,7 +439,7 @@ impl Calls for Direct {
 
 // ------------ The Devices ------------
 // One generation at a time, made when pixels are needed and the rules allow it.
-// It is dropped on a loss, a new compositor, five quiet minutes or a rest, and trimmed a second after drawing.
+// It is dropped on a loss, a new compositor or a rest, kept while minimised or hidden, and trimmed after drawing.
 
 #[derive(Clone)]
 pub(crate) struct Notice {
@@ -436,7 +459,7 @@ pub struct Devices {
     retry_at: Option<Instant>,
     held_until: Option<Instant>,
     quiet_since: Option<Instant>,
-    hold: Duration,
+    hold: Option<Duration>,
     trim_at: Option<Instant>,
     lost_one: bool,
     recovered: bool,
@@ -468,7 +491,7 @@ impl Devices {
             retry_at: None,
             held_until: None,
             quiet_since: None,
-            hold: HOLD,
+            hold: None,
             trim_at: None,
             lost_one: false,
             recovered: false,
@@ -484,9 +507,9 @@ impl Devices {
         self.current.as_mut()
     }
 
-    // Sets how long the devices stay while no window needs them.
+    // Sets how long the devices stay while no window needs them, instead of staying until a rest.
     pub(crate) fn set_hold(&mut self, quiet: Duration) {
-        self.hold = quiet;
+        self.hold = Some(quiet);
     }
 
     // Marks the current generation lost when its number is the one Windows removed.
@@ -548,7 +571,8 @@ impl Devices {
             self.quiet_since = None;
         } else {
             let since = *self.quiet_since.get_or_insert(now);
-            if self.current.is_some() && (self.resting || now >= since + self.hold) {
+            let held = self.hold.is_some_and(|hold| now >= since + hold);
+            if self.current.is_some() && (self.resting || held) {
                 self.drop_current();
                 (self.reason, self.released) = ("needed again".to_string(), true);
             }
@@ -565,7 +589,7 @@ impl Devices {
     pub(crate) fn wake_at(&self) -> Option<Instant> {
         let release = match (&self.current, self.quiet_since) {
             (Some(_), Some(since)) if !self.need && self.resting => Some(since),
-            (Some(_), Some(since)) if !self.need => Some(since + self.hold),
+            (Some(_), Some(since)) if !self.need => self.hold.map(|hold| since + hold),
             _ => None,
         };
         let waiting = if self.need && self.current.is_none() { [self.retry_at, self.held_until] } else { [None, None] };
@@ -645,7 +669,7 @@ impl Devices {
         self.resting = true;
     }
 
-    // Ends a rest, so the devices stay for the usual quiet time again.
+    // Ends a rest, so the devices stay again while no window needs them.
     pub(crate) fn seen(&mut self) {
         self.resting = false;
     }
@@ -977,6 +1001,20 @@ mod tests {
         assert_eq!(devices.wake_at(), None);
         devices.update(true, ms(start, 40_000), None, &notice);
         assert_eq!(number(&mut devices), Some(2));
+    }
+
+    #[test]
+    fn devices_stay_while_the_window_is_away_and_go_only_on_a_rest() {
+        let (mut devices, _, notice) = fake();
+        let start = Instant::now();
+        devices.update(true, start, None, &notice);
+        devices.update(false, ms(start, 1_000), None, &notice);
+        devices.update(false, ms(start, 3_600_000), None, &notice);
+        assert_eq!(number(&mut devices), Some(1));
+        assert_eq!(devices.wake_at(), None);
+        devices.rest();
+        devices.update(false, ms(start, 3_600_001), None, &notice);
+        assert_eq!(number(&mut devices), None);
     }
 
     #[test]

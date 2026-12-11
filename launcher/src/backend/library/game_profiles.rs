@@ -9,13 +9,12 @@ use serde_json::{json, Map, Value};
 
 use crate::backend::ok_with;
 use crate::backend::system::host::{self, App};
-use crate::backend::system::remote_config;
 
-pub const GAME_IDS: [&str; 35] = [
-    "wuwa", "zzz", "hsr", "nte", "endfield", "genshin", "hi3", "pgr", "gf2", "gf1", "re1999", "bd2",
-    "arknights", "bluearchive", "dna", "taimanin", "genshin-cn", "hsr-cn", "zzz-cn", "hi3-cn", "hi3-sea", "hi3-jp",
-    "hi3-kr", "hi3-tw", "wuwa-cn", "pgr-cn", "nte-cn", "endfield-cn", "arknights-cn", "arknights-jp", "arknights-kr",
-    "re1999-jp", "re1999-kr", "gf2-cn", "gf2-haoplay",
+pub const GAME_IDS: [&str; 38] = [
+    "wuwa", "zzz", "hsr", "nte", "endfield", "genshin", "hi3", "petitplanet", "pgr", "gf2", "gf1", "re1999", "bd2",
+    "arknights", "bluearchive", "dna", "taimanin", "silverpalace", "genshin-cn", "hsr-cn", "zzz-cn", "hi3-cn",
+    "hi3-sea", "hi3-jp", "hi3-kr", "hi3-tw", "petitplanet-cn", "wuwa-cn", "pgr-cn", "nte-cn", "endfield-cn",
+    "arknights-cn", "arknights-jp", "arknights-kr", "re1999-jp", "re1999-kr", "gf2-cn", "gf2-haoplay",
 ];
 pub const DEFAULT_GAME_ID: &str = "wuwa";
 pub const VOICE_LANGUAGES: [&str; 4] = ["en-us", "ja-jp", "ko-kr", "zh-cn"];
@@ -420,7 +419,7 @@ fn profiles() -> &'static Value {
                 ],
                 "executableName": "NTEGlobalGame.exe",
                 "clientProcessName": "HTGame.exe",
-                "shaders": { "engine": "unreal", "api": "dx12", "admin": true },
+                "shaders": { "engine": "unreal", "api": "dx12", "admin": true, "recorder": false },
                 "exitCompanions": ["NTEGlobalGame.exe", "NTEGlobalBrowser.exe", "NTEGlobalWebBooster.exe"],
                 "frontEnd": {
                     "readyLog": ["NTEGlobal", "UserData", "Log", "NTEGlobalGame.log"],
@@ -468,6 +467,8 @@ fn profiles() -> &'static Value {
                 "launchParent": "Games.exe",
 
                 "steamAppId": "4732690",
+
+                "shaders": { "engine": "unity", "api": "vulkan", "admin": true },
 
                 "mods": {
                     "variant": "efmi",
@@ -606,6 +607,38 @@ fn profiles() -> &'static Value {
                     "youtube": "https://www.youtube.com/@HonkaiImpact3rd",
                     "x": "https://twitter.com/HonkaiImpact3",
                     "hoyolab": "https://www.hoyolab.com/accountCenter/postList?id=73565430"
+                }
+            },
+
+            "petitplanet": {
+                "wallpaperSlug": "petit-planet",
+                "displayName": "Petit Planet",
+
+                "supportsManagedInstall": true,
+                "installMode": "sophon",
+                "hoyoBiz": "hyg_global",
+                "hoyoGameId": "viiywh5G2H",
+
+                "executableName": "PetitPlanet.exe",
+                "clientProcessName": "PetitPlanet.exe",
+                "shaders": { "engine": "unity", "api": "dx11", "admin": true },
+                "unitySettings": { "registry": "Software\\miHoYo\\PetitPlanet", "screen": "fullscreenMode" },
+
+                "communityTools": {
+                    "official": [
+                        {
+                            "name": "Petit Planet Official",
+                            "url": "https://planet.hoyoverse.com/"
+                        }
+                    ],
+                    "community": []
+                },
+
+                "socialUrls": {
+                    "discord": "https://discord.com/invite/petitplanetofficial",
+                    "youtube": "https://www.youtube.com/@PetitPlanetGame",
+                    "x": "https://x.com/PetitPlanetGame",
+                    "hoyolab": "https://www.hoyolab.com/circles/10"
                 }
             },
 
@@ -978,6 +1011,45 @@ fn profiles() -> &'static Value {
                     "youtube": "https://www.youtube.com/c/officialactiontaimanin",
                     "x": "https://x.com/Action_Taimanin"
                 }
+            },
+            "silverpalace": {
+                "wallpaperSlug": "silver-palace",
+                "displayName": "Silver Palace",
+
+                "supportsManagedInstall": true,
+                "installMode": "silverpalace",
+                "spSiteUrl": "https://silverpalace.elementagames.com",
+
+                "spApiUrls": [
+                    "https://launch-server-ob.silverpalacegame.com",
+                    "https://launch-server-ob.elementagames.com"
+                ],
+                "spAppId": "silver",
+                "spPlatform": "official",
+
+                "installRootMarker": ["SilverPalace", "Binaries", "Win64", "SilverPalaceClient-Win64-Shipping.exe"],
+                "launchCandidates": [
+                    { "path": ["SilverPalaceClient.exe"] }
+                ],
+                "executableName": "SilverPalaceClient-Win64-Shipping.exe",
+                "clientProcessName": "SilverPalaceClient-Win64-Shipping.exe",
+                "shaders": { "engine": "unreal", "api": "dx12", "admin": true },
+
+                "communityTools": {
+                    "official": [
+                        {
+                            "name": "Silver Palace Official",
+                            "url": "https://silverpalace.elementagames.com/en-us/"
+                        }
+                    ],
+                    "community": []
+                },
+
+                "socialUrls": {
+                    "discord": "https://discord.gg/silverpalace",
+                    "youtube": "https://www.youtube.com/@SilverPalace-Official",
+                    "x": "https://x.com/SilverPalace_EN"
+                }
             }
         });
         add_regions(&mut table);
@@ -989,8 +1061,8 @@ fn profiles() -> &'static Value {
 }
 
 // ------------ Profile Lookups ------------
-// Small getters that read one field out of a profile, so callers do not poke at the raw JSON. Endpoint fields take the
-// server's game overrides first, then those of the family the profile names, such as a region's shared launcher.
+// Small getters that read one field out of a profile, so callers do not poke at the raw JSON. Endpoint fields are the
+// built-in values only, with the chosen download server filled in.
 
 const REGION_SLOT: &str = "{region}";
 
@@ -1044,6 +1116,7 @@ pub struct ShaderProfile<'a> {
     pub files: bool,
     pub cache_bytes_per_item: Option<u64>,
     pub log: Option<&'a str>,
+    pub recorder: bool,
 }
 
 // Reads a game's shader settings, or nothing when the game has no known shader engine.
@@ -1061,6 +1134,7 @@ pub fn shader_profile(profile: &Value) -> Option<ShaderProfile<'_>> {
         files: shaders.get("files") == Some(&Value::Bool(true)),
         cache_bytes_per_item: shaders.get("cacheBytesPerItem").and_then(Value::as_u64).filter(|bytes| *bytes > 0),
         log: shaders.get("log").and_then(Value::as_str).filter(|name| !name.is_empty() && !name.contains(['/', '\\'])),
+        recorder: shaders.get("recorder") != Some(&Value::Bool(false)),
     })
 }
 
@@ -1096,6 +1170,7 @@ pub enum InstallMode {
     Bd2,
     Dna,
     Yostar,
+    SilverPalace,
     Unknown,
 }
 
@@ -1112,6 +1187,7 @@ impl InstallMode {
             Some("bd2") => Self::Bd2,
             Some("dna") => Self::Dna,
             Some("yostar") => Self::Yostar,
+            Some("silverpalace") => Self::SilverPalace,
             Some(_) => Self::Unknown,
         }
     }
@@ -1130,11 +1206,6 @@ pub fn required_str<'a>(profile: &'a Value, key: &str) -> Result<&'a str, String
     }
 }
 
-// Returns the override family the profile shares endpoints with, or nothing when it names none.
-fn override_family(profile: &Value) -> Option<&str> {
-    Some(profile_str(profile, "overrideFamily")).filter(|family| !family.is_empty())
-}
-
 // Fills the chosen download server into an endpoint that names one.
 fn with_region(profile: &Value, value: String) -> String {
     match value.contains(REGION_SLOT) {
@@ -1143,25 +1214,61 @@ fn with_region(profile: &Value, value: String) -> String {
     }
 }
 
-// Returns the server's override for a text field of the game or its family, else the field itself, or nothing.
-pub fn endpoint(profile: &Value, key: &str) -> Option<String> {
-    remote_config::text(profile_id(profile), key)
-        .or_else(|| override_family(profile).and_then(|family| remote_config::text(family, key)))
-        .or_else(|| Some(profile_str(profile, key).to_string()))
-        .filter(|value| !value.is_empty())
-        .map(|value| with_region(profile, value))
+// Returns the value the signed endpoint list sets for the game's field, or nothing when it sets none.
+fn signed_endpoint(profile: &Value, key: &str) -> Option<Value> {
+    crate::backend::system::remote_config::signed_endpoint(profile_id(profile), key)
 }
 
-// Returns the overridden or own text field of the profile, or an error naming the game when it is missing.
+// Fills in the download server of a signed text value and keeps it only when it is allowed for the field.
+fn signed_text(profile: &Value, key: &str, signed: Option<&Value>) -> Option<String> {
+    let value = with_region(profile, signed?.as_str()?.trim().to_string());
+    if value.is_empty() || !crate::backend::system::remote_config::endpoint_allowed(key, &value) {
+        crate::backend::system::remote_config::note_refused_endpoint(profile_id(profile), key);
+        return None;
+    }
+    Some(value)
+}
+
+// Fills in the download server of a signed list and keeps it only when every entry is allowed for the field.
+fn signed_list(profile: &Value, key: &str, signed: Option<&Value>) -> Option<Vec<String>> {
+    let items = signed?.as_array()?;
+    let filled: Option<Vec<String>> = items
+        .iter()
+        .map(|item| Some(with_region(profile, item.as_str()?.trim().to_string())))
+        .collect();
+    let allowed = |values: &Vec<String>| {
+        !values.is_empty()
+            && values.iter().all(|value| crate::backend::system::remote_config::endpoint_allowed(key, value))
+    };
+    let kept = filled.filter(allowed);
+    if kept.is_none() {
+        crate::backend::system::remote_config::note_refused_endpoint(profile_id(profile), key);
+    }
+    kept
+}
+
+// Returns a text field of the profile with the chosen download server filled in, or nothing when it is empty.
+pub fn endpoint(profile: &Value, key: &str) -> Option<String> {
+    if let Some(value) = signed_text(profile, key, signed_endpoint(profile, key).as_ref()) {
+        return Some(value);
+    }
+    Some(profile_str(profile, key)).filter(|value| !value.is_empty()).map(|value| with_region(profile, value.into()))
+}
+
+// Returns a text field of the profile with the download server filled in, or an error naming the game when missing.
 pub fn required_endpoint(profile: &Value, key: &str) -> Result<String, String> {
     endpoint(profile, key).ok_or_else(|| format!("{} is missing its {key} setting.", display_name(profile)))
 }
 
-// Returns the server's override for a list field of the profile, else the list itself, without empty entries.
+// Returns a list field of the profile with the download server filled in, without empty entries.
 pub fn endpoint_list(profile: &Value, key: &str) -> Vec<String> {
-    remote_config::list(profile_id(profile), key)
-        .or_else(|| override_family(profile).and_then(|family| remote_config::list(family, key)))
-        .unwrap_or_else(|| profile.get(key).and_then(string_array).unwrap_or_default())
+    if let Some(values) = signed_list(profile, key, signed_endpoint(profile, key).as_ref()) {
+        return values;
+    }
+    profile
+        .get(key)
+        .and_then(string_array)
+        .unwrap_or_default()
         .into_iter()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
@@ -1639,9 +1746,9 @@ pub fn validate_game_path_for_profile(game_path: &str, profile: &Value) -> Valid
     if let Some(marker) = install_root_marker(profile) {
         let Some(install_root) = find_install_root_by_marker(picked, &marker, 4) else {
             return Validation::invalid(if is_volume_root(picked) {
-                WHOLE_DRIVE
+                WHOLE_DRIVE.to_string()
             } else {
-                "Could not find NTE game files in this folder or its parents."
+                format!("Could not find {} game files in this folder or its parents.", display_name(profile))
             });
         };
         let launch_exe = launch_executable_path(&install_root, profile);
@@ -1782,9 +1889,9 @@ pub(crate) fn is_unfinished_fresh_install(dir: &Path, resolved: &Path) -> bool {
 
 // ------------ Game Regions ------------
 // The other regions of a game, each its own library entry built from its base game's profile with the region's own
-// values on top. A region is offered once every endpoint it needs is known; the server's overrides still win.
+// values on top. A region is offered once every endpoint it needs is known.
 
-pub const REGIONAL_IDS: [&str; 19] = [
+pub const REGIONAL_IDS: [&str; 20] = [
     "genshin-cn",
     "hsr-cn",
     "zzz-cn",
@@ -1793,6 +1900,7 @@ pub const REGIONAL_IDS: [&str; 19] = [
     "hi3-jp",
     "hi3-kr",
     "hi3-tw",
+    "petitplanet-cn",
     "wuwa-cn",
     "pgr-cn",
     "nte-cn",
@@ -1914,7 +2022,7 @@ fn bluepoch_region(name: &str, region: &str, (game_id, channel, sub_channel): (&
 }
 
 // Returns each regional entry's id, base game and the values it sets over the base game's profile.
-fn region_table() -> [(&'static str, &'static str, Value); 19] {
+fn region_table() -> [(&'static str, &'static str, Value); 20] {
     [
         (
             "genshin-cn",
@@ -1964,6 +2072,16 @@ fn region_table() -> [(&'static str, &'static str, Value); 19] {
         ("hi3-jp", "hi3", hi3_global_api("Honkai Impact 3rd JP", "jp", "g0mMIvshDb", "Software\\miHoYo\\崩壊3rd")),
         ("hi3-kr", "hi3", hi3_global_api("Honkai Impact 3rd KR", "kr", "uxB4MC7nzC", "Software\\miHoYo\\붕괴3rd")),
         ("hi3-tw", "hi3", hi3_global_api("Honkai Impact 3rd TW", "tw", "wkE5P5WsIf", "Software\\miHoYo\\崩壊3rd")),
+        (
+            "petitplanet-cn",
+            "petitplanet",
+            hoyo_cn(
+                "Petit Planet CN",
+                ("hyg_cn", "ERYDdvf0w8"),
+                "PetitPlanet.exe",
+                json!({ "registry": "Software\\miHoYo\\星布谷地", "screen": "fullscreenMode" }),
+            ),
+        ),
         ("wuwa-cn", "wuwa", kuro_cn("Wuthering Waves CN", "10003_oLNgHF1CESo51DGHN2odtp40e3oI1HfZ/G152/official")),
         ("pgr-cn", "pgr", kuro_cn("Punishing: Gray Raven CN", "G148/10012_RnIUKs3r59Csliu3N0rl5uRWWBOFDaJL")),
         (
@@ -2150,6 +2268,13 @@ mod tests {
         assert_eq!(profile_str(japan, "hoyoGameId"), "g0mMIvshDb");
         assert!(japan.get("hypLauncherId").is_none(), "HI3's regions use the global launcher");
         assert_eq!(profile("hi3-tw")["unitySettings"]["registry"], "Software\\miHoYo\\崩壊3rd");
+        let planet = profile("petitplanet-cn");
+        assert_eq!((profile_str(planet, "hoyoBiz"), profile_str(planet, "hoyoGameId")), ("hyg_cn", "ERYDdvf0w8"));
+        assert_eq!(profile_str(planet, "hypLauncherId"), "jGHBHlcOq1");
+        assert_eq!(planet["unitySettings"]["registry"], "Software\\miHoYo\\星布谷地");
+        assert_eq!(planet["unitySettings"]["screen"], "fullscreenMode");
+        assert_eq!(profile_str(profile("petitplanet"), "hoyoBiz"), "hyg_global");
+        assert_eq!(profile("petitplanet")["unitySettings"]["registry"], "Software\\miHoYo\\PetitPlanet");
     }
 
     #[test]
@@ -2183,6 +2308,26 @@ mod tests {
         super::set_server_region("gf2-haoplay", "us");
         assert!(url(haoplay).contains("-asia."), "a server it does not offer falls back to the default");
         assert_eq!(super::server_region(profile("gf2")), "");
+    }
+
+    #[test]
+    fn a_signed_value_is_used_only_on_its_publishers_hosts_and_a_refused_one_falls_back() {
+        let wuwa = profile("wuwa");
+        let moved = json!("https://other-gamestarter.kurogame.com/launcher/index.json");
+        let taken = super::signed_text(wuwa, "gameConfigUrl", Some(&moved));
+        assert_eq!(taken.as_deref(), moved.as_str());
+        assert_eq!(super::signed_text(wuwa, "gameConfigUrl", Some(&json!("https://evil.example/index.json"))), None);
+        assert_eq!(super::signed_text(wuwa, "gameConfigUrl", None), None);
+        assert!(endpoint(wuwa, "gameConfigUrl").unwrap().contains("prod-alicdn-gamestarter.kurogame.com"));
+
+        let haoplay = profile("gf2-haoplay");
+        let filled = super::signed_text(haoplay, "gf2ConfigUrl", Some(&json!("https://gf2-{region}.haoplay.com/c")));
+        assert!(filled.is_some_and(|url| !url.contains("{region}")));
+        let dna = profile("dna");
+        let mixed = json!(["https://pan02-cdn.dna-panstudio.com", "https://cdn.evil.example"]);
+        assert_eq!(super::signed_list(dna, "dnaCdns", Some(&mixed)), None);
+        let list = super::signed_list(dna, "dnaCdns", Some(&json!(["https://pan02-cdn.dna-panstudio.com"])));
+        assert_eq!(list, Some(vec!["https://pan02-cdn.dna-panstudio.com".to_string()]));
     }
 
     #[test]
@@ -2253,6 +2398,10 @@ mod game_profiles_tests {
             wuwa.is_some_and(|bytes| (40_000..50_000).contains(&bytes)),
             "WuWa's raster pipelines measured on NVIDIA"
         );
+        let recordable = |id| shader_profile(profile(id)).is_some_and(|shaders| shaders.recorder);
+        assert!(!recordable("nte") && !recordable("nte-cn"), "NTE's protection keeps the recorder's hook out");
+        assert!(recordable("wuwa") && recordable("gf2") && recordable("petitplanet"), "opt-in, as its siblings");
+        assert!(recordable("silverpalace"), "ACE, opt-in with the ban-risk warning as WuWa");
         assert!(shader_profile(&json!({ "shaders": { "engine": "godot" } })).is_none());
         assert!(shader_profile(&json!({ "shaders": {} })).is_none());
         assert!(shader_profile(&json!({})).is_none());

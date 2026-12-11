@@ -14,8 +14,8 @@ crate-type = ["rlib"]
 
 [dependencies]
 accesskit = "=0.25.2"
-accesskit_windows = "=0.35.2"
-image-webp = "=0.2.4"
+accesskit_windows = "=0.35.3"
+image-webp = "=0.2.5"
 png = "=0.18.1"
 log = "0.4"
 taffy = "=0.15.1"

@@ -20,7 +20,7 @@ const MAX_LAUNCH_LOG_BYTES: u64 = 8 * 1024 * 1024;
 const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_PENDING_LINES: usize = 200;
 const SESSION_MARKER: &str = ".session-open";
-const PROFILE_TOKEN: &str = "%USERPROFILE%";
+pub(crate) const PROFILE_TOKEN: &str = "%USERPROFILE%";
 const MIN_PROFILE_PREFIX_CHARS: usize = 4;
 
 struct LaunchWriter {
@@ -254,7 +254,7 @@ fn session_header(boot_launch: Option<bool>) -> String {
 }
 
 // Reads the Windows build number with its update revision, or unknown.
-fn windows_build() -> String {
+pub(crate) fn windows_build() -> String {
     let Ok(key) = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
         .open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
     else {

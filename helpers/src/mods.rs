@@ -1,11 +1,14 @@
 // ------------ Mod Loader Protocol ------------
-// What the launcher and the mod loader exe agree on: command line options and their parsing, hook or inject mode,
+// What the launcher and the mod loader job agree on: command line options and their parsing, hook or inject mode,
 // the ready and stop event names and the exit codes with a plain English reason for each.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-pub const EXE_NAME: &str = "peebify-mod-loader.exe";
+pub use crate::common::{parse_sha256, sha256_hex};
+use crate::common::checksum_argument;
+
+pub const EXE_NAME: &str = crate::common::ELEVATED_EXE;
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_BAD_ARGUMENTS: i32 = 2;
@@ -26,6 +29,7 @@ pub const READY_EVENT_SUFFIX: &str = "-ready";
 pub const STOP_EVENT_SUFFIX: &str = "-stop";
 pub const LAUNCHED_EVENT_SUFFIX: &str = "-launched";
 pub const STOP_ALL_EVENT: &str = "Local\\PeebifyModLoader-StopAll";
+pub const RUNNING_EVENT: &str = "Local\\PeebifyModLoader-Running";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -118,6 +122,8 @@ pub struct Options {
     pub dll_sha256: Option<[u8; 32]>,
     pub module: PathBuf,
     pub module_sha256: Option<[u8; 32]>,
+    pub compiler: Option<PathBuf>,
+    pub compiler_sha256: Option<[u8; 32]>,
     pub target: String,
     pub mode: Mode,
     pub timeout: Duration,
@@ -137,34 +143,14 @@ pub fn log_argument(arguments: &[String]) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-// Reads a 64-character hex SHA-256, or none when the text is not exactly that.
-pub fn parse_sha256(text: &str) -> Option<[u8; 32]> {
-    if text.len() != 64 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut digest = [0u8; 32];
-    for (index, byte) in digest.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok()?;
-    }
-    Some(digest)
-}
-
-// Writes a SHA-256 digest as lowercase hex.
-pub fn sha256_hex(digest: &[u8; 32]) -> String {
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-// Reads a checksum argument, failing with a message that quotes the bad text.
-fn checksum_argument(text: String) -> Result<[u8; 32], String> {
-    parse_sha256(&text).ok_or_else(|| format!("bad checksum {text}"))
-}
-
 // Parses the mod loader's command line, failing on unknown options or missing required ones.
 pub fn parse_options(arguments: &[String]) -> Result<Options, String> {
     let mut dll = None;
     let mut dll_sha256 = None;
     let mut module = None;
     let mut module_sha256 = None;
+    let mut compiler = None;
+    let mut compiler_sha256 = None;
     let mut target = None;
     let mut mode = None;
     let mut timeout = None;
@@ -185,6 +171,8 @@ pub fn parse_options(arguments: &[String]) -> Result<Options, String> {
             "--dll-sha256" => dll_sha256 = Some(checksum_argument(value()?)?),
             "--module" => module = Some(PathBuf::from(value()?)),
             "--module-sha256" => module_sha256 = Some(checksum_argument(value()?)?),
+            "--compiler" => compiler = Some(PathBuf::from(value()?)),
+            "--compiler-sha256" => compiler_sha256 = Some(checksum_argument(value()?)?),
             "--target" => target = Some(value()?),
             "--mode" => {
                 let text = value()?;
@@ -211,6 +199,8 @@ pub fn parse_options(arguments: &[String]) -> Result<Options, String> {
         dll_sha256,
         module: module.ok_or("--module is required")?,
         module_sha256,
+        compiler,
+        compiler_sha256,
         target: target.ok_or("--target is required")?,
         mode: mode.ok_or("--mode is required")?,
         timeout: timeout.ok_or("--timeout is required")?,
@@ -409,6 +399,20 @@ mod tests {
             parse_options(&arguments).err().unwrap(),
             "--module-sha256 needs a value"
         );
+    }
+
+    #[test]
+    fn the_shader_compiler_and_its_checksum_are_optional() {
+        let mut arguments = strings(&[
+            "--dll", "a.dll", "--module", "d3d11.dll", "--target", "Game.exe", "--mode", "hook", "--timeout", "30",
+            "--event", "Local\\E",
+        ]);
+        let options = parse_options(&arguments).unwrap();
+        assert!(options.compiler.is_none() && options.compiler_sha256.is_none());
+        arguments.extend(strings(&["--compiler", "d3dcompiler_47.dll", "--compiler-sha256", ABC]));
+        let options = parse_options(&arguments).unwrap();
+        assert_eq!(options.compiler, Some(PathBuf::from("d3dcompiler_47.dll")));
+        assert_eq!(sha256_hex(&options.compiler_sha256.unwrap()), ABC);
     }
 
     #[test]

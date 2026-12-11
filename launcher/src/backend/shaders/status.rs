@@ -8,13 +8,14 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use peebify_helpers::shaders::pack::Key;
-use peebify_helpers::shaders::session::SessionView;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::backend::library::game_profiles::{self, Engine, ShaderProfile};
 use crate::backend::shaders::amd::{careful_secs, GameKey};
-use crate::backend::shaders::cache::{self, api_for, is_directx, profile_api, ApiSeen, CacheLoss, CacheSize, WarmedFile};
+use crate::backend::shaders::cache::{
+    self, api_for, can_compile, profile_api, ApiSeen, CacheLoss, CacheSize, WarmedFile,
+};
 use crate::backend::shaders::cloud::game_version;
 use crate::backend::shaders::compile::at_background_priority;
 use crate::backend::shaders::d3dscache::{self, FoldState, When};
@@ -48,8 +49,8 @@ pub(in crate::backend) const DEFAULT_RECORD_LIMIT_MB: u32 = 1024;
 static STATE_TURN: Mutex<()> = Mutex::new(());
 
 // ------------ What Can Be Compiled ------------
-// A game opts in with a profile "shaders" key and runs DirectX 11 or 12 on an NVIDIA, AMD or Intel card; it compiles
-// from files or recordings as the card allows (shared ones while downloading), with the driver cache on.
+// A game opts in with a profile "shaders" key and runs DirectX 11 or 12 on an NVIDIA, AMD or Intel card, or Vulkan on
+// NVIDIA; it compiles from files or recordings as the card allows (shared ones while downloading), driver cache on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(in crate::backend) enum Unsupported {
     Game,
@@ -85,12 +86,12 @@ fn check_support(
     scanned: bool,
 ) -> Result<(), Unsupported> {
     let shaders = shaders.ok_or(Unsupported::Game)?;
-    if !is_directx(api) {
+    if !can_compile(api) {
         return Err(Unsupported::NotDirectX);
     }
     let caps = match gpu {
-        Some((Vendor::Nvidia | Vendor::Amd | Vendor::Intel, caps)) => caps,
-        Some((Vendor::Other, _)) | None => return Err(Unsupported::Gpu),
+        Some((Vendor::Nvidia | Vendor::Amd | Vendor::Intel, caps)) if api != "vulkan" || caps.vulkan => caps,
+        Some(_) | None => return Err(Unsupported::Gpu),
     };
     let readable = api == "dx11" && caps.compile_files_dx11 && (shaders.files || scanned);
     if readable || (recorded && caps.compile_recorded) {
@@ -225,6 +226,7 @@ pub(in crate::backend) struct GameState {
     pub(super) warmed_at_ms: Option<i64>,
     pub(super) bytes_per_item: Option<u64>,
     pub(super) reach: Option<Reach>,
+    pub(super) pso: PsoFile,
     pub(super) speed: Option<Speed>,
     pub(super) cold: Option<ColdRun>,
     pub(super) auto: Auto,
@@ -236,6 +238,14 @@ pub(in crate::backend) struct GameState {
     pub(super) careful_owed: bool,
     pub(super) careful_mark: String,
     pub(super) recorder_missed: bool,
+    pub(super) traversal: Option<TraversalRun>,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct TraversalRun {
+    pub(super) active: bool,
+    pub(super) placed: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -243,6 +253,15 @@ pub(in crate::backend) struct GameState {
 pub(super) struct Reach {
     pub(super) compile_ms: i64,
     pub(super) reached: bool,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone, PartialEq, Eq, Debug)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct PsoFile {
+    pub(super) delivered_ms: Option<i64>,
+    pub(super) header: String,
+    pub(super) refused: String,
+    pub(super) handed: String,
 }
 
 // Tells whether the last complete compile never reached the game's cache.
@@ -937,10 +956,10 @@ pub async fn overview(app: &App, args: &[Value]) -> Result<Value, String> {
             .and_then(|dir| crate::backend::system::fs_util::existing_probe_dir(dir))
             .and_then(|probe| crate::backend::system::fs_util::disk_free_total(&probe).ok())
             .map(|(free, _)| free);
-        let (view, speeds) = (recorder::session_view(), service.speeds());
+        let speeds = service.speeds();
         let games: Vec<Value> = game_profiles::shader_game_ids()
             .filter(|id| service.installed(id))
-            .map(|id| game_status(&handle, id, view.as_ref(), &speeds))
+            .map(|id| game_status(&handle, id, &speeds))
             .collect();
         let used = vendor.map(cache::cache_used).unwrap_or(0);
         let fixed = caps.and_then(|c| c.fixed_cap_bytes).zip(vendor.map(cache::cap_used));
@@ -987,7 +1006,7 @@ pub(in crate::backend::shaders) fn recording_bytes(dir: &Path) -> u64 {
 }
 
 // Builds one game's row for the Shaders page, with its support, counts, sizes, recording and job.
-fn game_status(app: &App, game_id: &str, view: Option<&SessionView>, speeds: &[Speed]) -> Value {
+fn game_status(app: &App, game_id: &str, speeds: &[Speed]) -> Value {
     let service = app.backend().shaders.clone();
     let shaders = game_profiles::shader_profile(game_profiles::profile(game_id));
     let judged = service.judge(game_id);
@@ -1003,8 +1022,10 @@ fn game_status(app: &App, game_id: &str, view: Option<&SessionView>, speeds: &[S
     let size = gpu.as_ref().filter(|_| reason.is_none()).map(sized);
     let rate = gpu.as_ref().and_then(|gpu| rate_for(&state, &api, gpu, speeds, threads_for(app, false)));
     let block = recorder::record_block(app, game_id);
+    let traversal_block = recorder::traversal_block(app, game_id);
     let recordable = block.is_none();
-    let live = recorder::live_status(&dir, view.filter(|_| recordable));
+    let view = recordable.then(|| recorder::session_view(game_id)).flatten();
+    let live = recorder::live_status(&dir, view.as_ref());
     let stays = app.backend().game.is_game_active_id(game_id) && recorder::left_in_game(&dir);
     let recorded = match live.get("total").and_then(Value::as_u64) {
         Some(count) => count as usize,
@@ -1061,8 +1082,12 @@ fn game_status(app: &App, game_id: &str, view: Option<&SessionView>, speeds: &[S
         "recordable": recordable,
         "recordBlock": block,
         "recordEnabled": recordable && recorder::opted_in(app, game_id),
+        "recordAgain": recordable && !recorder::opted_in(app, game_id) && recorder::asks_again(&dir),
         "recorded": recorded,
         "recorderMissed": recordable && state.recorder_missed,
+        "traversalBlock": traversal_block,
+        "traversalEnabled": traversal_block.is_none() && recorder::traversal_opted_in(app, game_id),
+        "traversalRun": state.traversal,
         "recordingBytes": recording_bytes(&dir),
         "recordingAsideBytes": file_bytes(&dir, RECORDING_ASIDE_FILE),
         "sharedBytes": file_bytes(&dir, SHARED_FILE),
@@ -1529,6 +1554,7 @@ mod tests {
             files,
             cache_bytes_per_item: None,
             log: None,
+            recorder: true,
         })
     }
 
@@ -1566,7 +1592,7 @@ mod tests {
         assert_eq!(check_support(files, "dx12", amd, false, false), Err(Unsupported::NeedsRecording));
         assert_eq!(check_support(hidden, "dx11", amd, false, false), Err(Unsupported::NeedsRecording));
         assert_eq!(check_support(files, "dx11", on(Vendor::Other), true, true), Err(Unsupported::Gpu));
-        assert_eq!(check_support(files, "vulkan", amd, true, true), Err(Unsupported::NotDirectX));
+        assert_eq!(check_support(files, "vulkan", amd, true, true), Err(Unsupported::Gpu), "Vulkan is NVIDIA's alone");
         assert_eq!(check_support(files, "dx11", on(Vendor::Nvidia), false, false), Ok(()), "NVIDIA as before");
         assert_eq!(check_support(files, "dx12", on(Vendor::Nvidia), false, false), Err(Unsupported::NeedsRecording));
     }
@@ -1602,16 +1628,22 @@ mod tests {
     }
 
     #[test]
-    fn a_game_that_does_not_run_on_directx_is_named_for_its_api_before_the_gpu() {
+    fn a_game_on_an_api_peebify_cannot_compile_is_named_for_its_api_before_the_gpu() {
         let files = unity(true);
         for vendor in [on(Vendor::Nvidia), on(Vendor::Amd), on(Vendor::Intel), on(Vendor::Other), None] {
-            assert_eq!(check_support(files, "vulkan", vendor, true, true), Err(Unsupported::NotDirectX), "{vendor:?}");
+            assert_eq!(check_support(files, "gl", vendor, true, true), Err(Unsupported::NotDirectX), "{vendor:?}");
         }
         assert_eq!(check_support(None, "vulkan", on(Vendor::Nvidia), false, false), Err(Unsupported::Game));
+        assert_eq!(check_support(files, "vulkan", on(Vendor::Nvidia), true, true), Ok(()), "a Vulkan recording");
+        assert_eq!(check_support(files, "vulkan", on(Vendor::Nvidia), false, true), Err(Unsupported::NeedsRecording));
+        for vendor in [on(Vendor::Amd), on(Vendor::Intel), on(Vendor::Other), None] {
+            assert_eq!(check_support(files, "vulkan", vendor, true, true), Err(Unsupported::Gpu), "{vendor:?}");
+        }
         assert_eq!(check_support(files, "dx11", on(Vendor::Nvidia), false, false), Ok(()));
         assert_eq!(check_support(files, "dx12", on(Vendor::Nvidia), true, false), Ok(()));
         assert_eq!(Unsupported::NotDirectX.code(), "notDirectX");
-        assert!(is_directx("dx11") && is_directx("dx12") && !is_directx("vulkan") && !is_directx(""));
+        assert!(can_compile("dx11") && can_compile("dx12") && can_compile("vulkan"));
+        assert!(!can_compile("gl") && !can_compile("") && !cache::is_directx("vulkan"));
     }
 
     #[test]
@@ -1713,6 +1745,16 @@ mod tests {
         assert!(text.contains("\"recorderMissed\":true"));
         assert!(serde_json::from_str::<GameState>(&text).unwrap().recorder_missed);
         assert!(!cleared_state(missed).unwrap().recorder_missed);
+    }
+
+    #[test]
+    fn a_traversal_run_round_trips_and_an_older_state_has_none() {
+        let old: GameState = serde_json::from_str(r#"{"driver":"d","print":"p"}"#).unwrap();
+        assert_eq!(old.traversal, None);
+        let run = GameState { traversal: Some(TraversalRun { active: true, placed: 42 }), ..GameState::default() };
+        let text = serde_json::to_string(&run).unwrap();
+        assert!(text.contains(r#""traversal":{"active":true,"placed":42}"#), "{text}");
+        assert_eq!(serde_json::from_str::<GameState>(&text).unwrap().traversal, run.traversal);
     }
 
     #[test]
@@ -2551,6 +2593,7 @@ mod tests {
             files: false,
             cache_bytes_per_item: None,
             log: None,
+            recorder: true,
         });
         let nvidia = Some(gpu::caps(Vendor::Nvidia));
         assert!(wants_auto_scan(true, hidden, "dx11", nvidia), "whatever happens after an update");

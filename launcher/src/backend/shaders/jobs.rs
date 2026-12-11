@@ -1465,6 +1465,7 @@ pub(super) enum Code {
     PlanTime,
     PlanMemory,
     NothingToCompile,
+    NoCacheFile,
     Other,
 }
 
@@ -1491,6 +1492,7 @@ impl Code {
             Code::PlanTime => "planTime",
             Code::PlanMemory => "planMemory",
             Code::NothingToCompile => "nothingToCompile",
+            Code::NoCacheFile => "noCacheFile",
             Code::Other => "other",
         }
     }

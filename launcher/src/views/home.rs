@@ -1876,7 +1876,10 @@ fn plant_api_row(cx: &mut Cx, parent: NodeId, look: &ApiLook) -> Option<GameRow>
     Some(GameRow { hint, pills, apply: None })
 }
 
-// Builds the Quality row with its pills and, when needed, the line under it with an Apply button.
+// The line under the Quality row is as tall as its Apply button, and stays blank while it has nothing to say.
+const QUALITY_LINE: f32 = 21.0;
+
+// Builds the Quality row with its pills and the line under it, with an Apply button when needed.
 fn plant_quality_row(cx: &mut Cx, parent: NodeId, look: &QualityLook) -> Option<GameRow> {
     let (hint, block) = row_frame(cx, parent, look.tip.clone())?;
     let scene = cx.scene()?;
@@ -1890,31 +1893,30 @@ fn plant_quality_row(cx: &mut Cx, parent: NodeId, look: &QualityLook) -> Option<
         RESOURCE_QUALITY_OPTIONS.iter().map(|option| (option.value.as_str().to_string(), option.label())).collect();
     let pills = PillSwitch::plant(scene, row, &options, &look.value, look.locked);
     let mut apply = None;
-    if let Some(line) = &look.line {
-        let under = scene.add(block, Content::Group);
-        let margin = Edges { top: Dim::Px(6.0), ..Edges::all(Dim::Px(0.0)) };
-        let padding = Edges { left: 38.0, ..Edges::all(0.0) };
-        scene.set_style(
-            under,
-            Style { direction: Direction::Row, align: Align::Center, gap: (8.0, 0.0), margin, padding, ..flow() },
-        );
-        note(scene, under, line, 0.45, true);
-        if let Some(blocked) = look.apply {
-            let rest = plate(white(0.12), None, 6.0);
-            let button = scene.add(under, Content::Box(rest.clone()));
-            let padding = Edges { top: 5.0, right: 9.0, bottom: 5.0, left: 9.0 };
-            scene.set_style(button, Style { padding, shrink: 0.0, ..flow() });
-            scene.set_input(button, Input { disabled: false, inert: blocked, ..option_input(blocked) });
-            scene.set_states(button, lit(&rest, plate(white(0.2), None, 6.0), None));
-            scene.set(button, Property::Opacity, if blocked { 0.4 } else { 1.0 });
-            let words = t("home.quickSettings.apply");
-            scene.set_access(button, Access::new(Role::Button, &words));
-            let mut look = label(&words, super::sans(11.0, 600), white(1.0));
-            look.line_height = LineHeight::Times(1.0);
-            let text = scene.add(button, Content::Text(look));
-            scene.set_style(text, flow());
-            apply = Some(button).filter(|_| !blocked);
-        }
+    let under = scene.add(block, Content::Group);
+    let margin = Edges { top: Dim::Px(6.0), ..Edges::all(Dim::Px(0.0)) };
+    let padding = Edges { left: 38.0, ..Edges::all(0.0) };
+    let min = (Dim::Auto, Dim::Px(QUALITY_LINE));
+    scene.set_style(
+        under,
+        Style { direction: Direction::Row, align: Align::Center, gap: (8.0, 0.0), margin, padding, min, ..flow() },
+    );
+    note(scene, under, look.line.as_deref().unwrap_or("\u{a0}"), 0.45, true);
+    if let Some(blocked) = look.apply {
+        let rest = plate(white(0.12), None, 6.0);
+        let button = scene.add(under, Content::Box(rest.clone()));
+        let padding = Edges { top: 5.0, right: 9.0, bottom: 5.0, left: 9.0 };
+        scene.set_style(button, Style { padding, shrink: 0.0, ..flow() });
+        scene.set_input(button, Input { disabled: false, inert: blocked, ..option_input(blocked) });
+        scene.set_states(button, lit(&rest, plate(white(0.2), None, 6.0), None));
+        scene.set(button, Property::Opacity, if blocked { 0.4 } else { 1.0 });
+        let words = t("home.quickSettings.apply");
+        scene.set_access(button, Access::new(Role::Button, &words));
+        let mut look = label(&words, super::sans(11.0, 600), white(1.0));
+        look.line_height = LineHeight::Times(1.0);
+        let text = scene.add(button, Content::Text(look));
+        scene.set_style(text, flow());
+        apply = Some(button).filter(|_| !blocked);
     }
     Some(GameRow { hint, pills, apply })
 }
@@ -2541,7 +2543,7 @@ fn wanted_card(cx: &Cx, id: GameId) -> Option<Wanted> {
 }
 
 // Launches the game, marking it as starting and as waiting for Steam when Steam takes over.
-fn launch(cx: &mut Cx, id: GameId) {
+pub(crate) fn launch(cx: &mut Cx, id: GameId) {
     store::set_launching(cx.stores, id, true, false);
     launch_game(cx, id, move |cx, _, launched| {
         let games = &cx.stores.games;

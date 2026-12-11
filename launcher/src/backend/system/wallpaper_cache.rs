@@ -72,6 +72,11 @@ fn wallpaper_ext(remote_file: &str, kind: &str) -> Option<String> {
     Some(ext)
 }
 
+// Tells whether an address is on the given origin, the only place wallpaper files are taken from.
+fn on_origin(url: &str, origin: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|parsed| parsed.origin().ascii_serialization() == origin)
+}
+
 // Gives the cache path named after the kind and the first eight hash characters.
 fn content_named_path(dir: &Path, kind: &str, ext: &str, hash: &str) -> Option<PathBuf> {
     let short = hash.get(..8)?;
@@ -297,12 +302,14 @@ impl WallpaperCache {
         Value::Object(self.media.read().clone())
     }
 
-    // Gives a game's wallpaper feed address, from the server config or the default origin.
+    // Gives a game's wallpaper feed address: the server config's when it is on the API's own origin, else the default.
     fn wallpaper_json_url(&self, game_id: &str, api_config: &ApiConfig) -> String {
-        if let Some(url) = api_config.wallpapers_slogan_url_for_client(Some(game_id)) {
-            return url;
-        }
         let origin = super::remote_config::api_origin();
+        match api_config.wallpapers_slogan_url_for_client(Some(game_id)) {
+            Some(url) if on_origin(&url, &origin) => return url,
+            Some(url) => log::debug!("Wallpaper cache: {game_id} feed {url} is not on {origin}, so the default is used"),
+            None => {}
+        }
         format!(
             "{origin}/launcher/wallpaper/{}/wallpapers-slogan.json",
             server_wallpaper_dir(game_id)
@@ -370,6 +377,11 @@ impl WallpaperCache {
                 }
                 continue;
             };
+            if !on_origin(&remote_file, &super::remote_config::api_origin()) {
+                log::warn!("Wallpaper cache: {game_id} {kind} skipped, {remote_file} is not on Peebify's own server");
+                sync.failures.push(format!("{kind}: not on Peebify's server"));
+                continue;
+            }
             let server_hash = remote
                 .get(hash_field)
                 .and_then(|v| v.as_str())
@@ -778,6 +790,16 @@ mod tests {
     use super::*;
 
     // ------------ Wallpaper Cache Tests ------------
+
+    #[test]
+    fn wallpaper_files_are_taken_only_from_the_api_origin() {
+        let origin = "https://peebify.net";
+        assert!(on_origin("https://peebify.net/launcher/wallpaper/wuthering-waves/wallpaper_0.mp4", origin));
+        assert!(!on_origin("https://cdn.example/wallpaper_0.mp4", origin));
+        assert!(!on_origin("http://peebify.net/launcher/wallpaper/x.webp", origin));
+        assert!(!on_origin("https://peebify.net.example/x.webp", origin));
+        assert!(!on_origin("not a url", origin));
+    }
 
     #[test]
     fn only_video_extensions_count_as_animated() {

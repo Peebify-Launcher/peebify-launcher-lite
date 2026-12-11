@@ -40,7 +40,7 @@ use windows::Win32::System::Variant::VT_LPWSTR;
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Favorites,
-    FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Programs, FOLDERID_SavedGames, FOLDERID_Videos,
+    FOLDERID_Music, FOLDERID_Pictures, FOLDERID_ProgramData, FOLDERID_Programs, FOLDERID_SavedGames, FOLDERID_Videos,
     DefSubclassProc, IShellLinkW, RemoveWindowSubclass, SHGetKnownFolderPath, SetWindowSubclass,
     ShellExecuteExW, ShellExecuteW, ShellLink, KF_FLAG_DEFAULT, SEE_MASK_NOCLOSEPROCESS,
     SHELLEXECUTEINFOW,
@@ -270,6 +270,16 @@ pub fn write_uninstall_entry(
     key.set_value("NoRepair", &1u32)
         .map_err(|e| format!("set NoRepair: {e}"))?;
     Ok(())
+}
+
+// Sets the version the Installed apps entry shows, leaving a missing entry alone.
+pub fn set_uninstall_version(version: &str) {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok(key) = hkcu.open_subkey_with_flags(consts::UNINSTALL_KEY, KEY_SET_VALUE) {
+        if let Err(e) = key.set_value("DisplayVersion", &version.to_string()) {
+            ilog!("could not set the installed version shown in Installed apps ({e})");
+        }
+    }
 }
 
 // Removes the Installed apps entry.
@@ -904,7 +914,8 @@ pub fn remove_quietly(mut op: impl FnMut() -> std::io::Result<()>) -> std::io::R
 const CLEANUP_HANDLER_KEY: &str =
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches\D3D Shader Cache";
 const CLEANUP_SAVED_VALUE: &str = "PeebifyAutorun";
-const GPU_TOOL_NAME: &str = "peebify-gpu-tool.exe";
+const GPU_TOOL_NAME: &str = "peebify-elevated.exe";
+const GPU_TOOL_MODE: &str = "gpu";
 const GPU_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 
 // Reads the disk cleanup setting saved before Peebify changed it, or nothing when none was saved.
@@ -952,7 +963,7 @@ pub fn restore_disk_cleanup(install_dir: &Path, silent: bool) {
         }
     };
     let result = run_dir.join("result.json");
-    let args = format!("--d3dscache-cleanup allow --result \"{}\"", result.display());
+    let args = format!("{GPU_TOOL_MODE} --d3dscache-cleanup allow --result \"{}\"", result.display());
     ilog!("uninstall: putting Windows' disk cleanup setting back (elevated)");
     match run_elevated(&tool, &args, GPU_TOOL_TIMEOUT) {
         Ok(Some(0)) => ilog!("uninstall: Windows' disk cleanup setting put back"),
@@ -968,6 +979,104 @@ pub fn restore_disk_cleanup(install_dir: &Path, silent: bool) {
         Err(e) => ilog!("uninstall: Windows' disk cleanup setting stays changed ({e})"),
     }
     let _ = std::fs::remove_dir_all(&run_dir);
+}
+
+// ------------ Recorder Layer Registrations ------------
+// The shader recorder's helper registers its Vulkan layer while it runs. One a crashed helper left is removed here, the
+// machine-wide one by the elevated helper's sweep when setup is not elevated, as for the disk cleanup setting.
+const VK_LAYER_KEY: &str = r"SOFTWARE\Khronos\Vulkan\ImplicitLayers";
+const VK_LAYER_MANIFEST: &str = "peebify-vk-layer.json";
+const RECORDER_HELPER_NAME: &str = "peebify-shader-rec.exe";
+const RECORDER_SWEEP: &str = "--sweep-layers";
+const RECORDER_SWEEP_TIMEOUT: Duration = Duration::from_secs(30);
+const VK_LAYER_COPIES: [&str; 2] = ["Peebify", "vk"];
+
+// Tells whether a registered implicit layer is the recorder's, by its manifest's file name.
+fn is_recorder_layer(name: &str) -> bool {
+    let file = name.rsplit(['\\', '/']).next().unwrap_or(name);
+    file.eq_ignore_ascii_case(VK_LAYER_MANIFEST)
+}
+
+// Lists the recorder's layer registrations in the hive.
+fn recorder_layers(hive: &RegKey) -> Vec<String> {
+    let Ok(key) = hive.open_subkey_with_flags(VK_LAYER_KEY, KEY_READ | KEY_WOW64_64KEY) else {
+        return Vec::new();
+    };
+    key.enum_values().flatten().map(|(name, _)| name).filter(|name| is_recorder_layer(name)).collect()
+}
+
+// Deletes the named layer registrations from the hive and tells whether every one went.
+fn delete_recorder_layers(hive: &RegKey, names: &[String]) -> bool {
+    let Ok(key) = hive.open_subkey_with_flags(VK_LAYER_KEY, KEY_SET_VALUE | KEY_WOW64_64KEY) else {
+        return false;
+    };
+    names.iter().filter(|name| key.delete_value(name).is_err()).count() == 0
+}
+
+// Returns the recorder helper to run elevated for the machine's registrations, or nothing when it should not run.
+fn recorder_sweep_tool(
+    found: bool,
+    silent: bool,
+    elevated: bool,
+    install_dir: &Path,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if !found || elevated || silent {
+        return None;
+    }
+    let tool = install_dir.join(consts::RESOURCES_DIR_NAME).join(RECORDER_HELPER_NAME);
+    exists(&tool).then_some(tool)
+}
+
+// Returns the machine's folder of the recorder's layer copies under ProgramData, or nothing when Windows won't name it.
+fn layer_copies_dir() -> Option<PathBuf> {
+    known_folder(&FOLDERID_ProgramData).map(|base| VK_LAYER_COPIES.iter().fold(base, |path, part| path.join(part)))
+}
+
+// Deletes the recorder's layer copies and the empty Peebify folder above them, never following a link.
+fn remove_layer_copies(dir: &Path) {
+    if !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink()) {
+        return;
+    }
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => ilog!("uninstall: removed the shader recorder's Vulkan layer copies"),
+        Err(e) => ilog!("uninstall: the shader recorder's Vulkan layer copies stay ({e})"),
+    }
+    if let Some(parent) = dir.parent() {
+        let _ = std::fs::remove_dir(parent);
+    }
+}
+
+// Removes the recorder's Vulkan layer registrations and copies for the user and for every user.
+pub fn remove_recorder_layers(install_dir: &Path, silent: bool) {
+    let user = RegKey::predef(HKEY_CURRENT_USER);
+    let names = recorder_layers(&user);
+    if !names.is_empty() && !delete_recorder_layers(&user, &names) {
+        ilog!("uninstall: a registration of the shader recorder's Vulkan layer could not be removed");
+    }
+    let machine = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let names = recorder_layers(&machine);
+    let elevated = is_elevated();
+    if elevated && !names.is_empty() && !delete_recorder_layers(&machine, &names) {
+        ilog!("uninstall: the shader recorder's machine-wide Vulkan layer registration could not be removed");
+    }
+    let copies = layer_copies_dir().filter(|dir| dir.is_dir());
+    if let Some(dir) = copies.as_deref().filter(|_| elevated) {
+        remove_layer_copies(dir);
+    }
+    let found = !names.is_empty() || copies.is_some();
+    let Some(tool) = recorder_sweep_tool(found, silent, elevated, install_dir, Path::is_file) else {
+        if found && !elevated {
+            ilog!("uninstall: the shader recorder's machine-wide Vulkan layer registration stays, as setup can't remove it");
+        }
+        return;
+    };
+    ilog!("uninstall: removing the shader recorder's machine-wide Vulkan layer registration (elevated)");
+    match run_elevated(&tool, RECORDER_SWEEP, RECORDER_SWEEP_TIMEOUT) {
+        Ok(Some(0)) => ilog!("uninstall: the shader recorder's Vulkan layer registration was removed"),
+        Ok(code) => ilog!("uninstall: the shader recorder's Vulkan layer registration stays (exit {code:?})"),
+        Err(e) => ilog!("uninstall: the shader recorder's Vulkan layer registration stays ({e})"),
+    }
 }
 
 // ------------ Windows Helpers Tests ------------
@@ -1063,13 +1172,40 @@ mod tests {
     }
 
     #[test]
+    fn the_recorder_sweeps_the_machines_layer_only_when_setup_can_ask_and_is_not_elevated_itself() {
+        let dir = Path::new(r"D:\Games\Peebify Launcher");
+        let tool = dir.join(consts::RESOURCES_DIR_NAME).join(RECORDER_HELPER_NAME);
+        assert_eq!(recorder_sweep_tool(true, false, false, dir, |_| true), Some(tool));
+        assert_eq!(recorder_sweep_tool(false, false, false, dir, |_| true), None, "nothing left behind");
+        assert_eq!(recorder_sweep_tool(true, false, true, dir, |_| true), None, "setup removes it itself");
+        assert_eq!(recorder_sweep_tool(true, true, false, dir, |_| true), None, "no prompt in a silent uninstall");
+        assert_eq!(recorder_sweep_tool(true, false, false, dir, |_| false), None);
+        assert!(is_recorder_layer(r"C:\Users\a\AppData\Roaming\Peebify\shaders\endfield\PEEBIFY-VK-LAYER.json"));
+        assert!(!is_recorder_layer(r"C:\Program Files\Overlay\vk-layer.json"));
+    }
+
+    #[test]
+    fn the_recorder_layer_names_match_the_recorder_helper() {
+        let session = include_str!("../../helpers/src/shaders/session.rs");
+        assert!(session.contains(&format!(r#"VK_LAYER_KEY: &str = r"{VK_LAYER_KEY}";"#)));
+        assert!(session.contains(&format!(r#"VK_LAYER_MANIFEST: &str = "{VK_LAYER_MANIFEST}";"#)));
+        let helper = include_str!("../../helpers/src/bin/rec.rs");
+        assert!(helper.contains(&format!(r#"SWEEP_LAYERS: &str = "{RECORDER_SWEEP}";"#)));
+        let cargo = include_str!("../../helpers/Cargo.toml");
+        assert!(cargo.contains(&format!(r#"name = "{}""#, RECORDER_HELPER_NAME.trim_end_matches(".exe"))));
+    }
+
+    #[test]
     fn the_disk_cleanup_names_match_the_gpu_tool() {
-        let tool = include_str!("../../helpers/src/bin/gpu.rs");
+        let tool = include_str!("../../helpers/src/bin/elevated/gpu.rs");
         assert!(tool.contains(&format!("const CLEANUP_HANDLER: &str = r\"{CLEANUP_HANDLER_KEY}\";")));
         assert!(tool.contains(&format!("const SAVED: &str = \"{CLEANUP_SAVED_VALUE}\";")));
         assert!(tool.contains("(\"--d3dscache-cleanup\", Some(value))") && tool.contains("\"allow\" => Some(false)"));
         assert!(tool.contains("(\"--result\", Some(path))"));
         assert!(consts::HELPER_BINARIES.contains(&GPU_TOOL_NAME));
+        let common = include_str!("../../helpers/src/common.rs");
+        assert!(common.contains(&format!("ELEVATED_EXE: &str = \"{GPU_TOOL_NAME}\";")));
+        assert!(common.contains(&format!("MODE_GPU: &str = \"{GPU_TOOL_MODE}\";")));
     }
 
     #[test]

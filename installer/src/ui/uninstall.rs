@@ -231,10 +231,11 @@ impl eframe::App for UninstallApp {
             identity: self.identity.clone(),
             ..Default::default()
         };
-        let rail = if screen == Screen::Failed {
-            ui::Rail { error: true, muted: true, badge: ui::Badge::Failed, ..rail }
-        } else {
-            ui::Rail { muted: true, ..rail }
+        let rail = match screen {
+            Screen::Failed => ui::Rail { error: true, muted: true, badge: ui::Badge::Failed, ..rail },
+            Screen::Removed if self.warnings.is_empty() => ui::Rail { muted: true, badge: ui::Badge::Done, ..rail },
+            Screen::Removed => ui::Rail { muted: true, badge: ui::Badge::Warnings, ..rail },
+            Screen::Choose | Screen::Removing => ui::Rail { muted: true, ..rail },
         };
         let mood = match screen {
             Screen::Choose => ui::Mood::UNINSTALL,
@@ -256,15 +257,15 @@ impl eframe::App for UninstallApp {
 impl UninstallApp {
     // Draws the choices page with the delete boxes and the Uninstall and Keep it buttons.
     fn page_choose(&mut self, ui_: &mut egui::Ui, ctx: &egui::Context) {
-        ui::page_title(ui_, 12.0, "Uninstall", 26.0);
+        ui::page_title(ui_, ui::PAGE_TITLE_GAP, "Uninstall", ui::PAGE_TITLE_SIZE);
 
         let removable = self.any_removable();
         ui_.scope(|g| {
-            g.add_space(20.0);
-            ui::card(g, ui::Tone::Plain, 15, |card| {
+            g.add_space(22.0);
+            ui::card(g, ui::Tone::Plain, 16, |card| {
                 ui::checkbox(card, &mut self.remove_data, "Delete settings & mods");
                 if removable {
-                    card.add_space(13.0);
+                    card.add_space(14.0);
                     ui::checkbox(card, &mut self.remove_games, "Delete game files");
                     self.game_list(card);
                 }
@@ -278,12 +279,10 @@ impl UninstallApp {
         let mut remove = false;
         let mut keep = false;
         ui::footer(ui_, |foot| {
-            foot.scope(|foot| {
-                ui::action_row(foot, true, |row| {
-                    remove = ui::danger_button(row, "Uninstall").clicked();
-                    row.add_space(10.0);
-                    keep = ui::secondary_button(row, "Keep it").clicked();
-                });
+            ui::action_row(foot, false, |row| {
+                remove = ui::danger_button(row, "Uninstall").clicked();
+                row.add_space(10.0);
+                keep = ui::secondary_button(row, "Keep it").clicked();
             });
         });
 
@@ -318,9 +317,10 @@ impl UninstallApp {
         let shown = (full * open).max(0.0);
         let width = ui_.available_width();
         let top = ui_.cursor().min;
+        let indent = egui::vec2(32.0, 0.0);
         let mut list = ui_.new_child(
             egui::UiBuilder::new()
-                .max_rect(egui::Rect::from_min_size(top, egui::vec2(width, f32::INFINITY)))
+                .max_rect(egui::Rect::from_min_size(top + indent, egui::vec2(width - indent.x, f32::INFINITY)))
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
         list.set_clip_rect(
@@ -330,57 +330,16 @@ impl UninstallApp {
         list.spacing_mut().item_spacing.y = 0.0;
         list.add_space(11.0);
         let sizes = self.sizes.lock().map(|s| s.clone()).unwrap_or_default();
-        egui::ScrollArea::vertical()
-            .max_height(132.0)
-            .auto_shrink([false, true])
-            .show(&mut list, |rows| {
-                rows.spacing_mut().item_spacing.y = 6.0;
-                for (i, game) in self.games.iter().enumerate() {
-                    let kept = match game.verdict {
-                        GameDirVerdict::Removable => None,
-                        GameDirVerdict::Steam => Some("Kept by Steam"),
-                        GameDirVerdict::Guarded => Some("Kept"),
-                    };
-                    let (name_color, detail, detail_color) = match kept {
-                        Some(tag) => (ui::tx(0.45), tag.to_string(), ui::tx(0.45)),
-                        None => (
-                            ui::tx(0.75),
-                            sizes
-                                .get(i)
-                                .copied()
-                                .flatten()
-                                .map(human_bytes)
-                                .unwrap_or_else(|| "…".to_string()),
-                            ui::tx(0.56),
-                        ),
-                    };
-                    rows.horizontal(|row| {
-                        row.add_space(28.0);
-                        row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |row| {
-                            row.label(
-                                RichText::new(detail)
-                                    .size(ui::text::SM)
-                                    .color(detail_color),
-                            );
-                            row.add_space(12.0);
-                            row.with_layout(
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |row| {
-                                    row.add(
-                                        egui::Label::new(
-                                            RichText::new(game.name())
-                                                .size(ui::text::SM)
-                                                .color(name_color),
-                                        )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(game.path.display().to_string());
-                                },
-                            );
-                        });
-                    });
-                }
-            });
+        let panel = egui::Frame::new()
+            .fill(egui::Color32::from_black_alpha(31))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(12, 11));
+        panel.show(&mut list, |panel| {
+            egui::ScrollArea::vertical()
+                .max_height(132.0)
+                .auto_shrink([false, true])
+                .show(panel, |rows| self.game_rows(rows, &sizes));
+        });
         let measured = list.min_rect().height();
         ctx.data_mut(|d| d.insert_temp(id.with("height"), measured));
         if (measured - full).abs() > 0.5 {
@@ -389,18 +348,54 @@ impl UninstallApp {
         ui_.allocate_exact_size(egui::vec2(width, shown), egui::Sense::hover());
     }
 
-    // Draws the removing page with the paced progress bar and its current phase.
+    // Draws one row per game folder with its name and its size, or the tag that says why it is kept.
+    fn game_rows(&self, rows: &mut egui::Ui, sizes: &[Option<u64>]) {
+        rows.spacing_mut().item_spacing.y = 7.0;
+        for (i, game) in self.games.iter().enumerate() {
+            let kept = match game.verdict {
+                GameDirVerdict::Removable => None,
+                GameDirVerdict::Steam => Some("Kept by Steam"),
+                GameDirVerdict::Guarded => Some("Kept"),
+            };
+            let (name_color, detail, detail_color) = match kept {
+                Some(tag) => (ui::tx(0.45), tag.to_string(), ui::tx(0.45)),
+                None => (
+                    ui::tx(0.75),
+                    sizes.get(i).copied().flatten().map(human_bytes).unwrap_or_else(|| "…".to_string()),
+                    ui::tx(0.56),
+                ),
+            };
+            rows.horizontal(|row| {
+                row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |row| {
+                    row.label(RichText::new(detail).size(ui::text::SM).color(detail_color));
+                    row.add_space(12.0);
+                    row.with_layout(egui::Layout::left_to_right(egui::Align::Center), |row| {
+                        row.add(
+                            egui::Label::new(RichText::new(game.name()).size(ui::text::SM).color(name_color))
+                                .truncate(),
+                        )
+                        .on_hover_text(game.path.display().to_string());
+                    });
+                });
+            });
+        }
+    }
+
+    // Draws the removing page with its current phase, a large percent and the paced bar.
     fn page_removing(&mut self, ui_: &mut egui::Ui) {
-        ui::page_title(ui_, 14.0, "Uninstalling", 25.0);
+        ui::page_title(ui_, ui::PAGE_TITLE_GAP, "Uninstalling", ui::PAGE_TITLE_SIZE);
         let percent = self.pacer.percent();
         let label = self.pacer.phase().to_string();
-        ui::progress_block(ui_, "uninstall-progress", &label, percent);
+        ui::float_block(ui_, egui::Id::unique("uninstall-progress-block"), 34.0, 1.0, |g| {
+            ui::progress_block(g, "uninstall-progress", &label, percent);
+        });
     }
 
     // Draws the finished page, showing the warnings and an Open log link when some items stayed.
     fn page_removed(&mut self, ui_: &mut egui::Ui, ctx: &egui::Context) {
         let partial = !self.warnings.is_empty();
-        ui::page_title(ui_, 16.0, if partial { "Mostly done" } else { "All done" }, 32.0);
+        let title = if partial { "Mostly done" } else { "All done" };
+        ui::page_title(ui_, ui::PAGE_TITLE_GAP, title, ui::PAGE_TITLE_SIZE);
         let warnings = self.warnings.clone();
         ui_.scope(|g| {
             g.add_space(12.0);
@@ -413,10 +408,10 @@ impl UninstallApp {
                 },
                 ui::text::BODY,
                 ui::tx(0.68),
-                330.0,
+                380.0,
             );
             if partial {
-                g.add_space(16.0);
+                g.add_space(20.0);
                 ui::warnings_card(g, &warnings, 180.0);
             }
         });
@@ -424,17 +419,15 @@ impl UninstallApp {
         let mut close = false;
         let mut open_log = false;
         ui::footer(ui_, |foot| {
-            foot.scope(|foot| {
+            if partial {
                 ui::action_row_split(
                     foot,
-                    |left| {
-                        if partial {
-                            open_log = ui::link(left, "Open log").clicked();
-                        }
-                    },
-                    |right| close = ui::primary_button(right, "Close").clicked(),
+                    |left| open_log = ui::link(left, "Open log").clicked(),
+                    |right| close = ui::secondary_button(right, "Close").clicked(),
                 );
-            });
+            } else {
+                ui::action_row(foot, false, |row| close = ui::secondary_button(row, "Close").clicked());
+            }
         });
         if open_log {
             ui::open_log_folder();

@@ -268,6 +268,7 @@ pub struct Library {
     recorded: HashMap<Key, (usize, Span)>,
     recorded_order: Vec<Key>,
     pipelines: Vec<Record<'static>>,
+    vulkan: Vec<Record<'static>>,
     layouts: Vec<Layout11>,
     own: usize,
     blobs_changed: bool,
@@ -463,6 +464,7 @@ impl Library {
             recorded: HashMap::new(),
             recorded_order: Vec::new(),
             pipelines: Vec::new(),
+            vulkan: Vec::new(),
             layouts: Vec::new(),
             own: 0,
             blobs_changed: false,
@@ -522,12 +524,13 @@ impl Library {
         })
     }
 
-    // Reads the recorded and shared packs into shaders by key, pipelines with this PC's first, and layouts.
+    // Reads the recorded and shared packs into shaders by key, pipelines (this PC's first), Vulkan's and layouts.
     fn load_recording(&mut self) {
         self.packs.clear();
         self.recorded.clear();
         self.recorded_order.clear();
         self.pipelines.clear();
+        self.vulkan.clear();
         self.layouts.clear();
         self.own = 0;
         let mut seen = HashSet::new();
@@ -559,6 +562,17 @@ impl Library {
                                 _ => continue,
                             });
                             self.own += usize::from(*file == RECORDING_FILE);
+                        }
+                    }
+                    Record::VkGraphics(_) | Record::VkCompute(_) => {
+                        scratch.clear();
+                        pack::encode_into(&mut scratch, &record).expect("a Vec takes every write");
+                        if seen.insert(key_of(&scratch)) {
+                            self.vulkan.push(match record {
+                                Record::VkGraphics(pipeline) => Record::VkGraphics(pipeline),
+                                Record::VkCompute(pipeline) => Record::VkCompute(pipeline),
+                                _ => continue,
+                            });
                         }
                     }
                     Record::Layout11(_) => {
@@ -679,12 +693,13 @@ impl Library {
         self.recorded_order.iter().copied().collect()
     }
 
-    // Returns recorded shaders not used only by Direct3D 12 pipelines, in groups of 128.
+    // Returns recorded shaders not used only by Direct3D 12 or Vulkan pipelines, in groups of 128.
     pub(super) fn recorded_groups(&self) -> Vec<Vec<Key>> {
         let (mut d3d12, mut d3d11) = (HashSet::new(), HashSet::new());
-        for item in &self.pipelines {
+        for item in self.pipelines.iter().chain(&self.vulkan) {
             match item {
                 Record::Graphics12(_) | Record::Compute12(_) | Record::State12(_) => d3d12.extend(item.keys()),
+                Record::VkGraphics(_) | Record::VkCompute(_) => d3d12.extend(item.keys()),
                 Record::Layout11(_) => d3d11.extend(item.keys()),
                 _ => {}
             }
@@ -702,6 +717,11 @@ impl Library {
     // Returns the recorded and shared pipelines, this PC's own first.
     pub(super) fn pipelines(&self) -> &[Record<'static>] {
         &self.pipelines
+    }
+
+    // Returns the recorded Vulkan pipelines.
+    pub(super) fn vulkan_pipelines(&self) -> &[Record<'static>] {
+        &self.vulkan
     }
 
     // Returns how many of the pipelines were recorded on this PC.

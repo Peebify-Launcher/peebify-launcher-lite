@@ -2,51 +2,186 @@
 // Thin wrappers over Windows: toast notifications and the app identity behind them, the launch link, the Run registry
 // entry that starts the launcher at sign in, and the power settings that keep transfers fast and the PC awake.
 
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Once, OnceLock};
 use std::time::Duration;
 
 use parking_lot::Mutex;
 use peebify_ui::thread::Ui;
 use peebify_ui::window::{self, Sent};
-use serde_json::Value;
+use serde_json::{json, Value};
 use windows_sys::Win32::System::Power::{PowerRegisterSuspendResumeNotification, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS};
 use windows_sys::Win32::UI::WindowsAndMessaging::{DEVICE_NOTIFY_CALLBACK, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND};
 
 use crate::backend::system::host;
 use crate::backend::system::host::{App, IDENTIFIER};
 use crate::backend::{now_ms, BackendState};
+use crate::views::text::{tv, Arg};
 
 // ------------ System Notifications ------------
-// Shows Windows toast notifications, but only when the launcher is in the background and the player has turned
-// them on. Also registers the app's identity with Windows so the toast shows the Peebify name and icon.
+// Windows toasts, worded from the language files, for what happened out of sight, each with a replacing tag and a link.
+// While a game runs, Windows is busy or Quiet is on they are held, and one toast sums them up when that ends.
 
-// Shows a Windows toast when notifications are on and the launcher window is not focused.
-pub fn notify_if_backgrounded(app: &App, title: &str, body: &str) {
-    let enabled = matches!(
-        app.backend()
-            .config
-            .get("behavior.osNotifications"),
-        Value::Bool(true)
-    );
-    if !enabled {
-        log::debug!("[os-notify] Skipped \"{title}\": system notifications are off");
+pub(crate) struct Toast {
+    tag: String,
+    title: String,
+    body: String,
+    open: String,
+    button: Option<(String, String)>,
+}
+
+impl Toast {
+    // Makes a toast under a tag, with a title and body, that opens the launcher's Home page.
+    pub(crate) fn new(tag: impl Into<String>, title: impl Into<String>, body: impl Into<String>) -> Self {
+        let (tag, title, body) = (tag.into(), title.into(), body.into());
+        Self { tag, title, body, open: open_link("home", None), button: None }
+    }
+
+    // Sets the link a click on the toast opens.
+    pub(crate) fn opens(mut self, link: String) -> Self {
+        self.open = link;
+        self
+    }
+
+    // Adds a button with this label that opens a link.
+    pub(crate) fn button(mut self, label: String, link: String) -> Self {
+        self.button = Some((label, link));
+        self
+    }
+}
+
+// Returns the link that opens a page of the launcher, on a game when one is given.
+pub(crate) fn open_link(page: &str, game: Option<&str>) -> String {
+    match game {
+        Some(game) => format!("{LINK_SCHEME}://open/{page}/{game}"),
+        None => format!("{LINK_SCHEME}://open/{page}"),
+    }
+}
+
+// Returns the link that starts a game.
+pub(crate) fn launch_link(game: &str) -> String {
+    format!("{LINK_SCHEME}://launch/{game}")
+}
+
+const HELD_CAP: usize = 20;
+const HELD_CHECK: Duration = Duration::from_secs(20);
+const HELD_NAMES: usize = 3;
+
+static QUIET: AtomicBool = AtomicBool::new(false);
+static WATCHING: AtomicBool = AtomicBool::new(false);
+static HELD_TOASTS: Mutex<Vec<Toast>> = Mutex::new(Vec::new());
+
+// Tells whether Quiet holds toasts back for this session.
+pub(crate) fn quiet() -> bool {
+    QUIET.load(Ordering::SeqCst)
+}
+
+// Turns Quiet on or off for this session, showing what it held once it is turned off.
+pub(crate) fn set_quiet(app: &App, on: bool) {
+    if QUIET.swap(on, Ordering::SeqCst) && !on && !held_back(app) {
+        show_held(app);
+    }
+}
+
+// Shows a Windows toast when notifications are on and the window is hidden or minimized, or holds it for later.
+pub(crate) fn notify(app: &App, toast: Toast) {
+    if !notifications_on(app) {
+        log::debug!("[os-notify] Skipped \"{}\": system notifications are off", toast.title);
         return;
     }
+    if !out_of_sight() {
+        log::debug!("[os-notify] Skipped \"{}\": the launcher window is open", toast.title);
+        return;
+    }
+    if held_back(app) {
+        hold(&mut HELD_TOASTS.lock(), toast);
+        watch(app);
+        return;
+    }
+    if let Err(e) = show(app, &toast) {
+        log::warn!("[os-notify] Failed to show system notification \"{}\": {e}", toast.title);
+    }
+}
 
-    if let Some(view) = super::window::main_view() {
-        let visible = view.visible.unwrap_or(true);
-        let minimized = view.minimized.unwrap_or(false);
-        let focused = view.focused.unwrap_or(false);
-        if visible && !minimized && focused {
-            log::debug!("[os-notify] Skipped \"{title}\": the launcher window is focused");
-            return;
+// Tells whether the player has turned system notifications on.
+fn notifications_on(app: &App) -> bool {
+    app.try_backend().is_some_and(|state| matches!(state.config.get("behavior.osNotifications"), Value::Bool(true)))
+}
+
+// Tells whether the main window is hidden in the tray or minimized.
+fn out_of_sight() -> bool {
+    super::window::main_view()
+        .is_none_or(|view| !view.visible.unwrap_or(true) || view.minimized.unwrap_or(false))
+}
+
+// Tells whether toasts wait: Quiet is on, a game runs or Windows says the player is busy.
+fn held_back(app: &App) -> bool {
+    quiet() || app.try_backend().is_some_and(|state| state.game.is_any_game_active()) || windows_busy()
+}
+
+// Tells whether Windows reports a fullscreen app, a presentation or a busy state.
+fn windows_busy() -> bool {
+    use windows_sys::Win32::UI::Shell::{
+        SHQueryUserNotificationState, QUNS_APP, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    };
+
+    let mut state = 0;
+    let read = unsafe { SHQueryUserNotificationState(&mut state) };
+    read >= 0
+        && [QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE, QUNS_APP].contains(&state)
+}
+
+// Keeps a toast for later, replacing an older one under the same tag and keeping the newest twenty.
+fn hold(held: &mut Vec<Toast>, toast: Toast) {
+    held.retain(|kept| kept.tag != toast.tag);
+    held.push(toast);
+    let extra = held.len().saturating_sub(HELD_CAP);
+    held.drain(..extra);
+}
+
+// Starts one background check that shows the held toasts once nothing holds them back.
+fn watch(app: &App) {
+    if WATCHING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    host::spawn(async move {
+        loop {
+            tokio::time::sleep(HELD_CHECK).await;
+            if host::exiting() {
+                WATCHING.store(false, Ordering::SeqCst);
+                return;
+            }
+            if !held_back(&app) {
+                WATCHING.store(false, Ordering::SeqCst);
+                show_held(&app);
+                return;
+            }
+        }
+    });
+}
+
+// Shows the held toasts as one, or drops them when the window is open again or notifications were turned off.
+fn show_held(app: &App) {
+    let held = std::mem::take(&mut *HELD_TOASTS.lock());
+    if !notifications_on(app) || !out_of_sight() {
+        return;
+    }
+    if let Some(toast) = summary(held) {
+        if let Err(e) = show(app, &toast) {
+            log::warn!("[os-notify] Failed to show the held notifications: {e}");
         }
     }
+}
 
-    if let Err(e) = show(app, title, body) {
-        log::warn!("[os-notify] Failed to show system notification \"{title}\": {e}");
+// Gives the one toast that stands for the held ones: the toast itself, or a count with the first titles.
+fn summary(mut held: Vec<Toast>) -> Option<Toast> {
+    if held.len() <= 1 {
+        return held.pop();
     }
+    let title = tv("app.toast.heldTitle", &[("count", Arg::Number(held.len() as f64))]);
+    let names: Vec<&str> = held.iter().rev().take(HELD_NAMES).map(|toast| toast.title.as_str()).collect();
+    Some(Toast::new("held", title, names.join("\n")).opens(open_link("notifications", None)))
 }
 
 // Escapes a text so it is safe inside the toast's XML.
@@ -65,36 +200,71 @@ fn escaped(text: &str) -> String {
     out
 }
 
-// Builds the toast XML with an escaped title and body.
-fn toast_xml(title: &str, body: &str) -> String {
+// Builds the toast XML with its escaped texts, its link and its button, activated by link or in the process.
+fn toast_xml(toast: &Toast, by_link: bool) -> String {
+    let activation = if by_link { "protocol" } else { "foreground" };
+    let button = toast.button.as_ref().map_or_else(String::new, |(label, link)| {
+        format!(
+            "<actions><action content=\"{}\" arguments=\"{}\" activationType=\"{activation}\"/></actions>",
+            escaped(label),
+            escaped(link)
+        )
+    });
     format!(
-        "<toast duration=\"short\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
-        escaped(title),
-        escaped(body)
+        "<toast duration=\"short\" launch=\"{}\" activationType=\"{activation}\"><visual><binding \
+         template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual>{button}</toast>",
+        escaped(&toast.open),
+        escaped(&toast.title),
+        escaped(&toast.body)
     )
 }
 
-// Shows a toast under the launcher's app identity that brings the window back when clicked.
-fn show(app: &App, title: &str, body: &str) -> Result<(), String> {
-    use windows::core::HSTRING;
+// Shows a toast under the launcher's app identity, replacing one with the same tag, that opens its link when clicked.
+fn show(app: &App, toast: &Toast) -> Result<(), String> {
+    use windows::core::{Interface, HSTRING};
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::Foundation::TypedEventHandler;
-    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+    use windows::UI::Notifications::{ToastActivatedEventArgs, ToastNotification, ToastNotificationManager};
 
+    let by_link = link_registered();
     let app = app.clone();
     let shown = || -> windows::core::Result<()> {
         let xml = XmlDocument::new()?;
-        xml.LoadXml(&HSTRING::from(toast_xml(title, body)))?;
-        let toast = ToastNotification::CreateToastNotification(&xml)?;
-        toast.Activated(&TypedEventHandler::new(move |_, _| {
-            if let Some(state) = app.try_backend() {
-                state.window.show_window();
-            }
-            Ok(())
-        }))?;
-        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))?.Show(&toast)
+        xml.LoadXml(&HSTRING::from(toast_xml(toast, by_link)))?;
+        let made = ToastNotification::CreateToastNotification(&xml)?;
+        made.SetTag(&HSTRING::from(tag_of(&toast.tag)))?;
+        made.SetGroup(&HSTRING::from(TOAST_GROUP))?;
+        if !by_link {
+            made.Activated(&TypedEventHandler::new(move |_, args: windows::core::Ref<windows::core::IInspectable>| {
+                let link = args
+                    .as_ref()
+                    .and_then(|args| args.cast::<ToastActivatedEventArgs>().ok())
+                    .and_then(|args| args.Arguments().ok())
+                    .map(|link| link.to_string())
+                    .unwrap_or_default();
+                follow(&app, &link);
+                Ok(())
+            }))?;
+        }
+        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))?.Show(&made)
     };
     shown().map_err(|e| e.to_string())
+}
+
+const TOAST_GROUP: &str = "peebify";
+const TAG_LIMIT: usize = 64;
+
+// Cuts a tag to the length Windows accepts.
+fn tag_of(tag: &str) -> String {
+    tag.chars().take(TAG_LIMIT).collect()
+}
+
+// Opens what a clicked toast links to, or shows the window when the link says nothing known.
+fn follow(app: &App, link: &str) {
+    let Some(state) = app.try_backend() else {
+        return;
+    };
+    act(app, state, request(&[link.to_string()]));
 }
 
 pub const AUMID: &str = "com.peebify.launcher";
@@ -154,6 +324,25 @@ pub fn register_app_id() {
 
 pub(crate) const LINK_SCHEME: &str = "peebify";
 
+// Returns the command the launch link runs for this exe.
+fn link_command(exe: &str) -> String {
+    format!("\"{exe}\" \"%1\"")
+}
+
+// Returns the command the launch link runs now, if it is registered.
+fn registered_link() -> Option<String> {
+    let path = format!(r"Software\Classes\{LINK_SCHEME}\shell\open\command");
+    hkcu().open_subkey(path).ok().and_then(|key| key.get_value("").ok())
+}
+
+// Tells whether the launch link starts this exe, so a toast can open its links through it.
+fn link_registered() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    registered_link().is_some_and(|command| command == link_command(&exe.to_string_lossy()))
+}
+
 // Points the launch link at this exe for the current user, writing it only when it is missing or stale.
 pub(crate) fn register_launch_link() {
     if cfg!(debug_assertions) {
@@ -163,11 +352,9 @@ pub(crate) fn register_launch_link() {
         return;
     };
     let exe = exe.to_string_lossy();
-    let command = format!("\"{exe}\" \"%1\"");
+    let command = link_command(&exe);
     let root = format!(r"Software\Classes\{LINK_SCHEME}");
-    let current: Option<String> =
-        hkcu().open_subkey(format!(r"{root}\shell\open\command")).ok().and_then(|key| key.get_value("").ok());
-    if current.as_deref() == Some(command.as_str()) {
+    if registered_link().as_deref() == Some(command.as_str()) {
         return;
     }
     let written = (|| -> std::io::Result<()> {
@@ -328,6 +515,27 @@ static HOLDING_AWAKE: Mutex<bool> = Mutex::new(false);
 const IDLE_PAUSED: u8 = 1;
 const IDLE_OFFLINE: u8 = 2;
 
+// ------------ Metered Connection ------------
+// Windows marks a connection metered for a phone hotspot or a capped plan; downloads that start on their own skip it.
+
+// Tells whether Windows reports the internet connection as metered, roaming or over its data limit.
+pub fn connection_metered() -> bool {
+    use windows::Networking::Connectivity::{NetworkCostType, NetworkInformation};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+    let joined = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    let read = || -> windows::core::Result<bool> {
+        let cost = NetworkInformation::GetInternetConnectionProfile()?.GetConnectionCost()?;
+        let capped = matches!(cost.NetworkCostType()?, NetworkCostType::Fixed | NetworkCostType::Variable);
+        Ok(capped || cost.Roaming()? || cost.OverDataLimit()?)
+    };
+    let metered = read().unwrap_or(false);
+    if joined {
+        unsafe { CoUninitialize() };
+    }
+    metered
+}
+
 // ------------ Power Throttling ------------
 // While a transfer or a shader compile runs Windows is asked not to throttle the launcher. With no job, Windows decides
 // while the window is shown, and the launcher runs in efficiency mode while it is hidden, minimized or resting.
@@ -340,10 +548,6 @@ enum Throttle {
 }
 
 static THROTTLE: Mutex<Option<Throttle>> = Mutex::new(None);
-static TRIM_GENERATION: AtomicU64 = AtomicU64::new(0);
-
-const TRIM_AFTER_HIDE: std::time::Duration = std::time::Duration::from_secs(15);
-const TRIM_AFTER_JOB: std::time::Duration = std::time::Duration::from_secs(30);
 
 // Picks the power throttling mode from whether a job runs and whether the window is in the background.
 fn throttle_for(jobs: bool, backgrounded: bool) -> Throttle {
@@ -407,41 +611,10 @@ pub fn refresh_throttle() {
     }
 }
 
-// Trims the working set after a delay if the launcher is still in the background with no job.
-fn schedule_trim(after: std::time::Duration) {
-    let generation = TRIM_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    super::host::spawn(async move {
-        tokio::time::sleep(after).await;
-        if TRIM_GENERATION.load(Ordering::SeqCst) != generation
-            || !super::window::is_backgrounded()
-            || jobs_active()
-        {
-            return;
-        }
-        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
-        if unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) } != 0 {
-            log::debug!("[perf] Trimmed the working set while in the background.");
-        }
-    });
-}
-
 // Updates throttling and progress pacing when the window goes to or leaves the background.
 pub fn window_backgrounded(backgrounded: bool) {
     peebify_transfer::progress::set_background(backgrounded);
     refresh_throttle();
-    if backgrounded {
-        schedule_trim(TRIM_AFTER_HIDE);
-    } else {
-        TRIM_GENERATION.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-// Updates throttling when a job ends and schedules a trim if the launcher is in the background.
-fn job_ended() {
-    refresh_throttle();
-    if !jobs_active() && super::window::is_backgrounded() {
-        schedule_trim(TRIM_AFTER_JOB);
-    }
 }
 
 // Returns the channel to the thread that holds or releases the system sleep request.
@@ -569,7 +742,7 @@ impl Drop for TransferGuard {
             log::info!("[perf] Transfers finished — released the system sleep request.");
         }
         refresh_awake();
-        job_ended();
+        refresh_throttle();
     }
 }
 
@@ -594,7 +767,7 @@ impl Drop for CompileGuard {
         if refresh_awake() {
             log::info!("[perf] Shader compile ended — released the system sleep request.");
         }
-        job_ended();
+        refresh_throttle();
     }
 }
 
@@ -693,7 +866,7 @@ static HELD: parking_lot::Mutex<Option<Held>> = parking_lot::Mutex::new(None);
 
 // Claims the single-instance mutex and tells whether this copy is the first or a second start.
 pub(crate) fn claim() -> Claim {
-    match claim_as(&names(IDENTIFIER)) {
+    match claim_as(&names(instance_id())) {
         Some(held) => {
             *HELD.lock() = Some(held);
             Claim::First
@@ -707,6 +880,18 @@ pub(crate) fn release() {
     HELD.lock().take();
 }
 
+// Returns the app identifier with the user's SID, which an elevated and a normal copy of one user share.
+fn instance_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| match peebify_helpers::common::process::user_sid() {
+        Some(sid) => format!("{IDENTIFIER}-{sid}"),
+        None => {
+            log::warn!("The user's SID could not be read, so the single-instance names carry none.");
+            IDENTIFIER.to_string()
+        }
+    })
+}
+
 // Builds the mutex, window class and window names from an app identifier.
 fn names(identifier: &str) -> Names {
     Names {
@@ -718,7 +903,7 @@ fn names(identifier: &str) -> Names {
 
 // Creates the named mutex, or None when another copy already holds it.
 fn claim_as(names: &Names) -> Option<Held> {
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
 
     let name = peebify_helpers::common::wide(&names.mutex);
@@ -728,6 +913,11 @@ fn claim_as(names: &Names) -> Option<Held> {
         if !handle.is_null() {
             unsafe { CloseHandle(handle) };
         }
+        return None;
+    }
+    // A copy run as administrator owns the mutex with a DACL a normal copy may not open.
+    if handle.is_null() && error == ERROR_ACCESS_DENIED {
+        log::info!("The single-instance mutex is held by a copy this one may not open, so this start is a second one.");
         return None;
     }
     if handle.is_null() {
@@ -753,7 +943,7 @@ impl Drop for Held {
 pub(crate) fn forward() {
     let cwd = std::env::current_dir().unwrap_or_default().to_string_lossy().into_owned();
     let args: Vec<String> = std::env::args_os().map(|arg| arg.to_string_lossy().into_owned()).collect();
-    match forward_to(&names(IDENTIFIER), &cwd, &args) {
+    match forward_to(&names(instance_id()), &cwd, &args) {
         Sent::Delivered => {}
         Sent::NotFound => log::warn!("A launcher is already running, but its single-instance window was not found."),
         Sent::TimedOut => log::warn!(
@@ -783,11 +973,12 @@ enum Request {
     Quit,
     Show,
     Launch(String),
+    Open(String, Option<String>),
 }
 
 // Opens the hidden window that receives second starts, logging when it cannot be made.
 pub(crate) fn listen(ui: &mut Ui, host: App) {
-    if !listen_as(ui, &names(IDENTIFIER), move |args| second_start(&host, &args)) {
+    if !listen_as(ui, &names(instance_id()), move |args| second_start(&host, &args)) {
         log::error!("The single-instance window could not be made, so a second start will not reach this launcher.");
     }
 }
@@ -818,6 +1009,8 @@ fn request(args: &[String]) -> Request {
         Request::Quit
     } else if let Some(game_id) = launch_target(args) {
         Request::Launch(game_id)
+    } else if let Some((page, game)) = open_target(args) {
+        Request::Open(page, game)
     } else {
         Request::Show
     }
@@ -836,6 +1029,20 @@ fn launch_target(args: &[String]) -> Option<String> {
     crate::backend::library::game_profiles::is_known_game_id(&wanted).then_some(wanted)
 }
 
+const OPEN_PAGES: [&str; 7] = ["home", "playtime", "gallery", "mods", "settings", "downloads", "notifications"];
+
+// Returns the page and game an open link asks for, when the page is one the launcher has.
+fn open_target(args: &[String]) -> Option<(String, Option<String>)> {
+    let link = format!("{LINK_SCHEME}://open/");
+    let wanted = args.iter().find_map(|arg| {
+        let lowered = arg.trim().trim_matches('"').to_lowercase();
+        lowered.strip_prefix(&link).map(|rest| rest.trim_end_matches('/').to_string())
+    })?;
+    let (page, game) = wanted.split_once('/').map_or((wanted.as_str(), None), |(page, game)| (page, Some(game)));
+    let game = game.filter(|game| crate::backend::library::game_profiles::is_known_game_id(game));
+    OPEN_PAGES.contains(&page).then(|| (page.to_string(), game.map(str::to_string)))
+}
+
 static WANTED: Mutex<Option<Request>> = Mutex::new(None);
 
 // Quits the launcher, shows its window or starts the asked-for game, as the second start asked.
@@ -847,6 +1054,10 @@ fn act(host: &App, state: &BackendState, request: Request) {
         }
         Request::Show => state.window.show_asked(),
         Request::Launch(game_id) => super::tray::launch_in_background(host, game_id),
+        Request::Open(page, game) => {
+            let _ = host.emit("open-view", json!({ "page": page, "gameId": game }));
+            state.window.show_asked();
+        }
     }
 }
 
@@ -918,11 +1129,56 @@ mod tests {
     // ------------ Windows Platform Tests ------------
 
     #[test]
-    fn a_toast_escapes_its_title_and_body() {
-        let xml = toast_xml("Tom & \"Jerry\"", "<b>it's</b>");
+    fn a_toast_escapes_its_texts_and_carries_its_link_and_button() {
+        let toast = Toast::new("job-zzz", "Tom & \"Jerry\"", "<b>it's</b>")
+            .opens(open_link("downloads", Some("zzz")))
+            .button("Launch".to_string(), launch_link("zzz"));
+        let xml = toast_xml(&toast, true);
         assert!(xml.contains("<text>Tom &amp; &quot;Jerry&quot;</text>"));
         assert!(xml.contains("<text>&lt;b&gt;it&apos;s&lt;/b&gt;</text>"));
-        assert!(xml.starts_with("<toast duration=\"short\">"));
+        assert!(xml.starts_with("<toast duration=\"short\" launch=\"peebify://open/downloads/zzz\""));
+        assert!(xml.contains("arguments=\"peebify://launch/zzz\" activationType=\"protocol\""));
+        let plain = toast_xml(&Toast::new("a", "b", "c"), false);
+        assert!(plain.contains("launch=\"peebify://open/home\" activationType=\"foreground\""));
+        assert!(!plain.contains("<actions>"));
+        assert_eq!(tag_of(&"x".repeat(100)).len(), 64);
+    }
+
+    #[test]
+    fn a_held_toast_replaces_its_tag_and_many_become_one_summary() {
+        let mut held = Vec::new();
+        hold(&mut held, Toast::new("job-zzz", "ZZZ installing", ""));
+        hold(&mut held, Toast::new("job-hsr", "HSR updated", ""));
+        hold(&mut held, Toast::new("job-zzz", "ZZZ installed", ""));
+        let titles: Vec<&str> = held.iter().map(|toast| toast.title.as_str()).collect();
+        assert_eq!(titles, vec!["HSR updated", "ZZZ installed"]);
+        for n in 0..30 {
+            hold(&mut held, Toast::new(format!("t{n}"), format!("n{n}"), ""));
+        }
+        assert_eq!(held.len(), HELD_CAP);
+        assert_eq!(held.last().map(|toast| toast.title.as_str()), Some("n29"));
+
+        assert!(summary(Vec::new()).is_none());
+        let one = summary(vec![Toast::new("job-zzz", "ZZZ installed", "body")]).unwrap();
+        assert_eq!((one.tag.as_str(), one.body.as_str()), ("job-zzz", "body"));
+        let many = summary(held).unwrap();
+        assert_eq!(many.tag, "held");
+        assert_eq!(many.open, "peebify://open/notifications");
+        assert_eq!(many.body, "n29\nn28\nn27");
+        assert!(many.title.contains("20"));
+    }
+
+    #[test]
+    fn an_open_link_names_a_known_page_and_maybe_a_known_game() {
+        let strings = |args: &[&str]| args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        let open = |page: &str, game: Option<&str>| Request::Open(page.to_string(), game.map(str::to_string));
+        assert_eq!(request(&strings(&["peebify://open/downloads"])), open("downloads", None));
+        assert_eq!(request(&strings(&["\"peebify://open/Downloads/ZZZ/\""])), open("downloads", Some("zzz")));
+        assert_eq!(request(&strings(&["peebify://open/home/not-a-game"])), open("home", None));
+        assert_eq!(request(&strings(&["peebify://open/notifications"])), open("notifications", None));
+        assert_eq!(request(&strings(&["peebify://open/nowhere"])), Request::Show);
+        assert_eq!(request(&strings(&[&open_link("gallery", None)])), open("gallery", None));
+        assert_eq!(request(&strings(&[&launch_link("hsr")])), Request::Launch("hsr".to_string()));
     }
 
     #[test]
@@ -1060,6 +1316,9 @@ mod tests {
         assert_eq!(other.mutex, "some.other.app-sim");
         assert_eq!(other.class, "some.other.app-sic");
         assert_eq!(other.window, "some.other.app-siw");
+        let sid = peebify_helpers::common::process::user_sid().unwrap();
+        assert!(sid.starts_with("S-1-"));
+        assert_eq!(instance_id(), format!("{IDENTIFIER}-{sid}"), "the user's SID, not the elevation, names it");
     }
 
     #[test]

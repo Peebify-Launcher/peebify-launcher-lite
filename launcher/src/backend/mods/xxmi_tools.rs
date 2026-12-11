@@ -669,6 +669,16 @@ pub struct PackageState {
     pub asset_url: Option<String>,
     pub signature: Option<String>,
     pub retry_after: Option<i64>,
+    pub current: Option<KeptRelease>,
+    pub previous: Option<KeptRelease>,
+    pub held_tag: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct KeptRelease {
+    pub tag: String,
+    pub signature: String,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
@@ -980,19 +990,10 @@ pub fn record_integrity(root: &Path) -> Result<BTreeMap<String, String>, String>
     Ok(pins)
 }
 
-// Records the hashes of the core files in a state already held under the lock.
-fn record_integrity_locked(
-    root: &Path,
-    state: &mut UpdateState,
-) -> Result<BTreeMap<String, String>, String> {
-    state.integrity = integrity_digests(root)?;
-    write_state(root, state)?;
-    Ok(state.integrity.clone())
-}
-
 #[derive(Debug)]
 pub enum IntegrityError {
     Mismatch(String),
+    Unrecorded(String),
     Unreadable(String),
 }
 
@@ -1004,6 +1005,10 @@ impl IntegrityError {
                 "{name} on disk still does not match the copy Peebify installed after a fresh install, so \
                  mods will not be loaded. Security software may be changing it. Allow the mod tools folder \
                  (shown under Mods > Setup) in it and launch again."
+            ),
+            IntegrityError::Unrecorded(name) => format!(
+                "Peebify has no record of the {name} it installed, even after a fresh install, so mods will not be \
+                 loaded. Launch again to retry."
             ),
             IntegrityError::Unreadable(message) => message,
         }
@@ -1018,37 +1023,24 @@ pub(super) async fn verify_off_thread(root: &Path) -> Result<Result<BTreeMap<Str
         .map_err(|e| format!("Could not check the mod tools: {e}"))
 }
 
-// Checks the core files against their recorded hashes, trusting and recording any with no hash yet.
+// Checks the core files against their recorded hashes, refusing any file with no hash on record.
 pub fn verify_integrity(root: &Path) -> Result<BTreeMap<String, String>, IntegrityError> {
     let _guard = STATE_LOCK.lock();
-    let mut state = load_state(root).map_err(IntegrityError::Unreadable)?;
-    if state.integrity.is_empty() {
-        let recorded = record_integrity_locked(root, &mut state).map_err(IntegrityError::Unreadable)?;
-        log::warn!("xxmi: no checksums were on record, so the mod tools on disk were recorded as trusted");
-        return Ok(recorded);
-    }
+    let state = load_state(root).map_err(IntegrityError::Unreadable)?;
     let mut verified = BTreeMap::new();
-    let mut added = false;
     for name in CORE_FILES {
+        let Some(recorded) = state.integrity.get(name) else {
+            log::warn!("xxmi: {name} has no recorded checksum, so the copy on disk is not trusted");
+            return Err(IntegrityError::Unrecorded(name.to_string()));
+        };
         let digest = file_sha256(&root.join(name)).map_err(|e| {
             IntegrityError::Unreadable(format!("Could not read {name} before starting the mod loader: {e}"))
         })?;
-        verified.insert(name.to_string(), digest.clone());
-        match state.integrity.get(name) {
-            Some(recorded) if *recorded == digest => {}
-            Some(recorded) => {
-                log::error!("xxmi: {name} checksum mismatch, recorded {recorded}, found {digest}");
-                return Err(IntegrityError::Mismatch(name.to_string()));
-            }
-            None => {
-                log::warn!("xxmi: {name} had no recorded checksum, so the copy on disk was recorded");
-                state.integrity.insert(name.to_string(), digest);
-                added = true;
-            }
+        if *recorded != digest {
+            log::error!("xxmi: {name} checksum mismatch, recorded {recorded}, found {digest}");
+            return Err(IntegrityError::Mismatch(name.to_string()));
         }
-    }
-    if added {
-        write_state(root, &state).map_err(IntegrityError::Unreadable)?;
+        verified.insert(name.to_string(), digest);
     }
     Ok(verified)
 }
@@ -1105,6 +1097,27 @@ pub async fn install_package(
     })?;
     on_percent(62.0);
 
+    unpack_package(root, package, &archive, &staging, &release.tag, &mut on_percent).await?;
+    keep_archive(root, package, &archive, &release.tag, signature);
+    let _ = std::fs::remove_dir_all(&staging);
+    on_percent(100.0);
+    log::info!(
+        "xxmi: installed {package} {} into {} (signature verified)",
+        release.tag,
+        package_dir(root, package).display()
+    );
+    Ok(release.tag.clone())
+}
+
+// Unpacks a verified package zip into place, runs its install steps and records its version.
+async fn unpack_package(
+    root: &Path,
+    package: &str,
+    archive: &Path,
+    staging: &Path,
+    tag: &str,
+    on_percent: &mut impl FnMut(f64),
+) -> Result<(), String> {
     let extract_dir = staging.join("out");
     std::fs::create_dir_all(&extract_dir)
         .map_err(|e| format!("Could not create extract dir: {e}"))?;
@@ -1153,24 +1166,147 @@ pub async fn install_package(
         run_update_commands(&xcmd_path(&destination), "PostInstall", &destination);
     }
     on_percent(98.0);
-
-    let _ = std::fs::remove_dir_all(&staging);
+    let _ = std::fs::remove_dir_all(&extract_dir);
 
     if is_core {
         record_integrity(root)?;
     } else {
         disable_shaderfixes_extras(&destination);
     }
+    record_version(root, package, tag)
+}
 
-    record_version(root, package, &release.tag)?;
-    on_percent(100.0);
+// ------------ Rolling Back A Package ------------
+// Each installed package zip is kept with its signature, and the one it replaced too, so a game's package can go back
+// one version. The release left behind is then held until a newer one comes out.
 
-    log::info!(
-        "xxmi: installed {package} {} into {} (signature verified)",
-        release.tag,
-        destination.display()
-    );
-    Ok(release.tag.clone())
+const KEPT_DIR: &str = ".peebify-kept";
+
+// Returns where a package's current or previous zip is kept.
+fn kept_zip(root: &Path, package: &str, previous: bool) -> PathBuf {
+    let which = if previous { "previous" } else { "current" };
+    root.join(KEPT_DIR).join(format!("{package}-{which}.zip"))
+}
+
+// Keeps the zip just installed as the package's current one, moving the one before it to previous.
+fn keep_archive(root: &Path, package: &str, archive: &Path, tag: &str, signature: &str) {
+    let kept = (|| -> Result<Option<KeptRelease>, String> {
+        std::fs::create_dir_all(root.join(KEPT_DIR)).map_err(|e| e.to_string())?;
+        let stored = current_state(root)?.packages.remove(package).unwrap_or_default();
+        let (current, previous) = (kept_zip(root, package, false), kept_zip(root, package, true));
+        let mut moved = stored.previous.clone();
+        if let Some(installed) = stored.current.filter(|kept| kept.tag != tag && current.is_file()) {
+            std::fs::rename(&current, &previous).map_err(|e| e.to_string())?;
+            moved = Some(installed);
+        }
+        std::fs::rename(archive, &current)
+            .or_else(|_| std::fs::copy(archive, &current).map(|_| ()))
+            .map_err(|e| e.to_string())?;
+        Ok(moved)
+    })();
+    match kept {
+        Ok(previous) => update_package(root, package, |stored| {
+            stored.current = Some(KeptRelease { tag: tag.to_string(), signature: signature.to_string() });
+            stored.previous = previous;
+            stored.held_tag = None;
+        }),
+        Err(e) => log::warn!("xxmi: could not keep the {package} {tag} zip for a roll back: {e}"),
+    }
+}
+
+// Returns the version a package can go back to, when its kept zip is on disk.
+pub fn previous_version(root: &Path, package: &str) -> Option<String> {
+    let stored = current_state(root).ok()?.packages.remove(package)?;
+    stored.previous.filter(|_| kept_zip(root, package, true).is_file()).map(|kept| kept.tag)
+}
+
+// Puts a game's package back to the version before its last update and holds the newer one back.
+pub(in crate::backend) async fn roll_back_tools(app: &App, args: &[Value]) -> Result<Value, String> {
+    let profile = match crate::backend::resolve_profile(app, crate::backend::arg_str(args, 0)) {
+        Ok(profile) => profile,
+        Err(refusal) => return Ok(refusal),
+    };
+    let Some(variant) = game_profiles::mod_variant(profile) else {
+        return Ok(crate::backend::err_response("This game has no mod tools to roll back."));
+    };
+    if toolchain_in_use(app) {
+        return Ok(crate::backend::err_response("Close the modded game before rolling back the mod tools."));
+    }
+    let root = current_root(app);
+    let _update = UPDATE_LOCK.lock().await;
+    let Some(_guard) = try_lock_variant(variant) else {
+        return Ok(crate::backend::err_response("The mod tools are being updated. Try again in a moment."));
+    };
+    match roll_back_package(&root, variant).await {
+        Ok(tag) => {
+            if let Err(e) = finish_variant(&root, variant, false).await {
+                log::warn!("xxmi: could not finish setting up {variant} after the roll back: {e}");
+            }
+            let _ = app.emit("mods-status-changed", json!({}));
+            Ok(crate::backend::ok_with(json!({ "version": tag })))
+        }
+        Err(e) => {
+            log::warn!("xxmi: could not roll {variant} back: {e}");
+            Ok(crate::backend::err_response(e))
+        }
+    }
+}
+
+// Installs a package's previous zip again after checking its signature, swapping the kept zips round.
+async fn roll_back_package(root: &Path, package: &str) -> Result<String, String> {
+    let stored = current_state(root)?.packages.remove(package).unwrap_or_default();
+    let (current_zip, previous_zip) = (kept_zip(root, package, false), kept_zip(root, package, true));
+    let previous = stored
+        .previous
+        .filter(|_| previous_zip.is_file())
+        .ok_or("There's no earlier version of the mod tools to go back to.")?;
+    let staging = root.join(STAGING_DIR);
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging).map_err(|e| format!("Could not create staging dir: {e}"))?;
+    let archive = staging.join(format!("{package}-package.zip"));
+    let checked = {
+        let (source, copy, owned, signature) =
+            (previous_zip.clone(), archive.clone(), package.to_string(), previous.signature.clone());
+        host::spawn_blocking(move || {
+            std::fs::copy(&source, &copy).map_err(|e| format!("Could not read the kept {owned} zip: {e}"))?;
+            let bytes = std::fs::read(&copy).map_err(|e| format!("Could not read the kept {owned} zip: {e}"))?;
+            verify_signature(&owned, &bytes, &signature)
+        })
+        .await
+        .map_err(|e| format!("Could not check the kept {package} zip: {e}"))
+        .and_then(|checked| checked)
+    };
+    if let Err(e) = checked {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+    unpack_package(root, package, &archive, &staging, &previous.tag, &mut |_| {}).await?;
+    let _ = std::fs::remove_dir_all(&staging);
+
+    let left = stored.current.clone();
+    let swap = root.join(KEPT_DIR).join(format!("{package}-swap.zip"));
+    let swapped = std::fs::rename(&current_zip, &swap)
+        .and_then(|()| std::fs::rename(&previous_zip, &current_zip))
+        .and_then(|()| std::fs::rename(&swap, &previous_zip));
+    if let Err(e) = swapped {
+        log::warn!("xxmi: the kept {package} zips could not be swapped round ({e})");
+    }
+    update_package(root, package, |stored| {
+        stored.held_tag = left.as_ref().map(|kept| kept.tag.clone());
+        stored.previous = left;
+        stored.current = Some(previous.clone());
+    });
+    log::info!("xxmi: rolled {package} back to {} (signature verified)", previous.tag);
+    Ok(previous.tag)
+}
+
+// Tells whether a release is the one a roll back left, which the updater then leaves alone.
+fn is_held(root: &Path, package: &str, release: &Release) -> bool {
+    current_state(root)
+        .ok()
+        .and_then(|mut state| state.packages.remove(package))
+        .and_then(|stored| stored.held_tag)
+        .is_some_and(|held| held == release.tag)
 }
 
 // Tells whether the background updater is installing a package that was missing.
@@ -1271,6 +1407,20 @@ pub fn on_game_stopped(app: &App) {
     });
 }
 
+// Lists the game packages the updater looks after: those of games with mods on, and missing ones of listed games.
+fn tended_variants(app: &App, root: &Path) -> Vec<&'static str> {
+    let config = &app.backend().config;
+    let visible = config.get("library.visible");
+    let wanted = |variant: &str| {
+        game_profiles::GAME_IDS.iter().any(|id| {
+            game_profiles::mod_variant(game_profiles::profile(id)) == Some(variant)
+                && (config.get(&format!("games.{id}.modsEnabled")) == Value::Bool(true)
+                    || (game_profiles::listed(id, &visible) && !package_looks_installed(root, variant)))
+        })
+    };
+    supported_variants().into_iter().filter(|variant| wanted(variant)).collect()
+}
+
 // Tells whether the installed package matches the given release.
 fn is_current(root: &Path, package: &str, release: &Release) -> bool {
     package_looks_installed(root, package)
@@ -1287,7 +1437,7 @@ async fn run_once(app: &App) -> Result<bool, String> {
     }
     let root = current_root(app);
     let mut packages = vec![CORE_KEY];
-    packages.extend(supported_variants());
+    packages.extend(tended_variants(app, &root));
 
     let missing = packages.iter().any(|p| !package_looks_installed(&root, p));
     let _installing = missing.then(|| InstallingGuard::start(app));
@@ -1303,7 +1453,7 @@ async fn run_once(app: &App) -> Result<bool, String> {
                 continue;
             }
         };
-        if is_current(&root, package, &release) {
+        if is_current(&root, package, &release) || is_held(&root, package, &release) {
             continue;
         }
         let _update = UPDATE_LOCK.lock().await;
@@ -1640,7 +1790,7 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_pin_is_recorded_and_a_changed_file_is_refused() {
+    fn a_missing_pin_and_a_changed_file_are_both_refused() {
         let dir = empty_scratch("pins");
         for name in CORE_FILES {
             std::fs::write(dir.join(name), name.as_bytes()).unwrap();
@@ -1652,8 +1802,14 @@ mod tests {
                 .insert(name.to_string(), file_sha256(&dir.join(name)).unwrap());
         }
         write_state(&dir, &state).unwrap();
+        let refused = verify_integrity(&dir);
+        assert!(matches!(refused, Err(IntegrityError::Unrecorded(name)) if name == "d3dcompiler_47.dll"));
+        assert!(!current_state(&dir).unwrap().integrity.contains_key("d3dcompiler_47.dll"));
+        let blank = empty_scratch("no-pins");
+        assert!(matches!(verify_integrity(&blank), Err(IntegrityError::Unrecorded(_))));
+        let _ = std::fs::remove_dir_all(&blank);
+        record_integrity(&dir).unwrap();
         let verified = verify_integrity(&dir).unwrap();
-        assert!(current_state(&dir).unwrap().integrity.contains_key("d3dcompiler_47.dll"));
         for name in CORE_FILES {
             assert_eq!(verified[name], file_sha256(&dir.join(name)).unwrap());
         }
@@ -1731,8 +1887,8 @@ mod tests {
             }
             scope.spawn(|| {
                 for _ in 0..5 {
-                    verify_integrity(&dir).unwrap();
                     record_integrity(&dir).unwrap();
+                    verify_integrity(&dir).unwrap();
                 }
             });
         });

@@ -11,8 +11,8 @@ use crate::backend::mods::{
     claim_folder, disabled_name, display_name_of, forget_metadata, is_disabled_folder, is_valid_mod_folder,
     load_library, mod_id_of, mods_root, notify_mods_changed, pin_library_root, publish_progress, read_library,
     record_metadata, rename_metadata_locked, sanitize_folder_name, scan_mods, toolchain_root, update_library,
-    variant_for, write_library, xxmi, ModView, Toggled, LIBRARY_LOCK, MAX_UNPACKED_BYTES, REPLACED_PREFIX, SPENT_PREFIX,
-    UNPACK_HEADROOM,
+    variant_for, write_library, xxmi, ModView, Toggled, KEPT_PREFIX, LIBRARY_LOCK, MAX_UNPACKED_BYTES,
+    REPLACED_PREFIX, SPENT_PREFIX, UNPACK_HEADROOM,
 };
 use crate::backend::system::fs_util;
 use crate::backend::system::fs_util::dialog::Pick;
@@ -197,6 +197,8 @@ pub(in crate::backend) fn prune_stale_staging(dir: &Path, max_age: std::time::Du
 
 const REPLACED_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
+const KEPT_FOR_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
 const MAX_UNPACKED_ENTRIES: u64 = 200_000;
 
 // Restores or removes every leftover replaced mod copy for all mod loaders, whatever its age.
@@ -215,7 +217,17 @@ pub(super) fn replaced_copy_name(folder: &str, stamp_ms: i64) -> String {
     format!("{REPLACED_PREFIX}{stamp_ms}-{folder}")
 }
 
-// Puts back replaced copies whose original is gone and removes old or spent ones.
+// Returns the hidden name the replaced copy keeps for a week after an update, for a roll back.
+fn kept_copy_name(folder: &str, stamp_ms: i64) -> String {
+    format!("{KEPT_PREFIX}{stamp_ms}-{folder}")
+}
+
+// Reads when a copy kept after an update was made, or nothing for any other name.
+fn kept_stamp(name: &str) -> Option<i64> {
+    name.strip_prefix(KEPT_PREFIX)?.split_once('-')?.0.parse().ok()
+}
+
+// Puts back replaced copies whose original is gone, removes old or spent ones, and copies kept past a week.
 fn sweep_replaced_in(mods_dir: &Path, max_age: std::time::Duration) {
     let Some(holder) = mods_dir.parent() else {
         return;
@@ -231,6 +243,14 @@ fn sweep_replaced_in(mods_dir: &Path, max_age: std::time::Duration) {
             let path = entry.path();
             match remove_dir_with_retry(&path) {
                 Ok(()) => log::info!("mods: removed {}", path.display()),
+                Err(e) => log::warn!("mods: could not remove {} ({e})", path.display()),
+            }
+            continue;
+        }
+        if let Some(stamp) = kept_stamp(&name).filter(|stamp| now_ms.saturating_sub(*stamp) >= KEPT_FOR_MS) {
+            let path = entry.path();
+            match remove_dir_with_retry(&path) {
+                Ok(()) => log::info!("mods: removed the copy an update kept since {stamp}: {}", path.display()),
                 Err(e) => log::warn!("mods: could not remove {} ({e})", path.display()),
             }
             continue;
@@ -263,15 +283,16 @@ fn sweep_replaced_in(mods_dir: &Path, max_age: std::time::Duration) {
     }
 }
 
-#[derive(Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct Unpacked {
     bytes: u64,
     entries: u64,
     listing: bool,
+    encrypted: bool,
 }
 
 impl Unpacked {
-    // Adds one line of a 7-Zip technical listing to the file count and unpacked size.
+    // Adds one line of a 7-Zip technical listing to the file count, unpacked size and password mark.
     fn read_line(&mut self, line: &str) {
         let line = line.trim_end();
         if line.starts_with("----------") {
@@ -285,8 +306,43 @@ impl Unpacked {
             self.entries += 1;
         } else if let Some(size) = line.strip_prefix("Size = ") {
             self.bytes = self.bytes.saturating_add(size.trim().parse().unwrap_or(0));
+        } else if line == "Encrypted = +" {
+            self.encrypted = true;
         }
     }
+
+    // Adds another listing's totals, for an archive unpacked inside this one.
+    fn add(&mut self, other: &Unpacked) {
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        self.entries = self.entries.saturating_add(other.entries);
+        self.encrypted |= other.encrypted;
+    }
+}
+
+// Turns a 7-Zip failure into a plain sentence when it means a password or a damaged archive.
+fn plain_archive_error(name: &str, raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("password") || lower.contains("encrypted") {
+        return locked_archive(name);
+    }
+    let damaged = [
+        "data error",
+        "crc failed",
+        "headers error",
+        "unexpected end of",
+        "can not open the file as archive",
+        "cannot open the file as archive",
+        "is not archive",
+    ];
+    if damaged.iter().any(|needle| lower.contains(needle)) {
+        return format!("{name} is damaged or isn't an archive Peebify can open. Download it again.");
+    }
+    format!("Could not read {name}: {raw}")
+}
+
+// Returns the sentence for an archive locked with a password.
+fn locked_archive(name: &str) -> String {
+    format!("{name} is locked with a password, so Peebify can't open it. Unpack it yourself and import the folder.")
 }
 
 // Lists an archive with 7-Zip to total its unpacked size, stopping early once it is too big.
@@ -415,6 +471,143 @@ pub async fn install_archive(
     result
 }
 
+// Lists and extracts an archive into staging, then one archive level found inside when it holds no mod by itself.
+async fn unpack_into(
+    app: &App,
+    game_id: &str,
+    name: &str,
+    archive: &Path,
+    staging: &Path,
+    mods_dir: &Path,
+    options: ArchiveOptions<'_>,
+) -> Result<(), String> {
+    let seven_zip = crate::backend::downloads::extract::resolve_bundled_7z_binary().await?;
+    log::info!("Extracting {name} with {}", seven_zip.display());
+    let listed = |archive: PathBuf, shown: String| {
+        let seven_zip = seven_zip.clone();
+        async move {
+            let unpacked = archive_unpacked_size(&seven_zip, &archive).await.map_err(|e| {
+                log::warn!("mods: could not list {shown}: {e}");
+                plain_archive_error(&shown, &e)
+            })?;
+            if unpacked.encrypted {
+                return Err(locked_archive(&shown));
+            }
+            Ok::<Unpacked, String>(unpacked)
+        }
+    };
+    let mut unpacked = listed(archive.to_path_buf(), name.to_string()).await?;
+    check_unpack_budget(name, unpacked, &[staging, mods_dir])?;
+    let extracted = crate::backend::downloads::extract::run_7z_extract(&seven_zip, archive, staging, |p| {
+        if let Some((message, from, to)) = options.progress {
+            let percent = from + (to - from) * (p.clamp(0.0, 100.0) / 100.0);
+            publish_progress(app, game_id, message, percent.clamp(1.0, 99.0));
+        }
+    })
+    .await;
+    if let Err(e) = extracted {
+        log::warn!("mods: could not extract {name}: {e}");
+        return Err(plain_archive_error(name, &e));
+    }
+
+    let scan_dir = staging.to_path_buf();
+    let inner = host::spawn_blocking(move || nested_archives(&scan_dir)).await.unwrap_or_default();
+    for nested in inner {
+        let shown = nested.file_name().map_or_else(|| name.to_string(), |n| n.to_string_lossy().to_string());
+        unpacked.add(&listed(nested.clone(), shown.clone()).await?);
+        check_unpack_budget(name, unpacked, &[staging, mods_dir])?;
+        let stem = nested.file_stem().map_or_else(|| "Mod".to_string(), |s| s.to_string_lossy().to_string());
+        let parent = nested.parent().unwrap_or(staging);
+        let target = (1..100)
+            .map(|n| if n == 1 { parent.join(&stem) } else { parent.join(format!("{stem} ({n})")) })
+            .find(|path| !path.exists())
+            .ok_or_else(|| format!("There's no room to unpack {shown}."))?;
+        std::fs::create_dir(&target).map_err(|e| format!("Could not unpack {shown}: {e}"))?;
+        if let Err(e) = crate::backend::downloads::extract::run_7z_extract(&seven_zip, &nested, &target, |_| {}).await {
+            log::warn!("mods: could not extract {shown} inside {name}: {e}");
+            return Err(plain_archive_error(&shown, &e));
+        }
+        if let Err(e) = std::fs::remove_file(&nested) {
+            log::warn!("mods: could not remove {} after unpacking it: {e}", nested.display());
+        }
+        log::info!("mods: unpacked {shown}, found inside {name}");
+    }
+    Ok(())
+}
+
+const NESTED_LIMIT: usize = 8;
+
+// Lists the archives inside an unpacked archive that holds no ini file, at its top or one folder down.
+fn nested_archives(staging: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    find_mod_roots(staging, 0, &mut roots);
+    if !roots.is_empty() {
+        return Vec::new();
+    }
+    let archives_in = |dir: &Path| -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| super::IMPORT_EXTENSIONS.iter().any(|ok| e.eq_ignore_ascii_case(ok)))
+            })
+            .collect()
+    };
+    let mut found = archives_in(staging);
+    if found.is_empty() {
+        let folders: Vec<PathBuf> = std::fs::read_dir(staging)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                    .map(|entry| entry.path())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let [only] = folders.as_slice() {
+            found = archives_in(only);
+        }
+    }
+    found.sort();
+    found.truncate(NESTED_LIMIT);
+    found
+}
+
+// Copies a dropped or imported mod folder into staging after checking its size and refusing links.
+async fn copy_in_folder(name: &str, folder: &Path, staging: &Path, mods_dir: &Path) -> Result<(), String> {
+    let (source, target) = (folder.to_path_buf(), staging.join(name));
+    let counted = host::spawn_blocking(move || -> Result<Unpacked, String> {
+        if super::super::system::fs_util::find_link(&source).is_some() {
+            return Err("link".to_string());
+        }
+        let files = super::super::system::fs_util::list_files(&source);
+        let bytes = files.iter().fold(0u64, |total, (_, size)| total.saturating_add(*size));
+        Ok(Unpacked { bytes, entries: files.len() as u64, listing: true, encrypted: false })
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let counted = match counted {
+        Err(e) if e == "link" => {
+            return Err(format!(
+                "{name} contains a shortcut link to another folder, which mods never need, so Peebify did not import it."
+            ))
+        }
+        other => other?,
+    };
+    check_unpack_budget(name, counted, &[staging, mods_dir])?;
+    let source = folder.to_path_buf();
+    host::spawn_blocking(move || copy_dir(&source, &target))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("Could not copy {name}: {e}"))
+}
+
 // Extracts an archive, refuses links, places the mods, tidies them and records each one.
 async fn extract_and_place(
     app: &App,
@@ -430,20 +623,12 @@ async fn extract_and_place(
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "the archive".to_string());
-    let seven_zip = crate::backend::downloads::extract::resolve_bundled_7z_binary().await?;
-    log::info!("Extracting {name} with {}", seven_zip.display());
-    let unpacked = archive_unpacked_size(&seven_zip, archive)
-        .await
-        .map_err(|e| format!("Could not read {name}: {e}"))?;
-    check_unpack_budget(&name, unpacked, &[staging, mods_dir])?;
-    crate::backend::downloads::extract::run_7z_extract(&seven_zip, archive, staging, |p| {
-        if let Some((message, from, to)) = options.progress {
-            let percent = from + (to - from) * (p.clamp(0.0, 100.0) / 100.0);
-            publish_progress(app, game_id, message, percent.clamp(1.0, 99.0));
-        }
-    })
-    .await
-    .map_err(|e| format!("Could not extract {name}: {e}"))?;
+    let is_folder = std::fs::symlink_metadata(archive).is_ok_and(|meta| meta.is_dir());
+    if is_folder {
+        copy_in_folder(&name, archive, staging, mods_dir).await?;
+    } else {
+        unpack_into(app, game_id, &name, archive, staging, mods_dir, options).await?;
+    }
     let scan_dir = staging.to_path_buf();
     if let Ok(Some(link)) =
         host::spawn_blocking(move || super::super::system::fs_util::find_link(&scan_dir)).await
@@ -454,8 +639,7 @@ async fn extract_and_place(
         ));
     }
 
-    let archive_stem = archive
-        .file_stem()
+    let archive_stem = if is_folder { archive.file_name() } else { archive.file_stem() }
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "Mod".to_string());
     let staging_dir = staging.to_path_buf();
@@ -519,7 +703,7 @@ async fn extract_and_place(
 
 type Placed = Vec<(String, u64, String, String)>;
 
-// Moves each mod found in the unpacked archive into its own new folder, undoing all on failure.
+// Moves each mod found in the unpacked archive into its own new folder, only the first one on, undoing all on failure.
 fn place_extracted(
     staging: &Path,
     mods_dir: &Path,
@@ -544,8 +728,9 @@ fn place_extracted(
         }
     }
 
+    roots.sort();
     let mut placed = Vec::new();
-    for root_path in &roots {
+    for (index, root_path) in roots.iter().enumerate() {
         let raw_name = if roots.len() == 1 {
             label.unwrap_or(archive_stem).to_string()
         } else {
@@ -556,7 +741,13 @@ fn place_extracted(
         };
         let desired = sanitize_folder_name(&raw_name);
         let folder = match claim_folder(mods_dir, &desired) {
-            Ok(folder) if disabled => disabled_name(&folder),
+            Ok(folder) if disabled || index > 0 => match claim_switched_off(mods_dir, &folder) {
+                Ok(off) => off,
+                Err(e) => {
+                    take_back_placed(mods_dir, &placed);
+                    return Err(e);
+                }
+            },
             Ok(folder) => folder,
             Err(e) => {
                 take_back_placed(mods_dir, &placed);
@@ -581,6 +772,18 @@ fn place_extracted(
         placed.push((folder, size, relative, display));
     }
     Ok(placed)
+}
+
+// Renames a freshly claimed empty folder to its switched-off name, removing it when that fails.
+fn claim_switched_off(mods_dir: &Path, folder: &str) -> Result<String, String> {
+    let off = disabled_name(folder);
+    match std::fs::rename(mods_dir.join(folder), mods_dir.join(&off)) {
+        Ok(()) => Ok(off),
+        Err(e) => {
+            let _ = std::fs::remove_dir(mods_dir.join(folder));
+            Err(format!("Could not create the folder for {off}: {e}"))
+        }
+    }
 }
 
 // Removes folders placed by an install that failed, switching them off when they cannot be removed.
@@ -817,19 +1020,22 @@ pub(in crate::backend) async fn replace_mod(
     };
     let new_path = mods_dir.join(&new_folder);
     let swap_old = old_path.clone();
-    let swap_folder = folder.to_string();
+    let (swap_folder, swap_holder) = (folder.to_string(), holder.clone());
     let swapped = host::spawn_blocking(move || {
-        swap_in(&holder, &swap_folder, &swap_old, &new_path)
+        swap_in(&swap_holder, &swap_folder, &swap_old, &new_path)
     })
     .await
     .map_err(|e| e.to_string())
     .and_then(|r| r);
-    if let Err(e) = swapped {
-        discard(std::slice::from_ref(&new_folder));
-        return Err(e);
-    }
+    let kept = match swapped {
+        Ok(kept) => kept,
+        Err(e) => {
+            discard(std::slice::from_ref(&new_folder));
+            return Err(e);
+        }
+    };
 
-    let old_file_id = {
+    let (old_file_id, earlier) = {
         let _guard = LIBRARY_LOCK.lock();
         let mut library = load_library(app).map_err(|e| {
             log::warn!("mods: {folder} was updated on disk but its details could not be merged: {e}");
@@ -842,6 +1048,15 @@ pub(in crate::backend) async fn replace_mod(
             .filter(|entry| entry.is_object())
             .cloned()
             .unwrap_or_else(|| json!({}));
+        let earlier = old_meta["previous"]["copy"].as_str().map(str::to_string);
+        if let Some(kept) = &kept {
+            merged["previous"] = json!({
+                "copy": kept,
+                "source": old_meta["source"],
+                "version": old_meta["version"],
+                "keptAt": chrono::Utc::now().timestamp_millis(),
+            });
+        }
         merged["modId"] = json!(mod_id_of(game_id, folder, Some(&old_meta)));
         merged["name"] = old_meta
             .get("name")
@@ -850,21 +1065,25 @@ pub(in crate::backend) async fn replace_mod(
         if merged["thumbnailUrl"].is_null() {
             merged["thumbnailUrl"] = old_meta["thumbnailUrl"].clone();
         }
-        if let (Some(source), Some(label)) = (
-            merged.get_mut("source").and_then(Value::as_object_mut),
-            old_meta["source"]["label"].as_str(),
-        ) {
-            source
-                .entry("label")
-                .or_insert_with(|| Value::String(label.to_string()));
+        if let Some(source) = merged.get_mut("source").and_then(Value::as_object_mut) {
+            for key in ["label", "category", "subcategory"] {
+                if let Some(kept) = old_meta["source"][key].as_str() {
+                    source.entry(key).or_insert_with(|| Value::String(kept.to_string()));
+                }
+            }
         }
         if let Some(map) = library[game_id].as_object_mut() {
             map.remove(&new_folder);
             map.insert(folder.to_string(), merged);
         }
         write_library(app, &library)?;
-        old_file_id
+        (old_file_id, earlier)
     };
+    if let Some(earlier) = earlier.filter(|copy| kept_stamp(copy).is_some() && is_valid_mod_folder(copy)) {
+        if let Err(e) = remove_dir_with_retry(&holder.join(&earlier)) {
+            log::warn!("mods: the copy {earlier} kept by an earlier update could not be removed ({e})");
+        }
+    }
 
     log::info!(
         "mods: replaced {folder} for {game_id} with a newer upload (file {old_file_id} to {new_file_id})"
@@ -897,8 +1116,77 @@ fn pick_replacement(
         .map(|(f, _)| f.clone())
 }
 
-// Swaps the new folder into the old one's place, putting the old copy back if the move fails.
-fn swap_in(holder: &Path, folder: &str, old: &Path, new: &Path) -> Result<(), String> {
+// Tells whether a mod's details name a copy an update kept less than a week ago.
+pub(super) fn can_roll_back(meta: &Value) -> bool {
+    kept_copy_of(meta).is_some()
+}
+
+// Returns the copy a mod's last update kept, while it is less than a week old and plainly named.
+fn kept_copy_of(meta: &Value) -> Option<&str> {
+    let copy = meta["previous"]["copy"].as_str().filter(|copy| is_valid_mod_folder(copy))?;
+    let fresh = |stamp: &i64| chrono::Utc::now().timestamp_millis().saturating_sub(*stamp) < KEPT_FOR_MS;
+    kept_stamp(copy).filter(fresh).map(|_| copy)
+}
+
+// Puts back the copy a GameBanana update replaced, with its details, and removes the updated files.
+pub(in crate::backend) async fn roll_back_mod(app: &App, args: &[Value]) -> Result<Value, String> {
+    let profile = match resolve_profile(app, arg_str(args, 0)) {
+        Ok(profile) => profile,
+        Err(refusal) => return Ok(refusal),
+    };
+    let profile_id = game_profiles::profile_id(profile).to_string();
+    let variant = match variant_for(profile) {
+        Ok(v) => v,
+        Err(e) => return Ok(err_response(e)),
+    };
+    let Some(folder) = arg_str(args, 1).filter(|folder| is_valid_mod_folder(folder)) else {
+        return Ok(err_response("That mod name isn't valid."));
+    };
+    let mods_dir = xxmi::mods_dir(&toolchain_root(app), &variant);
+    let current = mods_dir.join(folder);
+    let _placing = lock_installs(&profile_id).await;
+    let meta = read_library(app)[profile_id.as_str()][folder].clone();
+    let previous = meta["previous"].clone();
+    let (Some(copy), Some(holder)) = (kept_copy_of(&meta), mods_dir.parent()) else {
+        return Ok(err_response("There is no earlier copy of that mod to go back to."));
+    };
+    let kept = holder.join(copy);
+    if !current.is_dir() || !kept.is_dir() {
+        return Ok(err_response("That mod or its earlier copy was moved. Refresh and try again."));
+    }
+    let (swap_holder, swap_folder) = (holder.to_path_buf(), folder.to_string());
+    let swapped = host::spawn_blocking(move || swap_in(&swap_holder, &swap_folder, &current, &kept))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r);
+    let updated = match swapped {
+        Ok(updated) => updated,
+        Err(e) => return Ok(err_response(e)),
+    };
+    if let Some(updated) = updated {
+        if let Err(e) = remove_dir_blocking(holder.join(updated)).await {
+            log::warn!("mods: the updated copy of {folder} stays until the weekly sweep ({e})");
+        }
+    }
+    update_library(app, "restore the mod's details", |library| {
+        let Some(entry) = library[profile_id.as_str()].get_mut(folder).and_then(Value::as_object_mut) else {
+            return false;
+        };
+        for key in ["source", "version"] {
+            if let Some(value) = previous.get(key).filter(|value| !value.is_null()) {
+                entry.insert(key.to_string(), value.clone());
+            }
+        }
+        entry.remove("previous");
+        true
+    });
+    log::info!("mods: rolled {folder} for {profile_id} back to the copy kept by its last update");
+    notify_mods_changed(app, &profile_id);
+    Ok(ok_with(json!({ "folderName": folder })))
+}
+
+// Swaps the new folder in, putting the old copy back on failure, and returns the name the old copy is kept under.
+fn swap_in(holder: &Path, folder: &str, old: &Path, new: &Path) -> Result<Option<String>, String> {
     let mut stamp = chrono::Utc::now().timestamp_millis();
     let mut backup = holder.join(replaced_copy_name(folder, stamp));
     while backup.exists() {
@@ -917,6 +1205,11 @@ fn swap_in(holder: &Path, folder: &str, old: &Path, new: &Path) -> Result<(), St
         }
         return Err(format!("The updated files could not be moved into place: {e}"));
     }
+    let kept = kept_copy_name(folder, stamp);
+    match rename_with_retry(&backup, &holder.join(&kept)) {
+        Ok(()) => return Ok(Some(kept)),
+        Err(e) => log::warn!("mods: the replaced copy of {folder} could not be kept for a roll back ({e})"),
+    }
     if let Err(e) = remove_dir_with_retry(&backup) {
         let spent = holder.join(format!("{SPENT_PREFIX}{stamp}-{folder}"));
         let parked = rename_with_retry(&backup, &spent).is_ok();
@@ -925,7 +1218,7 @@ fn swap_in(holder: &Path, folder: &str, old: &Path, new: &Path) -> Result<(), St
             if parked { spent.display() } else { backup.display() }
         );
     }
-    Ok(())
+    Ok(None)
 }
 
 // Returns the game's Mods folder with how many mods are installed and how many are enabled.
@@ -1191,9 +1484,35 @@ pub(in crate::backend) async fn delete_mod(app: &App, args: &[Value]) -> Result<
     }
     let folder = folder.as_str();
 
-    let path = mods_dir.join(folder);
-    if let Err(e) = remove_dir_blocking(path).await {
-        return Ok(err_response(format!("Could not delete that mod: {e}")));
+    let path = match recyclable_mod_folder(&mods_dir, folder) {
+        Ok(path) => path,
+        Err(e) => {
+            log::warn!("mods: refused to delete \"{folder}\" for {profile_id}: {e}");
+            return Ok(err_response(e));
+        }
+    };
+    use crate::backend::overlay::capture::{recycle_folder, RecycleError};
+    match recycle_folder(path).await {
+        Ok(()) => {}
+        Err(RecycleError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            log::info!("mods: \"{folder}\" for {profile_id} was already gone");
+        }
+        Err(RecycleError::NotRecyclable) => {
+            log::warn!("mods: kept \"{folder}\" for {profile_id}, the Recycle Bin refused it");
+            return Ok(err_response(
+                "This mod can't go to the Recycle Bin (it may be too large for it, or this drive has none), so it was not deleted.",
+            ));
+        }
+        Err(RecycleError::Io(e)) => {
+            log::warn!("mods: could not recycle \"{folder}\" for {profile_id}: {e}");
+            return Ok(err_response(crate::backend::system::fs_util::fmt_io("Could not delete that mod", &e)));
+        }
+    }
+    let kept = kept_copy_of(&read_library(app)[profile_id.as_str()][folder]).map(str::to_string);
+    if let (Some(kept), Some(holder)) = (kept, mods_dir.parent()) {
+        if let Err(e) = remove_dir_blocking(holder.join(&kept)).await {
+            log::warn!("mods: the copy {kept} kept by an update stays until the weekly sweep ({e})");
+        }
     }
     forget_metadata(app, &profile_id, folder);
     if let Some(id) = mod_id.as_deref() {
@@ -1202,6 +1521,30 @@ pub(in crate::backend) async fn delete_mod(app: &App, args: &[Value]) -> Result<
     log::info!("mods: deleted \"{folder}\" for {profile_id}");
     notify_mods_changed(app, &profile_id);
     Ok(ok_response())
+}
+
+// Returns a mod folder's path once it is a plain folder sitting directly in the Mods folder, or why it is not.
+fn recyclable_mod_folder(mods_dir: &Path, folder: &str) -> Result<PathBuf, String> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    if !super::is_valid_mod_folder(folder) {
+        return Err("That mod name isn't valid.".to_string());
+    }
+    let path = mods_dir.join(folder);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+        Err(e) => return Err(format!("Could not read that mod folder: {e}")),
+    };
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err("That mod is a link to another folder, so Peebify won't delete it. Remove it yourself.".to_string());
+    }
+    let canonical = |dir: &Path| dir.canonicalize().map_err(|e| format!("Could not read the Mods folder: {e}"));
+    let home = canonical(mods_dir)?;
+    if canonical(&path)?.parent() != Some(home.as_path()) {
+        return Err("That folder isn't inside the Mods folder, so Peebify won't delete it.".to_string());
+    }
+    Ok(path)
 }
 
 // Tells whether the library still has an entry for the folder, assuming yes when it cannot be read.
@@ -1496,6 +1839,7 @@ mod tests {
         placed.sort();
         assert_eq!(placed[0].0, "Body");
         assert_eq!(placed[0].3, "Ellen (Body)");
+        assert_eq!(placed[1].0, "DISABLED Hair", "only the first variant is switched on");
         assert_eq!(placed[1].3, "Ellen (Hair)");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1541,18 +1885,21 @@ mod tests {
             bytes: MAX_UNPACKED_BYTES + 1,
             entries: 1,
             listing: true,
+            encrypted: false,
         };
         assert!(check_unpack_budget("bomb.zip", bomb, &[]).is_err());
         let swarm = Unpacked {
             bytes: 1,
             entries: MAX_UNPACKED_ENTRIES + 1,
             listing: true,
+            encrypted: false,
         };
         assert!(check_unpack_budget("swarm.zip", swarm, &[]).is_err());
         let fine = Unpacked {
             bytes: 10,
             entries: 2,
             listing: true,
+            encrypted: false,
         };
         assert!(check_unpack_budget("fine.zip", fine, &[]).is_ok());
     }
@@ -1757,6 +2104,70 @@ mod tests {
             assert!(kept.is_file());
         }
         set_readonly(&kept, false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn password_and_damage_failures_read_as_plain_sentences() {
+        let locked = plain_archive_error("a.7z", "ERROR: Wrong password : x.ini");
+        assert_eq!(locked, locked_archive("a.7z"));
+        let damaged = plain_archive_error("b.zip", "7z could not list it (code 2): Can not open the file as archive");
+        assert!(damaged.contains("damaged"), "{damaged}");
+        assert_eq!(plain_archive_error("c.rar", "disk gone"), "Could not read c.rar: disk gone");
+    }
+
+    #[test]
+    fn a_listing_marks_an_encrypted_entry() {
+        let mut unpacked = Unpacked::default();
+        for line in ["----------", "Path = a.ini", "Size = 4", "Encrypted = +"] {
+            unpacked.read_line(line);
+        }
+        assert!(unpacked.encrypted);
+        let mut total = Unpacked { bytes: 1, entries: 1, listing: true, encrypted: false };
+        total.add(&unpacked);
+        assert_eq!((total.bytes, total.entries, total.encrypted), (5, 2, true));
+    }
+
+    #[test]
+    fn archives_inside_an_archive_are_found_only_when_it_holds_no_mod() {
+        let dir = std::env::temp_dir().join(format!("peebify-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Pack")).unwrap();
+        std::fs::write(dir.join("Pack").join("Hat.zip"), "x").unwrap();
+        std::fs::write(dir.join("Pack").join("Coat.7z"), "x").unwrap();
+        std::fs::write(dir.join("Pack").join("readme.txt"), "x").unwrap();
+        let names = |found: Vec<PathBuf>| -> Vec<String> {
+            found.iter().map(|path| path.file_name().unwrap().to_string_lossy().to_string()).collect()
+        };
+        assert_eq!(names(nested_archives(&dir)), vec!["Coat.7z".to_string(), "Hat.zip".to_string()]);
+        std::fs::write(dir.join("Pack").join("mod.ini"), "[Constants]").unwrap();
+        assert!(nested_archives(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_plain_folder_inside_the_mods_folder_can_be_recycled() {
+        let dir = std::env::temp_dir().join(format!("peebify-recycle-{}", std::process::id()));
+        let mods = dir.join("Mods");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(mods.join("Hat")).unwrap();
+        std::fs::create_dir_all(dir.join("Outside")).unwrap();
+        std::fs::write(mods.join("note.txt"), "x").unwrap();
+        assert_eq!(recyclable_mod_folder(&mods, "Hat").unwrap(), mods.join("Hat"));
+        assert!(recyclable_mod_folder(&mods, "..").is_err());
+        assert!(recyclable_mod_folder(&mods, r"..\Outside").is_err());
+        assert!(recyclable_mod_folder(&mods, "note.txt").is_err(), "a file is not a mod folder");
+        let junction = mods.join("Linked");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(dir.join("Outside"))
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if made {
+            assert!(recyclable_mod_folder(&mods, "Linked").is_err(), "a junction is never followed");
+            let _ = std::fs::remove_dir(&junction);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -13,7 +13,7 @@ use peebify_ui::path::{PathLook, Shape};
 use peebify_ui::runs::{Run, Trim};
 use peebify_ui::scene::{NodeId, Property, Scene};
 use peebify_ui::spring::Motion;
-use peebify_ui::text::LineHeight;
+use peebify_ui::text::{LineHeight, TextLook};
 use peebify_ui::{window, Color, Curve};
 
 use crate::views::actions::{
@@ -30,7 +30,7 @@ use crate::views::home::{staged_progress, BadgeProps, KindBadge, StageBars};
 use crate::views::ipc::{
     download_enqueue, keep_going_while_playing, pause_job, prioritize_download, resume_job, QueueJob,
 };
-use crate::views::menus::{Hint, HintProps, IconButton, IconButtonProps, IconLook, WRAPPED};
+use crate::views::menus::{one_line, Hint, HintProps, IconButton, IconButtonProps, IconLook, OneLine, WRAPPED};
 use crate::views::store::{
     clear_history, notif_icon_colors, Changed, HistoryEntry, HistoryPhase, NotifType, SpeedSamples, Stores,
     SPEED_WINDOW,
@@ -297,16 +297,23 @@ fn kept(style: Style) -> Style {
 
 // Makes a one-line text that ends in an ellipsis when it does not fit.
 fn line(text: &str, size: f32, weight: u16, color: Color) -> Content {
-    let mut look = label(text, super::sans(size, weight), color);
-    look.trim = Trim::Ellipsis;
-    Content::Text(look)
+    Content::Text(line_look(text, size, weight, color))
+}
+
+// Returns the look of a one-line text that ends in an ellipsis when it does not fit.
+fn line_look(text: &str, size: f32, weight: u16, color: Color) -> TextLook {
+    one_line(text, super::sans(size, weight), color)
 }
 
 // Makes a small one-line status text, optionally with even-width digits.
 fn status(text: &str, weight: u16, color: Color, tabular: bool) -> Content {
-    let mut look = label(text, super::sans(12.0, weight), color);
-    (look.trim, look.tabular, look.line_height) = (Trim::Ellipsis, tabular, LineHeight::Times(1.3));
-    Content::Text(look)
+    Content::Text(status_look(text, weight, color, tabular))
+}
+
+// Returns the look of a small one-line status text, optionally with even-width digits.
+fn status_look(text: &str, weight: u16, color: Color, tabular: bool) -> TextLook {
+    let look = one_line(text, super::sans(12.0, weight), color);
+    TextLook { tabular, line_height: LineHeight::Times(1.3), ..look }
 }
 
 // Returns the growing, shrinkable column that holds a row's words.
@@ -927,7 +934,8 @@ struct CardProps {
 struct JobCard {
     node: NodeId,
     icon: GameIcon,
-    words: [NodeId; 5],
+    lines: [OneLine; 3],
+    words: [NodeId; 2],
     tools: NodeId,
     buttons: [Option<IconButton>; 3],
     badge: KindBadge,
@@ -941,15 +949,17 @@ impl JobCard {
     fn write(&mut self, cx: &mut Cx, props: &CardProps) {
         let (job, kind) = (&props.job, props.kind.as_str());
         let stats = card_stats(job);
+        let tone = if job.parked { white(0.55) } else { white(1.0) };
+        let [name, phase, numbers] = &mut self.lines;
+        name.set(cx, line_look(&game_name(&job.game_id), 14.5, 600, white(1.0)));
+        phase.set(cx, status_look(&card_label(job, props.waiting_for.as_deref()), 500, tone, false));
+        numbers.set(cx, status_look(&stats, 400, white(0.5), true));
+        let numbers = numbers.node;
         if let Some(scene) = cx.scene() {
-            let [name, phase, dot, numbers, percent] = self.words;
-            scene.set_content(name, line(&game_name(&job.game_id), 14.5, 600, white(1.0)));
-            let tone = if job.parked { white(0.55) } else { white(1.0) };
-            scene.set_content(phase, status(&card_label(job, props.waiting_for.as_deref()), 500, tone, false));
+            let [dot, percent] = self.words;
             let display = if stats.is_empty() { Display::None } else { Display::Flex };
             scene.set_content(dot, status("·", 400, white(0.2), false));
             scene.set_style(dot, kept(Style { display, ..flow() }));
-            scene.set_content(numbers, status(&stats, 400, white(0.5), true));
             scene.set_style(numbers, shrinking(Style { display, ..flow() }));
             let mut look = label(&percent_text(job, kind), super::sans(20.0, 600), white(1.0));
             (look.tracking_em, look.tabular) = (-0.01, true);
@@ -996,12 +1006,13 @@ impl Row for JobCard {
         let icon = GameIcon::plant(scene, frame, 44.0, ring, &props.job.game_id, props.icon.clone());
         let column = put(scene, head, Content::Group, words_style(0.0));
         let title = put(scene, column, Content::Group, across(9.0));
-        let name = put(scene, title, plain_text(), shrinking(flow()));
         let status = put(scene, column, Content::Group, Style { margin: above(3.0), ..across(6.0) });
-        let phase = put(scene, status, plain_text(), kept(flow()));
-        let [dot, numbers] = [(); 2].map(|_| scene.add(status, plain_text()));
         let tools = put(scene, head, Content::Group, kept(across(10.0)));
         let percent = put(scene, tools, plain_text(), flow());
+        let name = OneLine::plant(cx, title, line_look("", 14.5, 600, white(1.0)));
+        let phase = OneLine::plant(cx, status, status_look("", 500, white(1.0), false));
+        let dot = cx.scene().map_or(status, |scene| scene.add(status, plain_text()));
+        let numbers = OneLine::plant(cx, status, status_look("", 400, white(0.5), true));
         let badge = KindBadge::plant(cx, title, BadgeProps { kind: props.kind.clone(), compact: false });
         let bars = StageBars::plant(cx, node, staged_progress(&props.job, &props.kind));
         if let Some(scene) = cx.scene() {
@@ -1010,8 +1021,8 @@ impl Row for JobCard {
                 Style { direction: Direction::Row, gap: (4.0, 0.0), margin: above(14.0), ..flow() },
             );
         }
-        let (words, buttons) = ([name, phase, dot, numbers, percent], Default::default());
-        let mut card = JobCard { node, icon, words, tools, buttons, badge, bars, graphs: None, props: None };
+        let (lines, words, buttons) = ([name, phase, numbers], [dot, percent], Default::default());
+        let mut card = JobCard { node, icon, lines, words, tools, buttons, badge, bars, graphs: None, props: None };
         card.set(cx, props);
         Some(card)
     }
@@ -1050,6 +1061,9 @@ impl Row for JobCard {
         if self.icon.event(cx, event) || self.bars.event(cx, event) {
             return true;
         }
+        if self.lines.iter_mut().fold(false, |took, line| line.event(cx, event) || took) {
+            return true;
+        }
         let Some(props) = self.props.as_ref() else {
             return false;
         };
@@ -1064,8 +1078,9 @@ impl Row for JobCard {
         true
     }
 
-    // Removes the card and its buttons from the page.
-    fn remove(self, cx: &mut Cx) {
+    // Hides the cut words' tips and removes the card and its buttons from the page.
+    fn remove(mut self, cx: &mut Cx) {
+        self.lines.iter_mut().for_each(|line| line.hide(cx));
         gone(cx, self.node, self.buttons.into_iter().flatten(), None);
     }
 }

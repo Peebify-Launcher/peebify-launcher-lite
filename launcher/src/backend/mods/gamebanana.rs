@@ -1155,6 +1155,12 @@ async fn install_inner(
         })));
     }
 
+    let record = mod_multi(&[mod_id], RECORD_FIELDS).await.ok().and_then(|mut found| found.remove(&mod_id));
+    if let Some(refusal) = record.as_ref().and_then(|record| wrong_game(record, profile)) {
+        log::warn!("gamebanana: refused mod {mod_id} for {profile_id}: {refusal}");
+        return Ok(err_response(refusal));
+    }
+
     let fetched = match fetch_gb_file(app, &profile_id, mod_id, file_id, &label, cancel).await {
         Ok(fetched) => fetched,
         Err(e) if e == fs_util::CANCELLED_MSG => return Ok(cancelled_response()),
@@ -1169,7 +1175,10 @@ async fn install_inner(
     let thumbnail = arg_str(args, 4)
         .map(str::to_string)
         .or_else(|| preview_url(&fetched.listing));
-    let source = gb_source(&fetched, mod_id, file_id, thumbnail);
+    let mut source = gb_source(&fetched, mod_id, file_id, thumbnail);
+    if let (Some(map), Some(record)) = (source.as_object_mut(), record.as_ref()) {
+        map.extend(category_of(record));
+    }
 
     let result = super::files::install_archive(
         app,
@@ -1189,7 +1198,8 @@ async fn install_inner(
     match result {
         Ok(installed) => {
             super::finish_progress(app, &profile_id, false);
-            let ids = super::files::mod_ids_for_folders(app, &profile_id, &installed);
+            let on: Vec<String> = installed.iter().filter(|f| !super::is_disabled_folder(f)).cloned().collect();
+            let ids = super::files::mod_ids_for_folders(app, &profile_id, &on);
             super::profiles::add_to_active(app, &profile_id, &ids);
             super::notify_mods_changed(app, &profile_id);
             Ok(ok_with(json!({ "installed": installed })))
@@ -1322,6 +1332,44 @@ fn gb_source(fetched: &Fetched, mod_id: u64, file_id: u64, thumbnail: Option<Str
     })
 }
 
+const RECORD_FIELDS: &str = "_idRow,_aGame,_aRootCategory,_aSubCategory";
+
+// Returns a plain refusal when GameBanana files the mod under a different game than this one.
+fn wrong_game(record: &Value, profile: &Value) -> Option<String> {
+    let expected = game_profiles::mod_gamebanana_id(profile)?;
+    let game = record.get("_aGame")?;
+    let found = game.get("_idRow").and_then(Value::as_u64)?;
+    if found == expected {
+        return None;
+    }
+    let shown = game_profiles::display_name(profile);
+    Some(match game.get("_sName").and_then(Value::as_str).map(str::trim).filter(|name| !name.is_empty()) {
+        Some(other) => format!("That mod is made for {other}, not {shown}, so Peebify didn't install it."),
+        None => format!("That mod is made for another game, not {shown}, so Peebify didn't install it."),
+    })
+}
+
+// Returns the category names GameBanana files a mod under, for grouping mods later.
+fn category_of(record: &Value) -> serde_json::Map<String, Value> {
+    let name = |key: &str| {
+        record
+            .get(key)
+            .and_then(|category| category.get("_sName"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(|name| Value::String(name.to_string()))
+    };
+    let mut out = serde_json::Map::new();
+    if let Some(root) = name("_aRootCategory") {
+        out.insert("category".to_string(), root);
+    }
+    if let Some(sub) = name("_aSubCategory") {
+        out.insert("subcategory".to_string(), sub);
+    }
+    out
+}
+
 // Tells whether GameBanana's virus scan marked a file clean.
 fn is_clean_file(file: &Value) -> bool {
     file.get("_sAvResult")
@@ -1343,15 +1391,16 @@ fn file_family(name: &str) -> String {
         .join(" ")
 }
 
-// Picks the newest clean file of the same family uploaded after the installed one.
+// Picks the newest clean file of the same family after the installed one, or the sole clean file once it is gone.
 fn update_target(listing: &Value, installed_file_id: u64) -> Option<&Value> {
     let files = listing.get("_aFiles")?.as_array()?;
-    let clean = files.iter().filter(|f| is_clean_file(f));
+    let mut clean = files.iter().filter(|f| is_clean_file(f));
     let installed = files
         .iter()
         .find(|f| f.get("_idRow").and_then(Value::as_u64) == Some(installed_file_id));
     let Some(installed) = installed else {
-        return clean.max_by_key(|f| number(f, "_tsDateAdded"));
+        let only = clean.next();
+        return only.filter(|_| clean.next().is_none());
     };
     let family = file_family(installed.get("_sFile").and_then(Value::as_str).unwrap_or(""));
     let installed_at = number(installed, "_tsDateAdded");
@@ -1360,6 +1409,15 @@ fn update_target(listing: &Value, installed_file_id: u64) -> Option<&Value> {
         .filter(|f| number(f, "_tsDateAdded") > installed_at)
         .filter(|f| file_family(f.get("_sFile").and_then(Value::as_str).unwrap_or("")) == family)
         .max_by_key(|f| number(f, "_tsDateAdded"))
+}
+
+// Tells whether the installed file is gone from the mod's page and several clean files are left to pick from.
+fn file_removed(listing: &Value, installed_file_id: u64) -> bool {
+    let Some(files) = listing.get("_aFiles").and_then(Value::as_array) else {
+        return false;
+    };
+    let listed = files.iter().any(|f| f.get("_idRow").and_then(Value::as_u64) == Some(installed_file_id));
+    !listed && files.iter().filter(|f| is_clean_file(f)).count() > 1
 }
 
 // Downloads one GameBanana file into staging, refusing it unless its virus scan is clean and it is HTTPS.
@@ -1626,6 +1684,10 @@ pub(in crate::backend) async fn check_updates(app: &App, args: &[Value]) -> Resu
             }
         };
         let Some(newest) = update_target(&listing, entry.gb_file_id) else {
+            if file_removed(&listing, entry.gb_file_id) {
+                log::info!("gamebanana: the installed file of \"{}\" was removed, so the player picks one", entry.name);
+                updates.push(json!({ "modId": entry.mod_id, "name": entry.name, "fileId": 0, "removed": true }));
+            }
             continue;
         };
         let Some(newest_id) = newest.get("_idRow").and_then(Value::as_u64) else {
@@ -1696,6 +1758,7 @@ pub(in crate::backend) async fn update_mod(app: &App, args: &[Value]) -> Result<
             .get(&game_id)
             .and_then(|list| list.into_iter().find(|u| u["modId"].as_str() == Some(&local_id)))
             .and_then(|u| u["fileId"].as_u64())
+            .filter(|file_id| *file_id > 0)
     };
     let file_id = match chosen.or_else(cached_target) {
         Some(id) => id,
@@ -1706,6 +1769,12 @@ pub(in crate::backend) async fn update_mod(app: &App, args: &[Value]) -> Result<
             };
             match update_target(&listing, entry.gb_file_id).and_then(|f| f.get("_idRow")?.as_u64()) {
                 Some(id) => id,
+                None if file_removed(&listing, entry.gb_file_id) => {
+                    return Ok(err_response(format!(
+                        "{}'s file was removed from GameBanana. Pick another one there.",
+                        entry.name
+                    )))
+                }
                 None => return Ok(err_response(format!("{} is already up to date.", entry.name))),
             }
         }
@@ -2002,11 +2071,16 @@ mod tests {
     }
 
     #[test]
-    fn replaced_file_falls_back_to_newest_clean() {
+    fn a_removed_file_is_replaced_only_by_the_one_clean_file_left_else_the_player_picks() {
         let listing = serde_json::json!({
             "_aFiles": [file(4, "Anything.zip", 300), file(5, "Other.zip", 250)],
         });
-        assert_eq!(target_id(&listing, 1), Some(4));
+        assert_eq!(target_id(&listing, 1), None);
+        assert!(super::file_removed(&listing, 1));
+        assert!(!super::file_removed(&listing, 4));
+        let single = serde_json::json!({ "_aFiles": [file(4, "Anything.zip", 300)] });
+        assert_eq!(target_id(&single, 1), Some(4));
+        assert!(!super::file_removed(&single, 1));
     }
 
     fn working(clean: usize, total: Option<u64>, raw_seen: u64, exhausted: bool) -> super::FeedWorkingSet {
@@ -2070,5 +2144,27 @@ mod tests {
                 ("m4".to_string(), None),
             ]
         );
+    }
+
+    #[test]
+    fn a_mod_filed_under_another_game_is_refused_by_name() {
+        let profile = serde_json::json!({ "displayName": "Wuthering Waves", "mods": { "gameBananaId": 20357 } });
+        let ours = serde_json::json!({ "_aGame": { "_idRow": 20357, "_sName": "Wuthering Waves" } });
+        let theirs = serde_json::json!({ "_aGame": { "_idRow": 8552, "_sName": "Genshin Impact" } });
+        assert_eq!(super::wrong_game(&ours, &profile), None);
+        let refusal = super::wrong_game(&theirs, &profile).unwrap();
+        assert!(refusal.contains("Genshin Impact") && refusal.contains("Wuthering Waves"), "{refusal}");
+        assert_eq!(super::wrong_game(&serde_json::json!({}), &profile), None, "an unknown game never blocks");
+        assert_eq!(super::wrong_game(&theirs, &serde_json::json!({ "displayName": "Other" })), None);
+    }
+
+    #[test]
+    fn the_category_names_are_kept_for_grouping() {
+        use serde_json::json;
+        let record = json!({ "_aRootCategory": { "_sName": "Skins" }, "_aSubCategory": { "_sName": " Rover " } });
+        let kept = super::category_of(&record);
+        assert_eq!(kept["category"], json!("Skins"));
+        assert_eq!(kept["subcategory"], json!("Rover"));
+        assert!(super::category_of(&json!({})).is_empty());
     }
 }

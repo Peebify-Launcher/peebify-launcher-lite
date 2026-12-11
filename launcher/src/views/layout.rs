@@ -26,9 +26,9 @@ use crate::views::app::{self, Cx};
 use crate::views::assets::{
     aim, crossed, css, css_curve, fade, icon_fallback, icon_src_for, key_target, preview_order, rest_offset, shift_for,
     step_of, wallpaper_for, DragPhase as Lift, Held, MediaSrc, Slot, X, BELL, CHECK, DOWNLOAD, EASE_BUD, EASE_IN,
-    EASE_OUT, EASE_OUT_SOFT, HOME, HOVER_MS, IMAGES, KEY_HINT, LAYOUT_TWEEN, LIFT_SCALE, LINEAR, LINE_CHART, LOADER_2,
-    MINUS, PANEL_SLIDE, PUZZLE, RAIL_STRETCH_DOWN, RAIL_STRETCH_SCALE, RAIL_STRETCH_UP, SETTINGS, SETTLE_MS, SHIFT_MS,
-    SPRING_BADGE, SPRING_DRIP, SPRING_THUMB, SQUARE, SWAP_MS, TRASH_2, WIFI, WIFI_OFF,
+    EASE_OUT, EASE_OUT_SOFT, HISTORY, HOME, HOVER_MS, IMAGES, KEY_HINT, LAYOUT_TWEEN, LIFT_SCALE, LINEAR, LINE_CHART,
+    LOADER_2, MINUS, PANEL_SLIDE, PUZZLE, RAIL_STRETCH_DOWN, RAIL_STRETCH_SCALE, RAIL_STRETCH_UP, REFRESH_CW, SETTINGS,
+    SETTLE_MS, SHIFT_MS, SPARKLES, SPRING_BADGE, SPRING_DRIP, SPRING_THUMB, SQUARE, SWAP_MS, TRASH_2, WIFI, WIFI_OFF,
 };
 use crate::views::data::{game, region, GameId};
 use crate::views::ipc::{
@@ -37,9 +37,9 @@ use crate::views::ipc::{
 use crate::views::menus::{Hint, HintProps, IconButton, IconButtonProps, IconLook, Placement};
 use crate::views::mods::tile_border;
 use crate::views::store::{
-    auto_install, dismiss_auto_restart, dismiss_ready_card, dismiss_rollback_card, maximized_changed, move_to,
-    network_changed, notif_icon, notif_icon_colors, postpone_auto_restart, restart_for_update, seen, set_active_game,
-    set_preview, set_view, Changed, NotifAction, NotifType, Notification, SettingsStore, View,
+    auto_install, dismiss_auto_restart, dismiss_ready_card, dismiss_rollback_card, dismiss_whats_new, maximized_changed,
+    move_to, network_changed, notif_icon, notif_icon_colors, postpone_auto_restart, restart_for_update, seen,
+    set_active_game, set_preview, set_view, Changed, NotifAction, NotifType, Notification, SettingsStore, Target, View,
 };
 use crate::views::text::{self, fmt_rel_time, t, tv, unwatch_now, watch_now, Arg};
 use crate::views::widgets::{
@@ -273,8 +273,7 @@ impl WindowControls {
 // The status cards that drop in at the top of the window and their parts, the column they hang in between the rail and
 // the window controls, the offline banner and the launcher update card.
 
-pub const WIDE: f32 = 560.0;
-pub const UPDATE_WIDTH: f32 = 520.0;
+const CARD_WIDTH: f32 = 480.0;
 const SHOW_FADE: Timed = Timed { curve: EASE_BUD, ms: 160 };
 const HIDE: Timed = Timed { curve: EASE_IN, ms: 240 };
 const STRIP_TICK: Timed = Timed { curve: LINEAR, ms: 1000 };
@@ -287,44 +286,17 @@ const RECOVERED: Duration = Duration::from_millis(2400);
 const TICK: Duration = Duration::from_secs(1);
 
 // ------------ What A Card Shows ------------
-// A tone tile with its icon or the app's own mark, a title with its detail line or one message, pill buttons, a close
-// button, and the countdown strip along the bottom edge.
+// A plain tile with its white icon, a title with one detail line, at most one white pill, a close button, and the strip along
+// the bottom edge that shows any timed wait.
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tone {
-    Amber,
-    Green,
-    Red,
-    Neutral,
-}
-
-// Returns a tone's tile fill and icon colour.
-fn tone_colors(tone: Tone) -> (Color, Color) {
-    let rgba = |r, g, b, a| Color { r, g, b, a };
-    match tone {
-        Tone::Amber => (rgba(252, 211, 77, 0.14), rgba(252, 211, 77, 1.0)),
-        Tone::Green => (rgba(110, 231, 183, 0.14), rgba(110, 231, 183, 1.0)),
-        Tone::Red => (rgba(248, 113, 113, 0.14), rgba(252, 165, 165, 1.0)),
-        Tone::Neutral => (white(0.08), white(0.8)),
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Mark {
-    Tone(Tone, Icon),
-    App,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Words {
-    Status { title: String, detail: String },
-    Message(String),
+// Returns the plain glass tile and the white icon every status card, toast and notification row draws.
+fn tile_colors() -> (Color, Color) {
+    (white(0.08), white(1.0))
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PillSpec {
     pub label: String,
-    pub primary: bool,
     pub disabled: bool,
 }
 
@@ -332,43 +304,36 @@ pub struct PillSpec {
 pub struct Strip {
     pub left: f32,
     pub paused: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Width {
-    Most(f32),
-    Fixed(f32),
+    pub drain: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CardSpec {
-    pub width: Width,
-    pub tall: bool,
-    pub mark: Mark,
-    pub words: Words,
-    pub pills: Vec<PillSpec>,
+    pub icon: Icon,
+    pub title: String,
+    pub detail: String,
+    pub pill: Option<PillSpec>,
     pub close: Option<String>,
     pub strip: Option<Strip>,
 }
 
 impl CardSpec {
     // Returns the card's kinds of parts, which decide whether a change plants them again.
-    fn shape(&self) -> (bool, bool, usize, bool, bool) {
-        let words = matches!(self.words, Words::Message(_));
-        (self.mark == Mark::App, words, self.pills.len(), self.close.is_some(), self.strip.is_some())
+    fn shape(&self) -> (bool, bool, bool) {
+        (self.pill.is_some(), self.close.is_some(), self.strip.is_some())
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CardOut {
-    Pill(usize),
+    Pill,
     Close,
     Hover(bool),
     Gone,
 }
 
 // ------------ Pill Button ------------
-// The small rounded button of a card: white when it is the main action, a hairline otherwise, faded while off.
+// The card's one small rounded button: white with dark ink, faded and inert while off.
 
 pub struct Pill {
     pub node: NodeId,
@@ -386,19 +351,14 @@ impl Pill {
         pill
     }
 
-    // Draws the pill, white for the main action and a hairline otherwise, faded and inert while off.
+    // Draws the white pill, faded and inert while off.
     fn dress(&mut self, scene: &mut Scene, spec: PillSpec) {
         let ink = Color { r: 18, g: 18, b: 22, a: 1.0 };
-        let (rest, hover, color, side) = if spec.primary {
-            (plate(white(1.0), None, 13.0), plate(super::ACCENT_B, None, 13.0), ink, 12.0)
-        } else {
-            let line = Some((white(0.15), false));
-            (plate(white(0.0), line, 13.0), plate(white(0.1), line, 13.0), white(0.85), 13.0)
-        };
+        let (rest, hover) = (plate(white(1.0), None, 14.0), plate(super::ACCENT_B, None, 14.0));
         let style = Style {
-            size: (Dim::Auto, Dim::Px(26.0)),
+            size: (Dim::Auto, Dim::Px(28.0)),
             align: Align::Center,
-            padding: Edges { top: 0.0, right: side, bottom: 0.0, left: side },
+            padding: Edges { top: 0.0, right: 14.0, bottom: 0.0, left: 14.0 },
             shrink: 0.0,
             ..flow()
         };
@@ -409,7 +369,7 @@ impl Pill {
         scene.set_states(self.node, lit(&rest, hover, None));
         scene.set_access(self.node, Access::new(Role::Button, &spec.label));
         scene.set(self.node, Property::Opacity, if spec.disabled { 0.45 } else { 1.0 });
-        scene.set_content(self.text, Content::Text(label(&spec.label, super::sans(12.0, 600), color)));
+        scene.set_content(self.text, Content::Text(label(&spec.label, super::sans(12.0, 600), ink)));
         self.spec = spec;
     }
 
@@ -430,7 +390,7 @@ struct Parts {
     icon: Option<NodeId>,
     title: Option<NodeId>,
     detail: Option<NodeId>,
-    pills: Vec<Pill>,
+    pill: Option<Pill>,
     close: Option<IconButton>,
     strip: Option<NodeId>,
 }
@@ -447,20 +407,15 @@ fn card_look() -> Content {
     Content::Glass(GlassLook { radius: Corners::all(RADIUS_UI), ..super::glass(Recipe::Status) })
 }
 
-// Returns the card's style for its width rule and height.
-fn card_style(spec: &CardSpec) -> Style {
-    let (size, max) = match spec.width {
-        Width::Most(most) => ((Dim::Auto, Dim::Auto), (Dim::Px(most), Dim::Auto)),
-        Width::Fixed(width) => ((Dim::Px(width), Dim::Auto), (Dim::Pct(100.0), Dim::Auto)),
-    };
-    let bottom = if spec.tall { 14.0 } else { 10.0 };
+// Returns the style every card shares: one width, even padding, its parts in a row.
+fn card_style() -> Style {
     Style {
         direction: Direction::Row,
         align: Align::Center,
         gap: (12.0, 0.0),
-        padding: Edges { top: 10.0, right: 11.0, bottom, left: 10.0 },
-        size,
-        max,
+        padding: Edges::all(12.0),
+        size: (Dim::Px(CARD_WIDTH), Dim::Auto),
+        max: (Dim::Pct(100.0), Dim::Auto),
         shrink: 1.0,
         ..flow()
     }
@@ -474,7 +429,7 @@ impl StatusCard {
             return card;
         };
         card.node = scene.add(parent, card_look());
-        scene.set_style(card.node, card_style(&spec));
+        scene.set_style(card.node, card_style());
         scene.set_origin(card.node, (0.5, 0.0));
         scene.set_input(card.node, Input { hit: Hit::Box, ..Input::default() });
         scene.set_access(card.node, Access::new(Role::Status, ""));
@@ -495,9 +450,6 @@ impl StatusCard {
         }
         let rebuild = spec.shape() != self.spec.shape();
         let old = std::mem::replace(&mut self.spec, spec);
-        if let Some(scene) = cx.scene() {
-            scene.set_style(self.node, card_style(&self.spec));
-        }
         if rebuild {
             self.clear(cx);
             self.build(cx);
@@ -540,7 +492,7 @@ impl StatusCard {
                 return Some(CardOut::Close);
             }
         }
-        self.parts.pills.iter_mut().position(|pill| pill.event(cx, event)).map(CardOut::Pill)
+        self.parts.pill.as_mut().is_some_and(|pill| pill.event(cx, event)).then_some(CardOut::Pill)
     }
 
     // Removes the card's parts and its close button.
@@ -583,14 +535,11 @@ impl StatusCard {
         );
         parts.nodes.push(column);
         parts.title = Some(scene.add(column, plain_text()));
-        if matches!(spec.words, Words::Status { .. }) {
-            parts.detail = Some(scene.add(column, plain_text()));
-        }
-        if !spec.pills.is_empty() {
-            let row = scene.add(self.node, Content::Group);
-            scene.set_style(row, Style { direction: Direction::Row, gap: (6.0, 0.0), shrink: 0.0, ..flow() });
-            parts.nodes.push(row);
-            parts.pills = spec.pills.iter().map(|pill| Pill::plant(scene, row, pill.clone())).collect();
+        parts.detail = Some(scene.add(column, plain_text()));
+        if let Some(wanted) = spec.pill.clone() {
+            let pill = Pill::plant(scene, self.node, wanted);
+            parts.nodes.push(pill.node);
+            parts.pill = Some(pill);
         }
         if spec.strip.is_some() {
             let edge = scene.add(self.node, Content::Group);
@@ -624,8 +573,8 @@ impl StatusCard {
         if let Some(close) = spec.close.clone() {
             self.parts.close = Some(IconButton::plant(cx, self.node, close_props(close)));
         }
-        let unset = Mark::Tone(Tone::Neutral, Icon { shape: &[], size: 0.0, spin: false });
-        let blank = CardSpec { mark: unset, strip: None, ..spec.clone() };
+        let unset = Icon { shape: &[], size: 0.0, spin: false };
+        let blank = CardSpec { icon: unset, title: String::new(), detail: String::new(), strip: None, ..spec.clone() };
         self.refresh(cx, &blank);
     }
 
@@ -638,31 +587,23 @@ impl StatusCard {
         let Some(scene) = cx.scene() else {
             return;
         };
-        if spec.mark != old.mark {
+        if spec.icon != old.icon {
             if let Some(icon) = self.parts.icon.take() {
                 scene.remove(icon);
             }
             if let Some(tile) = self.parts.tile {
-                self.parts.icon = Some(dress_mark(scene, tile, &spec.mark));
+                self.parts.icon = Some(dress_tile(scene, tile, spec.icon));
             }
         }
-        match (&spec.words, self.parts.title, self.parts.detail) {
-            (Words::Status { title, detail }, Some(head), Some(line)) => {
-                let mut head_look = label(title, super::sans(13.0, 600), white(1.0));
-                head_look.line_height = peebify_ui::text::LineHeight::Times(1.3);
-                scene.set_content(head, Content::Text(head_look));
-                let mut line_look = label(detail, super::sans(12.0, 400), white(0.6));
-                line_look.tabular = true;
-                scene.set_content(line, Content::Text(line_look));
-            }
-            (Words::Message(message), Some(head), _) => {
-                let mut look = label(message, super::sans(13.0, 500), white(0.85));
-                (look.line_height, look.wrap) = (peebify_ui::text::LineHeight::Times(1.4), Some(100_000.0));
-                scene.set_content(head, Content::Text(look));
-            }
-            _ => {}
+        if let (Some(head), Some(line)) = (self.parts.title, self.parts.detail) {
+            let mut head_look = label(&spec.title, super::sans(13.0, 600), white(1.0));
+            head_look.line_height = peebify_ui::text::LineHeight::Times(1.3);
+            scene.set_content(head, Content::Text(head_look));
+            let mut line_look = label(&spec.detail, super::sans(12.0, 400), white(0.6));
+            (line_look.tabular, line_look.wrap) = (true, Some(100_000.0));
+            scene.set_content(line, Content::Text(line_look));
         }
-        for (pill, wanted) in self.parts.pills.iter_mut().zip(spec.pills.iter()) {
+        if let (Some(pill), Some(wanted)) = (self.parts.pill.as_mut(), spec.pill.as_ref()) {
             if pill.spec != *wanted {
                 pill.dress(scene, wanted.clone());
             }
@@ -672,37 +613,29 @@ impl StatusCard {
                 (Property::ScaleX, strip.left.clamp(0.0, 1.0)),
                 (Property::Opacity, if strip.paused { 0.35 } else { 1.0 }),
             ];
-            if old.strip.is_none() {
+            if old.strip == Some(strip) {
+                return;
+            }
+            if old.strip.is_none() || strip.drain {
                 for (property, value) in to {
                     scene.set(bar, property, value);
                 }
-            } else {
+            }
+            if strip.drain {
+                let ms = RECOVERED.as_millis() as u32;
+                scene.animate(bar, &[(Property::ScaleX, 0.0)], Timed { curve: LINEAR, ms });
+            } else if old.strip.is_some() {
                 scene.animate(bar, &to, STRIP_TICK);
             }
         }
     }
 }
 
-// Draws the tone tile with its icon, or the app's own mark, and returns the mark's node.
-fn dress_mark(scene: &mut Scene, tile: NodeId, mark: &Mark) -> NodeId {
-    match mark {
-        Mark::Tone(tone, icon) => {
-            let (fill, ink) = tone_colors(*tone);
-            scene.set_content(tile, Content::Box(plate(fill, None, RADIUS_KEY)));
-            plant_icon(scene, tile, *icon, ink)
-        }
-        Mark::App => {
-            scene.set_content(tile, Content::Box(plate(white(0.0), None, RADIUS_KEY)));
-            let image = assets::source("/icons/app.png").map(|source| ImageLook {
-                fit: Fit::Contain,
-                radius: Corners::all(RADIUS_KEY),
-                ..ImageLook::of(source)
-            });
-            let node = scene.add(tile, image.map_or(Content::Group, Content::Image));
-            scene.set_style(node, Style { size: (Dim::Px(32.0), Dim::Px(32.0)), ..flow() });
-            node
-        }
-    }
+// Draws the tile with its icon and returns the icon's node.
+fn dress_tile(scene: &mut Scene, tile: NodeId, icon: Icon) -> NodeId {
+    let (fill, ink) = tile_colors();
+    scene.set_content(tile, Content::Box(plate(fill, None, RADIUS_KEY)));
+    plant_icon(scene, tile, icon, ink)
 }
 
 // Returns the props for the card's small close button.
@@ -718,7 +651,6 @@ fn close_props(label: String) -> IconButtonProps {
     let icon = Some(Icon { shape: X, size: 12.0, spin: false });
     IconButtonProps {
         label,
-        tip: Some(String::new()),
         placement: Placement::Bottom,
         look,
         icon,
@@ -887,7 +819,7 @@ impl OfflineBanner {
                 self.dismissed = true;
                 self.draw(cx);
             }
-            Some(CardOut::Pill(_)) if !self.checking => {
+            Some(CardOut::Pill) if !self.checking => {
                 self.checking = true;
                 network_recheck(cx, |cx, screens, online| {
                     if let Some(shell) = app::shell(screens) {
@@ -918,23 +850,33 @@ impl OfflineBanner {
     fn draw(&mut self, cx: &mut Cx) {
         let shown = !self.dismissed && (!self.online || self.recovered.is_some());
         let spec = shown.then(|| {
-            let (mark, words, pills) = if self.online {
-                let words =
-                    Words::Status { title: t("layout.offline.backOnline"), detail: t("layout.offline.restored") };
-                (Mark::Tone(Tone::Green, Icon { shape: WIFI, size: 16.0, spin: false }), words, Vec::new())
+            let close = Some(t("layout.offline.dismiss"));
+            let spec = if self.online {
+                CardSpec {
+                    icon: Icon { shape: WIFI, size: 16.0, spin: false },
+                    title: t("layout.offline.backOnline"),
+                    detail: t("layout.offline.restored"),
+                    pill: None,
+                    close,
+                    strip: Some(Strip { left: 1.0, paused: false, drain: true }),
+                }
             } else {
-                let icon = if self.checking { LOADER_2 } else { WIFI_OFF };
                 let detail = if self.checking {
                     t("layout.offline.checking")
                 } else {
                     tv("layout.offline.retrying", &[("seconds", Arg::Number(self.next))])
                 };
-                let words = Words::Status { title: t("layout.offline.title"), detail };
-                let pill = PillSpec { label: t("common.retry"), primary: false, disabled: self.checking };
-                (Mark::Tone(Tone::Amber, Icon { shape: icon, size: 16.0, spin: self.checking }), words, vec![pill])
+                let shape = if self.checking { LOADER_2 } else { WIFI_OFF };
+                let left = (self.next / RETRY_SECONDS) as f32;
+                CardSpec {
+                    icon: Icon { shape, size: 16.0, spin: self.checking },
+                    title: t("layout.offline.title"),
+                    detail,
+                    pill: Some(PillSpec { label: t("common.retry"), disabled: self.checking }),
+                    close,
+                    strip: Some(Strip { left, paused: self.checking, drain: false }),
+                }
             };
-            let close = Some(t("layout.offline.dismiss"));
-            let spec = CardSpec { width: Width::Most(WIDE), tall: false, mark, words, pills, close, strip: None };
             ("offline".to_string(), spec)
         });
         self.presence.show(cx, self.slot, spec);
@@ -993,8 +935,8 @@ impl Banners {
 }
 
 // ------------ Update Banner ------------
-// The cards for the launcher's own update: the countdown to an automatic restart (paused while hovered or while a
-// dialog is open), a ready update that needs a restart, and a rollback offered while rollbacks are allowed.
+// The cards for the launcher's own update: the countdown to an automatic restart (paused while hovered or a dialog is
+// open), a ready update, a rollback offered while rollbacks are allowed, and what is new once after an update.
 
 const COUNTDOWN: u32 = 10;
 
@@ -1003,6 +945,7 @@ enum Kind {
     Auto,
     Ready,
     Rollback,
+    WhatsNew,
 }
 
 struct Countdown {
@@ -1018,6 +961,28 @@ pub struct UpdateBanner {
     presence: Presence,
     kind: Option<Kind>,
     countdown: Option<Countdown>,
+}
+
+// Returns the what's new card's one line: the first two points of the release notes, or a thank-you when it has none.
+fn whats_new_line(notes: Option<&str>) -> String {
+    const MAX_CHARS: usize = 96;
+    let points: Vec<String> = notes
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| line.trim_start_matches(['-', '*', '+']).replace("**", "").replace('`', "").trim().to_string())
+        .filter(|line| !line.is_empty())
+        .take(2)
+        .collect();
+    if points.is_empty() {
+        return t("layout.whatsNew.noNotes");
+    }
+    let line = points.join(" · ");
+    match line.char_indices().nth(MAX_CHARS) {
+        Some((cut, _)) => format!("{}…", line[..cut].trim_end()),
+        None => line,
+    }
 }
 
 // Returns the countdown card's detail line: counting, paused and why, or restarting.
@@ -1042,7 +1007,7 @@ impl UpdateBanner {
         banner
     }
 
-    // Picks the auto restart, ready or rollback card and shows it, restarting the countdown for a new version.
+    // Picks the auto restart, ready, rollback or what's new card and shows it, restarting a new version's countdown.
     pub fn update(&mut self, cx: &mut Cx) {
         let update = &cx.stores.launcher_update;
         let rollback_allowed = cx.stores.settings.value("allowRollback") == "true";
@@ -1050,7 +1015,7 @@ impl UpdateBanner {
             (Some(version), _, _) => Some((Kind::Auto, version.clone())),
             (None, Some(version), _) => Some((Kind::Ready, version.clone())),
             (None, None, Some(version)) if rollback_allowed => Some((Kind::Rollback, version.clone())),
-            _ => None,
+            _ => update.whats_new.as_ref().map(|(version, _)| (Kind::WhatsNew, version.clone())),
         };
         self.kind = picked.as_ref().map(|(kind, _)| *kind);
         match &picked {
@@ -1087,18 +1052,19 @@ impl UpdateBanner {
                     count.hovered = on;
                 }
             }
-            (Some(Kind::Auto), CardOut::Pill(0) | CardOut::Close) => postpone_auto_restart(cx.stores),
-            (Some(Kind::Auto), CardOut::Pill(_)) => {
+            (Some(Kind::Auto), CardOut::Close) => postpone_auto_restart(cx.stores),
+            (Some(Kind::Auto), CardOut::Pill) => {
                 dismiss_auto_restart(cx.stores);
                 restart_for_update(cx);
             }
-            (Some(Kind::Ready), CardOut::Pill(0) | CardOut::Close) => dismiss_ready_card(cx.stores),
-            (Some(Kind::Ready), CardOut::Pill(_)) => {
+            (Some(Kind::Ready), CardOut::Close) => dismiss_ready_card(cx.stores),
+            (Some(Kind::Ready), CardOut::Pill) => {
                 dismiss_ready_card(cx.stores);
                 restart_for_update(cx);
             }
-            (Some(Kind::Rollback), CardOut::Pill(0) | CardOut::Close) => dismiss_rollback_card(cx.stores),
-            (Some(Kind::Rollback), CardOut::Pill(_)) => {
+            (Some(Kind::Rollback), CardOut::Close) => dismiss_rollback_card(cx.stores),
+            (Some(Kind::WhatsNew), CardOut::Close) => dismiss_whats_new(cx.stores),
+            (Some(Kind::Rollback), CardOut::Pill) => {
                 dismiss_rollback_card(cx.stores);
                 restart_for_update(cx);
             }
@@ -1138,44 +1104,43 @@ impl UpdateBanner {
     fn card(&self, cx: &Cx, kind: Kind, version: &str) -> (String, CardSpec) {
         let installing = cx.stores.launcher_update.installing;
         let named = [("version", Arg::Text(version.to_string()))];
-        let pill = |label: &str, primary: bool, disabled: bool| PillSpec { label: t(label), primary, disabled };
-        let base = CardSpec {
-            width: Width::Fixed(UPDATE_WIDTH),
-            tall: false,
-            mark: Mark::App,
-            words: Words::Message(String::new()),
-            pills: Vec::new(),
-            close: None,
-            strip: None,
-        };
+        let pill = |label: &str, disabled: bool| Some(PillSpec { label: t(label), disabled });
+        let icon = |shape, spin| Icon { shape, size: 16.0, spin };
         let spec = match kind {
             Kind::Auto => {
                 let (left, hovered) =
                     self.countdown.as_ref().map_or((COUNTDOWN, false), |count| (count.left, count.hovered));
                 let held = Self::held(cx);
-                let restarting = left == 0;
-                let title = if restarting {
-                    t("layout.autoRestart.restarting")
+                let detail = countdown_detail(left, hovered, held);
+                if left == 0 {
+                    CardSpec {
+                        icon: icon(REFRESH_CW, true),
+                        title: t("layout.autoRestart.restarting"),
+                        detail,
+                        pill: None,
+                        close: None,
+                        strip: Some(Strip { left: 1.0, paused: false, drain: false }),
+                    }
                 } else {
-                    tv("layout.autoRestart.updateReady", &named)
-                };
-                let words = Words::Status { title, detail: countdown_detail(left, hovered, held) };
-                let pills = if restarting {
-                    Vec::new()
-                } else {
-                    vec![pill("common.notNow", false, false), pill("layout.autoRestart.restartNow", true, false)]
-                };
-                let close = (!restarting).then(|| t("layout.autoRestart.dismissUpdate"));
-                let strip = Strip { left: left as f32 / COUNTDOWN as f32, paused: !restarting && (hovered || held) };
-                CardSpec { tall: true, words, pills, close, strip: Some(strip), ..base }
+                    let strip = Strip { left: left as f32 / COUNTDOWN as f32, paused: hovered || held, drain: false };
+                    CardSpec {
+                        icon: icon(DOWNLOAD, false),
+                        title: tv("layout.autoRestart.updateReady", &named),
+                        detail,
+                        pill: pill("layout.autoRestart.restartNow", false),
+                        close: Some(t("layout.autoRestart.dismissUpdate")),
+                        strip: Some(strip),
+                    }
+                }
             }
-            Kind::Ready => {
-                let title = tv("layout.autoRestart.updateReady", &named);
-                let words = Words::Status { title, detail: t("layout.autoRestart.restartToInstall") };
-                let pills =
-                    vec![pill("common.notNow", false, false), pill("launcherUpdate.restartNow", true, installing)];
-                CardSpec { words, pills, close: Some(t("layout.autoRestart.dismissUpdate")), ..base }
-            }
+            Kind::Ready => CardSpec {
+                icon: icon(DOWNLOAD, false),
+                title: tv("layout.autoRestart.updateReady", &named),
+                detail: t("layout.autoRestart.restartToInstall"),
+                pill: pill("launcherUpdate.restartNow", installing),
+                close: Some(t("layout.autoRestart.dismissUpdate")),
+                strip: None,
+            },
             Kind::Rollback => {
                 let current = &cx.stores.ui.app_version;
                 let detail = if current.is_empty() {
@@ -1183,23 +1148,36 @@ impl UpdateBanner {
                 } else {
                     tv("layout.autoRestart.versionPulled", &[("version", Arg::Text(current.clone()))])
                 };
-                let words = Words::Status { title: tv("layout.autoRestart.rollbackAvailable", &named), detail };
-                let pills =
-                    vec![pill("common.notNow", false, false), pill("layout.autoRestart.rollBack", true, installing)];
-                CardSpec { words, pills, close: Some(t("layout.autoRestart.dismissRollback")), ..base }
+                CardSpec {
+                    icon: icon(HISTORY, false),
+                    title: tv("layout.autoRestart.rollbackAvailable", &named),
+                    detail,
+                    pill: pill("layout.autoRestart.rollBack", installing),
+                    close: Some(t("layout.autoRestart.dismissRollback")),
+                    strip: None,
+                }
             }
+            Kind::WhatsNew => CardSpec {
+                icon: icon(SPARKLES, false),
+                title: tv("layout.whatsNew.title", &named),
+                detail: whats_new_line(cx.stores.launcher_update.whats_new.as_ref().map(|(_, notes)| notes.as_str())),
+                pill: None,
+                close: Some(t("layout.whatsNew.dismiss")),
+                strip: None,
+            },
         };
         let key = match kind {
             Kind::Auto => format!("auto-{version}"),
             Kind::Ready => format!("ready-{version}"),
             Kind::Rollback => format!("rollback-{version}"),
+            Kind::WhatsNew => format!("new-{version}"),
         };
         (key, spec)
     }
 }
 
 // ------------ Wallpaper Layer ------------
-// The active game's background (own, server or built-in, over its gradient, under a scrim), playing only on Home while
+// The active game's background (own, server or built-in, over its gradient), playing only on Home while
 // seen, its still after a minute not playing (at once when a game runs), failed ones retried; the boot reveal.
 
 pub const PARK_AFTER: Duration = Duration::from_secs(60);
@@ -1218,12 +1196,6 @@ pub fn wallpaper_reads() -> Changed {
 // Returns a style that fills its parent from edge to edge.
 fn filled() -> Style {
     Style { position: Position::Absolute, inset: Edges::all(Dim::Px(0.0)), ..Style::default() }
-}
-
-// Returns the scrim gradient, darkening the top a little and the bottom more.
-fn scrim() -> Fill {
-    let ink = |a| Color { r: 8, g: 8, b: 12, a };
-    Fill::Linear { angle: 180.0, stops: vec![(0.0, ink(0.28)), (0.3, ink(0.0)), (1.0, ink(0.45))] }
 }
 
 // ------------ Game Switch Wave ------------
@@ -1483,8 +1455,6 @@ impl WallpaperLayer {
                 let media = CrossfadeMedia::plant(cx, self.node, props);
                 if let Some(scene) = cx.scene() {
                     scene.reorder(media.node, 2);
-                    let shade = plant_fill(scene, self.node, scrim());
-                    scene.reorder(shade, 3);
                 }
                 self.media = Some(media);
             }
@@ -1695,10 +1665,10 @@ const WRAPS: f32 = 100_000.0;
 // ------------ Shared Pieces ------------
 // The type tile, the small action button and the dismiss cross, the same in a toast and in a panel row.
 
-// Adds the coloured tile with the notification type's icon.
+// Adds the plain tile with the notification type's icon in white.
 pub fn plant_tile(scene: &mut Scene, parent: NodeId, kind: NotifType) -> NodeId {
-    let colors = notif_icon_colors(kind);
-    let tile = scene.add(parent, Content::Box(plate(colors.bg, None, RADIUS_SMALL)));
+    let (fill, ink) = tile_colors();
+    let tile = scene.add(parent, Content::Box(plate(fill, None, RADIUS_SMALL)));
     let margin = Edges { top: Dim::Px(1.0), ..Edges::all(Dim::Px(0.0)) };
     let style = Style {
         size: (Dim::Px(26.0), Dim::Px(26.0)),
@@ -1709,7 +1679,7 @@ pub fn plant_tile(scene: &mut Scene, parent: NodeId, kind: NotifType) -> NodeId 
         ..flow()
     };
     scene.set_style(tile, style);
-    plant_icon(scene, tile, Icon { shape: notif_icon(kind), size: 14.0, spin: false }, colors.fg);
+    plant_icon(scene, tile, Icon { shape: notif_icon(kind), size: 14.0, spin: false }, ink);
     tile
 }
 
@@ -1744,7 +1714,6 @@ pub fn dismiss_props() -> IconButtonProps {
     };
     IconButtonProps {
         label: t("common.dismiss"),
-        tip: Some(String::new()),
         placement: Placement::Bottom,
         icon: Some(Icon { shape: X, size: 12.0, spin: false }),
         look,
@@ -2138,7 +2107,15 @@ struct Row {
     time: f64,
     stamp: NodeId,
     action: Option<(NodeId, NotifAction)>,
+    opens: Option<NodeId>,
+    target: Option<Target>,
     dismiss: IconButton,
+}
+
+enum Picked {
+    Dismiss,
+    Run(store::Run),
+    Open(Target),
 }
 
 pub struct NotificationPanel {
@@ -2299,7 +2276,7 @@ impl NotificationPanel {
         }
     }
 
-    // Handles closing, clearing, dismissing a row and running a row's action.
+    // Handles closing, clearing, dismissing a row, running a row's action and opening a row's page.
     pub fn event(&mut self, cx: &mut Cx, event: &Event, bell: NodeId) -> bool {
         match event {
             Event::Timer(id) if self.unmount == Some(*id) => {
@@ -2328,25 +2305,38 @@ impl NotificationPanel {
         let mut picked = None;
         for row in &mut self.rows {
             if row.dismiss.event(cx, event).is_some() {
-                picked = Some((row.id, None));
+                picked = Some((row.id, Picked::Dismiss));
                 break;
             }
             if let Some((node, action)) = &row.action {
                 if activated(cx, *node, event) {
-                    picked = Some((row.id, Some(action.run.clone())));
+                    picked = Some((row.id, Picked::Run(action.run.clone())));
                     break;
                 }
             }
+            if row.opens.is_some_and(|node| activated(cx, node, event)) {
+                let run = row.action.as_ref().map(|(_, action)| Picked::Run(action.run.clone()));
+                picked = row.target.map(Picked::Open).or(run).map(|picked| (row.id, picked));
+                break;
+            }
         }
-        let Some((id, run)) = picked else {
+        let Some((id, picked)) = picked else {
             return false;
         };
         let notes = &mut cx.stores.notifications;
-        match run {
-            None => notes.dismiss(id),
-            Some(run) => {
+        match picked {
+            Picked::Dismiss => notes.dismiss(id),
+            Picked::Run(run) => {
+                notes.dismiss(id);
                 notes.set_open(false);
                 cx.after(Duration::ZERO, move |cx, screens| run(cx, screens));
+            }
+            Picked::Open(target) => {
+                notes.set_open(false);
+                if let Some(game) = target.game {
+                    store::set_active_game(cx, game);
+                }
+                store::set_view(cx, target.view);
             }
         }
         cx.stores.changed.insert(Changed::NOTIFICATIONS);
@@ -2462,6 +2452,11 @@ impl NotificationPanel {
             };
             let (fill, edge) = row_look(item);
             let node = scene.add(self.list, Content::Box(plate(fill, Some((edge, false)), RADIUS_UI)));
+            let opens = (item.target.is_some() || item.action.is_some()).then_some(node);
+            if opens.is_some() {
+                scene.set_input(node, pressable(Focus::Stop, false));
+                scene.set_access(node, Access::new(Role::Button, &item.title));
+            }
             let style = Style {
                 direction: Direction::Row,
                 gap: (10.0, 0.0),
@@ -2498,7 +2493,7 @@ impl NotificationPanel {
                 };
                 scene.set_style(dismiss.node, top);
             }
-            self.rows.push(Row { id: item.id, time: item.time, stamp, action, dismiss });
+            self.rows.push(Row { id: item.id, time: item.time, stamp, action, opens, target: item.target, dismiss });
         }
     }
 
@@ -2712,8 +2707,8 @@ fn version_line_style(shown: bool) -> Style {
 }
 
 // ------------ Pills ------------
-// The active page's and game's markers on the rail's left edge, springing to their button on the thumb spring (the game
-// pill stretching); the first placement stays put, and a new owner fades the pill in over a fading ghost of the old.
+// The active page's and game's markers on the rail's left edge, springing to their button on the thumb spring; the first
+// placement stays put. The page pill only slides; a new game stretches the game pill and fades it in over a ghost.
 
 struct RailPill {
     node: NodeId,
@@ -2762,7 +2757,7 @@ fn plant_pill(
 }
 
 impl RailPill {
-    // Springs the pill to its target, placing it at once the first time and hiding it when there is none.
+    // Springs the pill to its target, crossing a stretching one to a new owner, placing it at once the first time.
     fn aim(&mut self, scene: &mut Scene, target: Option<(usize, f32)>, stretch: bool, now: Instant) {
         let Some((who, y)) = target else {
             if self.at.take().is_some() {
@@ -2777,7 +2772,7 @@ impl RailPill {
                 scene.set(self.node, Property::Opacity, self.rest);
             }
             Some((was, from)) if was != who || (from - y).abs() > 0.25 => {
-                if was != who {
+                if was != who && stretch {
                     self.cross(scene, now);
                 }
                 scene.animate(self.node, &[(Property::OffsetY, y)], SPRING_THUMB);
@@ -4113,6 +4108,14 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn what_is_new_shows_the_first_two_points_of_the_release_notes() {
+        let notes = "## What's changed\r\n- **Faster** downloads\r\n* Fixed `the tray`\r\n- Third";
+        assert_eq!(whats_new_line(Some(notes)), "Faster downloads · Fixed the tray");
+        let long = format!("- {}", "a".repeat(200));
+        assert_eq!(whats_new_line(Some(&long)).chars().count(), 97);
+    }
+
     // ------------ Window Controls Tests ------------
     // The drag strip sits between the rail and the pill, or from the left edge to first run's own controls.
 
@@ -4127,37 +4130,27 @@ mod tests {
     }
 
     // ------------ Banners Tests ------------
-    // The tone colours of Banners.tsx, which changes plant a card's parts again, and the drip's start and end.
+    // Which changes plant a card's parts again, the drip's start and end, and the width and padding cards share.
 
-    fn spec(pills: usize) -> CardSpec {
+    fn spec(pill: bool) -> CardSpec {
         CardSpec {
-            width: Width::Most(WIDE),
-            tall: false,
-            mark: Mark::App,
-            words: Words::Status { title: "A".into(), detail: "B".into() },
-            pills: vec![PillSpec::default(); pills],
+            icon: Icon { shape: DOWNLOAD, size: 16.0, spin: false },
+            title: "A".into(),
+            detail: "B".into(),
+            pill: pill.then(PillSpec::default),
             close: None,
             strip: None,
         }
     }
 
     #[test]
-    fn the_tones_are_the_banner_colours() {
-        assert_eq!(tone_colors(Tone::Amber).1, super::super::WARNING);
-        assert_eq!(tone_colors(Tone::Red), (Color { r: 248, g: 113, b: 113, a: 0.14 }, super::super::DANGER_SOFT));
-        assert_eq!(tone_colors(Tone::Neutral), (white(0.08), white(0.8)));
-        assert_eq!(tone_colors(Tone::Green).0.a, 0.14);
-    }
-
-    #[test]
     fn only_a_change_of_kinds_plants_the_parts_again() {
-        let a = spec(2);
-        let texts = CardSpec { words: Words::Status { title: "C".into(), detail: "D".into() }, ..a.clone() };
+        let a = spec(true);
+        let texts = CardSpec { title: "C".into(), detail: "D".into(), ..a.clone() };
         assert_eq!(a.shape(), texts.shape());
-        assert_ne!(a.shape(), spec(1).shape());
-        let message = CardSpec { words: Words::Message("M".into()), ..a.clone() };
-        assert_ne!(a.shape(), message.shape());
-        assert_ne!(a.shape(), CardSpec { strip: Some(Strip { left: 1.0, paused: false }), ..a.clone() }.shape());
+        assert_ne!(a.shape(), spec(false).shape());
+        let strip = Some(Strip { left: 1.0, paused: false, drain: false });
+        assert_ne!(a.shape(), CardSpec { strip, ..a.clone() }.shape());
     }
 
     #[test]
@@ -4165,8 +4158,8 @@ mod tests {
         assert_eq!(DROP.map(|(_, value)| value), [0.0, -44.0, 0.55, 0.7]);
         assert_eq!(RAISE.map(|(_, value)| value), [0.0, -44.0, 0.7, 0.8]);
         assert_eq!((SHOW_FADE.ms, HIDE.ms, HIDE.curve), (160, 240, EASE_IN));
-        let fixed = card_style(&CardSpec { width: Width::Fixed(UPDATE_WIDTH), tall: true, ..spec(0) });
-        assert_eq!((fixed.size.0, fixed.padding.bottom), (Dim::Px(520.0), 14.0));
+        let style = card_style();
+        assert_eq!((style.size.0, style.padding), (Dim::Px(480.0), Edges::all(12.0)));
     }
 
     // ------------ Update Banner Tests ------------
@@ -4183,7 +4176,7 @@ mod tests {
 
     // ------------ Wallpaper Layer Tests ------------
     // The wave's reach and its 1.5 s window, a full wave covering every device pixel at each scale and a scrolled-out
-    // banner, the pour's start square, the scrim's stops, failed sources tried again, what the boot reveal waits for.
+    // banner, the pour's start square, failed sources tried again, what the boot reveal waits for.
 
     #[test]
     fn the_window_is_revealed_once_the_wallpaper_painted_and_setup_is_decided() {
@@ -4267,17 +4260,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_scrim_darkens_the_top_a_little_and_the_bottom_more() {
-        let Fill::Linear { angle, stops } = scrim() else {
-            panic!("the scrim is a linear gradient");
-        };
-        assert_eq!(
-            (angle, stops.iter().map(|(at, color)| (*at, color.a)).collect::<Vec<_>>()),
-            (180.0, vec![(0.0, 0.28), (0.3, 0.0), (1.0, 0.45)])
-        );
-    }
-
     // ------------ Error Boundary Tests ------------
     // A second try within ten seconds of the first rebuilds the window instead.
 
@@ -4336,6 +4318,7 @@ mod tests {
             read,
             action: None,
             key: None,
+            target: None,
         }
     }
 

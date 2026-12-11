@@ -8,5 +8,6 @@ pub(crate) mod gf2;
 pub(crate) mod hypergryph;
 pub(crate) mod kuro;
 pub(crate) mod nte;
+pub(crate) mod silverpalace;
 pub(crate) mod sophon;
 pub(crate) mod yostar;

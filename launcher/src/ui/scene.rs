@@ -217,6 +217,14 @@ impl Node {
         self.reading(property).map_or(resting(property), |driven| driven.rest)
     }
 
+    // Returns where a property ends once its waiting moves land, its resting value when none waits.
+    pub(crate) fn bound(&self, property: Property) -> f32 {
+        let waiting = self.asked.iter().filter_map(|asked| {
+            asked.to.iter().find(|(kept, _)| *kept == property).map(|(_, value)| (asked.delay, *value))
+        });
+        waiting.max_by_key(|(delay, _)| *delay).map_or_else(|| self.rest(property), |(_, value)| value)
+    }
+
     // Sets a property at once, dropping any kept fade or spot, and marks the node for paint.
     fn put(&mut self, property: Property, value: f32) {
         *self.driven(property) = Driven::new(value);

@@ -180,7 +180,7 @@ pub fn digest_problems(launcher: &str, launcher_bytes: &[u8], helpers: &[(String
             continue;
         }
         problems.push(format!(
-            "{name}: its SHA-256 is not in {launcher}, so the launcher would refuse to run it as administrator. Build the \
+            "{name}: its SHA-256 is not in {launcher}, so the launcher would refuse to run or load it. Build the \
              helpers before the launcher and ship those same files."
         ));
     }
@@ -274,14 +274,14 @@ mod tests {
 
     #[test]
     fn every_elevated_helper_must_be_hashed_into_the_launcher() {
-        let fps = ("peebify-fps-helper.exe".to_string(), b"fps".to_vec());
-        let shim = ("peebify-launch-shim.exe".to_string(), b"shim".to_vec());
+        let fps = ("peebify-elevated.exe".to_string(), b"fps".to_vec());
+        let shim = ("peebify-shader-rec.exe".to_string(), b"shim".to_vec());
         let mut launcher = b"MZ...".to_vec();
         launcher.extend_from_slice(Sha256::digest(b"fps").as_slice());
         assert!(digest_problems("launcher.exe", &launcher, std::slice::from_ref(&fps), 1).is_empty());
         let problems = digest_problems("launcher.exe", &launcher, &[fps.clone(), shim], 2);
         assert_eq!(problems.len(), 1);
-        assert!(problems[0].starts_with("peebify-launch-shim.exe: its SHA-256 is not in launcher.exe"));
+        assert!(problems[0].starts_with("peebify-shader-rec.exe: its SHA-256 is not in launcher.exe"));
         assert!(digest_problems("launcher.exe", &launcher, &[fps], 2)[0].contains("2 elevated helpers are listed but 1"));
         assert!(digest_problems("launcher.exe", &launcher, &[], 0)[0].contains("no elevated helper is listed"));
     }

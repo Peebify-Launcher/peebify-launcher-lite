@@ -1,11 +1,9 @@
-#![windows_subsystem = "windows"]
-
 // ------------ GPU Tool ------------
 // Runs as administrator to set the NVIDIA cache size, switch Automatic Shader Compilation or guard D3DSCache.
 // Each run does one request and leaves one JSON result line at the path the launcher gave.
 
 #[cfg(windows)]
-mod tool {
+pub mod tool {
     use std::io::Write;
     use std::path::{Path, PathBuf};
 
@@ -36,7 +34,7 @@ mod tool {
 
     // Reads one request and the result path from the command line, dropping the request on any stray flag.
     fn arguments() -> (Option<Request>, Option<PathBuf>) {
-        let mut arguments = std::env::args().skip(1);
+        let mut arguments = std::env::args().skip(crate::JOB_ARGUMENTS);
         let (mut limit, mut auto, mut sid, mut result, mut understood) = (None, None, None, None, true);
         let mut cleanup = None;
         while let Some(flag) = arguments.next() {
@@ -225,14 +223,3 @@ mod tool {
     }
 }
 
-// Exits with the code the GPU tool run returns.
-#[cfg(windows)]
-fn main() {
-    std::process::exit(tool::main());
-}
-
-// Exits with a failure code, since the launch shim only works on Windows.
-#[cfg(not(windows))]
-fn main() {
-    std::process::exit(1);
-}

@@ -22,14 +22,18 @@ use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncCommonRateControlMode_UnconstrainedVBR,
     CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVGOPSize, ICodecAPI, IMF2DBuffer2, IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer,
-    IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader, MF2DBuffer_LockFlags_Read, MFMediaType_Video,
+    IMFByteStream, IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader, MF2DBuffer_LockFlags_Read,
+    MFMediaType_Video,
+    MFTranscodeContainerType_MPEG4, MF_BYTESTREAM_CONTENT_TYPE, MF_SOURCE_READER_ANY_STREAM, MF_TRANSCODE_CONTAINERTYPE,
     MFNominalRange_16_235, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_RGB32,
     MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE,
     MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
     MF_MT_YUV_MATRIX, MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_SOURCE_READER_ALL_STREAMS,
     MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
 };
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoUninitialize, IStream, COINIT_MULTITHREADED, STREAM_SEEK_END, STREAM_SEEK_SET,
+};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Variant::{VARIANT, VT_UI4};
 use windows::core::{Interface, GUID, HRESULT, PCWSTR};
@@ -53,6 +57,7 @@ const STATE_STOPPING: u8 = 3;
 pub struct RecorderStatus {
     state: AtomicU8,
     started_ms: AtomicU64,
+    replaying: std::sync::atomic::AtomicBool,
     active: parking_lot::Mutex<Option<PathBuf>>,
 }
 
@@ -62,6 +67,7 @@ impl RecorderStatus {
         Self {
             state: AtomicU8::new(STATE_IDLE),
             started_ms: AtomicU64::new(0),
+            replaying: std::sync::atomic::AtomicBool::new(false),
             active: parking_lot::Mutex::new(None),
         }
     }
@@ -93,6 +99,11 @@ impl RecorderStatus {
     pub fn started_ms(&self) -> u64 {
         self.started_ms.load(Ordering::Relaxed)
     }
+
+    // Tells whether the replay buffer is keeping the last half minute right now.
+    pub fn is_replaying(&self) -> bool {
+        self.replaying.load(Ordering::Acquire)
+    }
 }
 
 pub struct AudioSource {
@@ -121,8 +132,8 @@ pub(super) fn audio_warning(name: &str, error: &str) -> String {
 }
 
 // ------------ Recorder Thread ------------
-// The overlay talks to the recorder thread through a RecorderHandle and reads the shared status.
-// The thread ends after a minute with nothing to do and starts again on the next toggle.
+// The overlay drives the recorder thread through a RecorderHandle. An armed instant replay keeps the thread running
+// between clips; otherwise it ends after an idle minute and starts again on the next toggle.
 const IDLE_EXIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub(super) enum Command {
@@ -133,6 +144,19 @@ pub(super) enum Command {
     },
     Stop,
     Shutdown,
+    Replay {
+        hwnd: i64,
+        game_id: String,
+        settings: RecSettings,
+    },
+    ReplayOff,
+    SaveReplay,
+}
+
+pub(super) struct Armed {
+    hwnd: i64,
+    game_id: String,
+    settings: RecSettings,
 }
 
 type Slot = Arc<parking_lot::Mutex<Option<Sender<Command>>>>;
@@ -146,11 +170,26 @@ pub struct RecorderHandle {
 impl RecorderHandle {
     // Starts or stops a clip, starting the recorder thread again when it has ended.
     pub fn toggle(&self, hwnd: i64, game_id: &str, settings: RecSettings) {
-        let command = Command::Toggle {
-            hwnd,
-            game_id: game_id.to_string(),
-            settings,
-        };
+        self.deliver(Command::Toggle { hwnd, game_id: game_id.to_string(), settings });
+    }
+
+    // Keeps the last half minute of the game window in memory, starting the recorder thread when needed.
+    pub fn arm_replay(&self, hwnd: i64, game_id: &str, settings: RecSettings) {
+        self.deliver(Command::Replay { hwnd, game_id: game_id.to_string(), settings });
+    }
+
+    // Stops the replay buffer and lets its memory go.
+    pub fn disarm_replay(&self) {
+        self.send(Command::ReplayOff);
+    }
+
+    // Asks the replay buffer to save what it holds as a clip.
+    pub fn save_replay(&self) {
+        self.send(Command::SaveReplay);
+    }
+
+    // Hands a command to the recorder thread, starting a fresh thread when none is running.
+    fn deliver(&self, command: Command) {
         let mut tx = self.tx.lock();
         let command = match tx.as_ref() {
             Some(sender) => match sender.send(command) {
@@ -234,13 +273,22 @@ fn spawn_thread(app: App, slot: Slot, status: Arc<RecorderStatus>) -> Option<Sen
     }
 }
 
-// Runs the recorder thread's loop, starting clips on toggle and ending after a minute idle.
+// Runs the recorder thread's loop: clips on toggle, the replay buffer while armed, ending after a minute idle.
 fn run(app: &App, rx: &Receiver<Command>, status: &Arc<RecorderStatus>, slot: &Slot) {
     use std::sync::mpsc::RecvTimeoutError;
     let _ = unsafe { start_up() };
-    let mut next = None;
+    let mut queue = std::collections::VecDeque::new();
+    let mut armed: Option<Armed> = None;
     loop {
-        let command = match next.take() {
+        if queue.is_empty() {
+            if let Some(arm) = armed.as_ref() {
+                if !replay(app, rx, status, arm, &mut queue) {
+                    armed = None;
+                }
+                continue;
+            }
+        }
+        let command = match queue.pop_front() {
             Some(command) => Ok(command),
             None => rx.recv_timeout(IDLE_EXIT),
         };
@@ -252,13 +300,13 @@ fn run(app: &App, rx: &Receiver<Command>, status: &Arc<RecorderStatus>, slot: &S
             }) => {
                 status.state.store(STATE_STARTING, Ordering::Release);
                 let _ = app.emit("overlay-record-starting", json!({ "gameId": game_id }));
-                let begun = Session::begin(hwnd, &game_id, &settings);
-                let (cancelled, shutdown) = pending_while_starting(rx);
+                let begun = Session::begin(hwnd, &game_id, &settings, None);
+                let (cancelled, shutdown) = pending_while_starting(rx, &mut queue);
                 match begun {
                     Ok(session) if cancelled || shutdown => {
                         abandon(app, status, session, &game_id)
                     }
-                    Ok(session) => record(app, rx, status, session, &game_id),
+                    Ok(session) => record(app, rx, status, session, &game_id, &mut queue),
                     Err(e) => {
                         status.state.store(STATE_IDLE, Ordering::Release);
                         log::warn!("recorder: could not start ({e})");
@@ -272,12 +320,17 @@ fn run(app: &App, rx: &Receiver<Command>, status: &Arc<RecorderStatus>, slot: &S
                     break;
                 }
             }
+            Ok(Command::Replay { hwnd, game_id, settings }) => armed = Some(Armed { hwnd, game_id, settings }),
+            Ok(Command::ReplayOff) => armed = None,
+            Ok(Command::SaveReplay) => {
+                let _ = app.emit("overlay-replay-failed", json!({ "error": REPLAY_OFF }));
+            }
             Ok(Command::Stop) => {}
             Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {
                 let mut held = slot.lock();
                 match rx.try_recv() {
-                    Ok(command) => next = Some(command),
+                    Ok(command) => queue.push_back(command),
                     Err(_) => {
                         *held = None;
                         log::debug!("recorder: idle for a minute, so its thread ends until the next clip");
@@ -290,14 +343,58 @@ fn run(app: &App, rx: &Receiver<Command>, status: &Arc<RecorderStatus>, slot: &S
     unsafe { shut_down() };
 }
 
-// Drains commands sent while a clip was starting and tells whether it was cancelled or shut down.
-fn pending_while_starting(rx: &Receiver<Command>) -> (bool, bool) {
+const REPLAY_OFF: &str = "Instant replay is off for this game.";
+
+// Keeps the replay buffer running until a command needs the thread, telling whether replay stays armed.
+fn replay(
+    app: &App,
+    rx: &Receiver<Command>,
+    status: &Arc<RecorderStatus>,
+    arm: &Armed,
+    queue: &mut std::collections::VecDeque<Command>,
+) -> bool {
+    let mut session = match Session::begin(arm.hwnd, &arm.game_id, &arm.settings, Some(app)) {
+        Ok(session) => session,
+        Err(e) => {
+            log::warn!("recorder: instant replay could not start ({e})");
+            let error = format!("Instant replay could not start. {e}");
+            let _ = app.emit("overlay-replay-failed", json!({ "gameId": arm.game_id, "error": error }));
+            return false;
+        }
+    };
+    status.replaying.store(true, Ordering::Release);
+    log::info!("recorder: instant replay on, {}", session.describe());
+    let outcome = session.pump(app, rx, queue);
+    let closed = session.window_closed();
+    let _ = session.finish();
+    drop(session);
+    status.replaying.store(false, Ordering::Release);
+    match outcome {
+        Ok(reason) => {
+            if let Some(reason) = reason.filter(|_| queue.is_empty()) {
+                log::info!("recorder: instant replay restarts ({reason})");
+            }
+            !closed
+        }
+        Err(e) => {
+            log::warn!("recorder: instant replay stopped ({e})");
+            false
+        }
+    }
+}
+
+// Drains commands sent while a clip started, keeping replay ones for later, and tells if it was cancelled or shut down.
+fn pending_while_starting(
+    rx: &Receiver<Command>,
+    queue: &mut std::collections::VecDeque<Command>,
+) -> (bool, bool) {
     use std::sync::mpsc::TryRecvError;
     let mut cancelled = false;
     loop {
         match rx.try_recv() {
             Ok(Command::Toggle { .. }) | Ok(Command::Stop) => cancelled = true,
             Ok(Command::Shutdown) | Err(TryRecvError::Disconnected) => return (cancelled, true),
+            Ok(command) => queue.push_back(command),
             Err(TryRecvError::Empty) => return (cancelled, false),
         }
     }
@@ -324,6 +421,7 @@ fn record(
     status: &Arc<RecorderStatus>,
     mut session: Session,
     game_id: &str,
+    queue: &mut std::collections::VecDeque<Command>,
 ) {
     *status.active.lock() = Some(session.path.clone());
     status.state.store(STATE_RECORDING, Ordering::Release);
@@ -340,12 +438,13 @@ fn record(
         }),
     );
 
-    let outcome = session.pump(rx);
+    let outcome = session.pump(app, rx, queue);
     status.state.store(STATE_STOPPING, Ordering::Release);
     let finished = session.finish();
     let path = session.path.clone();
     let partial = session.partial.clone();
     let thumb = session.thumb.clone();
+    let root = thumb.parent().and_then(Path::parent).map(Path::to_path_buf);
     let stats = session.frame_stats();
     drop(session);
 
@@ -392,8 +491,10 @@ fn record(
                     "path": path.to_string_lossy(),
                     "durationMs": duration,
                     "reason": reason,
+                    "item": root.and_then(|root| super::capture::capture_entry(&root, &path, Some(duration))),
                 }),
             );
+            super::capture::keep_clips(app);
         }
         Err((e, kept)) => {
             if kept {
@@ -465,15 +566,12 @@ fn intended_name(partial_name: &str) -> Option<&str> {
     (attempt.parse::<usize>().is_ok() && name.ends_with(".mp4")).then_some(name)
 }
 
-// Renames a clip's thumbnail to match the clip's new name.
+// Renames a clip's thumbnail to match the clip's new name, its captures folder read from where the thumbnail sits.
 fn move_thumb(thumb: &Path, clip: &Path) {
-    let Some(name) = super::capture::thumb_path(Path::new(""), clip)
-        .file_name()
-        .map(|n| n.to_os_string())
-    else {
+    let Some(root) = thumb.parent().and_then(Path::parent) else {
         return;
     };
-    let target = thumb.with_file_name(name);
+    let target = super::capture::thumb_path(root, clip);
     if target != thumb && thumb.is_file() {
         if let Err(e) = std::fs::rename(thumb, &target) {
             log::debug!("recorder: could not move the thumbnail: {e}");
@@ -790,7 +888,7 @@ pub(super) fn target_bitrate(width: u32, height: u32, fps: u32, codec: &str, qua
 }
 
 // Returns the peak bitrate allowed for a target bitrate.
-fn peak_bitrate(bitrate: u32) -> u32 {
+pub(super) fn peak_bitrate(bitrate: u32) -> u32 {
     bitrate.saturating_mul(2).min(80_000_000)
 }
 
@@ -956,6 +1054,222 @@ pub(super) fn target_size(source: (u32, u32), wanted_height: u32) -> (u32, u32) 
     };
     let width = (height as u64 * source.0 as u64 / source.1.max(1) as u64) as u32;
     (width & !1, height & !1)
+}
+
+// ------------ Remuxing ------------
+// Copies already-encoded video and audio into a new MP4 without decoding it: the instant replay's in-memory
+// segments become a clip, and a saved clip is cut down to a shorter copy.
+
+pub(super) struct Segment {
+    pub(super) stream: IStream,
+    pub(super) first: i64,
+    pub(super) last: i64,
+    pub(super) bytes: u64,
+}
+
+pub(super) struct SendBox<T>(pub(super) T);
+
+unsafe impl<T> Send for SendBox<T> {}
+
+impl<T> SendBox<T> {
+    // Returns the boxed value, so a thread takes the whole box rather than its field.
+    pub(super) fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+// Returns how many bytes a finished in-memory segment holds.
+pub(super) unsafe fn stream_len(stream: &IStream) -> Result<u64, String> {
+    let mut len = 0u64;
+    stream.Seek(0, STREAM_SEEK_END, Some(&mut len)).map_err(|e| e.to_string())?;
+    stream.Seek(0, STREAM_SEEK_SET, None).map_err(|e| e.to_string())?;
+    Ok(len)
+}
+
+// Opens a source reader over an in-memory MP4 segment.
+unsafe fn memory_reader(stream: &IStream) -> Result<IMFSourceReader, String> {
+    stream.Seek(0, STREAM_SEEK_SET, None).map_err(|e| e.to_string())?;
+    let bytes = create_byte_stream(stream)?;
+    if let Ok(described) = bytes.cast::<IMFAttributes>() {
+        let _ = described.SetString(&MF_BYTESTREAM_CONTENT_TYPE, windows::core::w!("video/mp4"));
+    }
+    let attrs = create_attributes(1)?;
+    create_stream_reader(&bytes, &attrs).map_err(|e| format!("could not read the replay: {e}"))
+}
+
+// Creates an MP4 writer for a file that takes samples as they are, without an encoder.
+unsafe fn passthrough_writer(path: &Path) -> Result<IMFSinkWriter, String> {
+    let attrs = create_attributes(1)?;
+    attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4).map_err(|e| e.to_string())?;
+    create_sink_writer(&crate::backend::system::process::wide_path(path), &attrs)
+        .map_err(|e| format!("could not create the clip: {e}"))
+}
+
+// Adds a stream to the writer that copies samples of the reader's stream unchanged.
+unsafe fn copy_stream(reader: &IMFSourceReader, index: u32, writer: &IMFSinkWriter) -> Result<u32, String> {
+    let native = reader.GetNativeMediaType(index, 0).map_err(|e| e.to_string())?;
+    let stream = writer.AddStream(&native).map_err(|e| format!("could not copy the stream: {e}"))?;
+    writer.SetInputMediaType(stream, &native, None).map_err(|e| format!("could not copy the stream: {e}"))?;
+    Ok(stream)
+}
+
+// Reads the next sample of a reader: its stream, whether that stream ended, its time and the sample.
+unsafe fn next_sample(reader: &IMFSourceReader, index: u32) -> Result<(u32, bool, i64, Option<IMFSample>), String> {
+    let (mut actual, mut flags, mut stamp, mut sample) = (0u32, 0u32, 0i64, None);
+    reader
+        .ReadSample(index, 0, Some(&mut actual), Some(&mut flags), Some(&mut stamp), Some(&mut sample))
+        .map_err(|e| format!("could not read the video: {e}"))?;
+    if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+        return Err("could not read the video".to_string());
+    }
+    Ok((actual, flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0, stamp, sample))
+}
+
+// Writes mixed stereo PCM to an encoding audio stream in one second chunks from the clip's start.
+unsafe fn write_pcm(writer: &IMFSinkWriter, stream: u32, pcm: &[i16]) -> Result<(), String> {
+    let rate = super::recorder_session::SAMPLE_RATE as u64;
+    let channels = super::recorder_session::CHANNELS as usize;
+    let mut written = 0u64;
+    for part in pcm.chunks(AUDIO_CHUNK_FRAMES * channels) {
+        let frames = (part.len() / channels) as u64;
+        let (time, duration) = (written * 10_000_000 / rate, frames * 10_000_000 / rate);
+        super::recorder_session::write_pcm_sample(writer, stream, part, time, duration)?;
+        written += frames;
+    }
+    Ok(())
+}
+
+// Joins the replay's segments into a clip with the audio of the same span, returning its length in milliseconds.
+pub(super) unsafe fn join_segments(segments: &[&Segment], fps: u32, audio: &[i16], path: &Path) -> Result<u64, String> {
+    let first = segments.first().ok_or("the replay holds nothing yet")?;
+    let ticks = 10_000_000i64 / fps.max(1) as i64;
+    let writer = passthrough_writer(path)?;
+    let video = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+    let stream = copy_stream(&memory_reader(&first.stream)?, video, &writer)?;
+    let sound = match audio.is_empty() {
+        true => None,
+        false => Some(super::recorder_session::Session::add_audio(&writer)?),
+    };
+    writer.BeginWriting().map_err(|e| format!("could not start writing the clip: {e}"))?;
+    for segment in segments {
+        let reader = memory_reader(&segment.stream)?;
+        let offset = (segment.first - first.first) * ticks;
+        loop {
+            let (_, ended, stamp, sample) = next_sample(&reader, video)?;
+            let Some(sample) = sample else {
+                if ended {
+                    break;
+                }
+                continue;
+            };
+            sample.SetSampleTime(stamp + offset).map_err(|e| e.to_string())?;
+            writer.WriteSample(stream, &sample).map_err(|e| format!("could not write the clip: {e}"))?;
+            if ended {
+                break;
+            }
+        }
+    }
+    if let Some(stream) = sound {
+        write_pcm(&writer, stream, audio)?;
+    }
+    writer.Finalize().map_err(|e| format!("could not finish the clip: {e}"))?;
+    let last = segments.last().map_or(first.last, |s| s.last);
+    Ok(((last - first.first).max(0) as u64) * 1000 / fps.max(1) as u64)
+}
+
+// Copies the part of a saved clip between two times into a new file beside it, returning the new file's path.
+pub(super) fn trim_clip(clip: &Path, start_ms: u64, end_ms: u64) -> Result<PathBuf, String> {
+    if end_ms <= start_ms {
+        return Err("The end of the cut must come after its start.".to_string());
+    }
+    let directory = clip.parent().ok_or("The clip has no folder.")?;
+    let stem = clip.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let target = super::capture::unique_path(directory, &format!("{stem} (trimmed).mp4"));
+    let partial = partial_path(&target, 0);
+    let made = unsafe {
+        let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let made = start_up().and_then(|()| {
+            let made = cut(clip, &partial, start_ms as i64 * 10_000, end_ms as i64 * 10_000);
+            shut_down();
+            made
+        });
+        if com {
+            CoUninitialize();
+        }
+        made
+    };
+    match made.and_then(|()| crate::backend::system::fs_util::finalize_replace(&partial, &target)) {
+        Ok(()) => Ok(target),
+        Err(e) => {
+            discard(&partial);
+            Err(format!("The clip could not be cut. {e}"))
+        }
+    }
+}
+
+// Copies every stream of a clip from the keyframe at or before the start up to the end into a new file.
+unsafe fn cut(clip: &Path, out: &Path, start: i64, end: i64) -> Result<(), String> {
+    let attrs = create_attributes(1)?;
+    let reader = create_source_reader(&crate::backend::system::process::wide_path(clip), &attrs)
+        .map_err(|e| format!("could not open the clip: {e}"))?;
+    let writer = passthrough_writer(out)?;
+    let mut streams = Vec::new();
+    let mut video = None;
+    for index in 0..8u32 {
+        let Ok(native) = reader.GetNativeMediaType(index, 0) else {
+            break;
+        };
+        if video.is_none() && native.GetGUID(&MF_MT_MAJOR_TYPE).is_ok_and(|major| major == MFMediaType_Video) {
+            video = Some(index);
+        }
+        let _ = reader.SetStreamSelection(index, true);
+        streams.push(copy_stream(&reader, index, &writer)?);
+    }
+    let video = video.ok_or("the clip has no video")?;
+    let position = windows::Win32::System::Com::StructuredStorage::PROPVARIANT::from(start.max(0));
+    reader.SetCurrentPosition(&GUID::zeroed(), &position).map_err(|e| format!("could not seek in the clip: {e}"))?;
+    writer.BeginWriting().map_err(|e| format!("could not start writing the clip: {e}"))?;
+
+    let any = MF_SOURCE_READER_ANY_STREAM.0 as u32;
+    let mut base = None;
+    let mut waiting = Vec::new();
+    let mut done = vec![false; streams.len()];
+    while !done.iter().all(|d| *d) {
+        let (index, ended, stamp, sample) = next_sample(&reader, any)?;
+        let Some(finished) = done.get_mut(index as usize) else { continue };
+        if ended {
+            *finished = true;
+        }
+        let Some(sample) = sample else { continue };
+        if stamp >= end {
+            *finished = true;
+            continue;
+        }
+        let Some(base) = base else {
+            if index != video {
+                waiting.push((index, stamp, sample));
+                continue;
+            }
+            base = Some(stamp);
+            let held = std::mem::take(&mut waiting).into_iter().filter(|(_, at, _)| *at >= stamp);
+            for (index, at, sample) in std::iter::once((index, stamp, sample)).chain(held) {
+                sample.SetSampleTime(at - stamp).map_err(|e| e.to_string())?;
+                writer
+                    .WriteSample(streams[index as usize], &sample)
+                    .map_err(|e| format!("could not write the clip: {e}"))?;
+            }
+            continue;
+        };
+        if stamp < base {
+            continue;
+        }
+        sample.SetSampleTime(stamp - base).map_err(|e| e.to_string())?;
+        writer.WriteSample(streams[index as usize], &sample).map_err(|e| format!("could not write the clip: {e}"))?;
+    }
+    if base.is_none() {
+        return Err("nothing lies between the two times".to_string());
+    }
+    writer.Finalize().map_err(|e| format!("could not finish the clip: {e}"))
 }
 
 // ------------ Clip Frames ------------
@@ -1131,6 +1445,9 @@ type CreateSourceReaderFn = unsafe extern "system" fn(
     *mut core::ffi::c_void,
     *mut *mut core::ffi::c_void,
 ) -> HRESULT;
+type CreateByteStreamFn = unsafe extern "system" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT;
+type CreateStreamReaderFn =
+    unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> HRESULT;
 
 struct Api {
     startup: StartupFn,
@@ -1143,6 +1460,8 @@ struct Api {
     create_dxgi_surface_buffer: CreateDxgiSurfaceBufferFn,
     create_sink_writer: CreateSinkWriterFn,
     create_source_reader: CreateSourceReaderFn,
+    create_byte_stream: CreateByteStreamFn,
+    create_stream_reader: CreateStreamReaderFn,
 }
 
 unsafe impl Send for Api {}
@@ -1183,6 +1502,8 @@ fn api() -> Option<&'static Api> {
                 b"MFCreateSourceReaderFromURL\0",
                 CreateSourceReaderFn
             ),
+            create_byte_stream: sym!(plat, b"MFCreateMFByteStreamOnStream\0", CreateByteStreamFn),
+            create_stream_reader: sym!(rw, b"MFCreateSourceReaderFromByteStream\0", CreateStreamReaderFn),
         })
     })
     .as_ref()
@@ -1302,6 +1623,24 @@ pub fn create_source_reader(path: &[u16], attrs: &IMFAttributes) -> Result<IMFSo
     unsafe { out(|api, p| (api.create_source_reader)(PCWSTR(path.as_ptr()), attrs_raw, p)) }
 }
 
+// Wraps a COM stream in a Media Foundation byte stream.
+pub fn create_byte_stream(stream: &IStream) -> Result<IMFByteStream, String> {
+    let raw = stream.as_raw();
+    unsafe { out(|api, p| (api.create_byte_stream)(raw, p)) }
+}
+
+// Creates a sink writer that writes into a byte stream, its container named by the attributes.
+pub fn create_stream_sink_writer(bytes: &IMFByteStream, attrs: &IMFAttributes) -> Result<IMFSinkWriter, String> {
+    let (bytes_raw, attrs_raw) = (bytes.as_raw(), attrs.as_raw());
+    unsafe { out(|api, p| (api.create_sink_writer)(PCWSTR::null(), bytes_raw, attrs_raw, p)) }
+}
+
+// Creates a source reader that reads from a byte stream.
+pub fn create_stream_reader(bytes: &IMFByteStream, attrs: &IMFAttributes) -> Result<IMFSourceReader, String> {
+    let (bytes_raw, attrs_raw) = (bytes.as_raw(), attrs.as_raw());
+    unsafe { out(|api, p| (api.create_stream_reader)(bytes_raw, attrs_raw, p)) }
+}
+
 // ------------ Tests ------------
 
 #[cfg(test)]
@@ -1417,21 +1756,27 @@ mod tests {
     #[test]
     fn toggles_while_starting_cancel_instead_of_replaying() {
         let (tx, rx) = std::sync::mpsc::channel();
-        assert_eq!(pending_while_starting(&rx), (false, false));
+        let mut queue = std::collections::VecDeque::new();
+        assert_eq!(pending_while_starting(&rx, &mut queue), (false, false));
 
         tx.send(toggle()).unwrap();
         tx.send(toggle()).unwrap();
-        assert_eq!(pending_while_starting(&rx), (true, false));
+        assert_eq!(pending_while_starting(&rx, &mut queue), (true, false));
         assert!(rx.try_recv().is_err(), "nothing is left to replay");
 
         tx.send(Command::Stop).unwrap();
-        assert_eq!(pending_while_starting(&rx), (true, false));
+        assert_eq!(pending_while_starting(&rx, &mut queue), (true, false));
+
+        tx.send(Command::SaveReplay).unwrap();
+        tx.send(Command::ReplayOff).unwrap();
+        assert_eq!(pending_while_starting(&rx, &mut queue), (false, false));
+        assert_eq!(queue.len(), 2, "replay commands wait for the clip to end");
 
         tx.send(Command::Shutdown).unwrap();
-        assert_eq!(pending_while_starting(&rx), (false, true));
+        assert_eq!(pending_while_starting(&rx, &mut queue), (false, true));
 
         drop(tx);
-        assert_eq!(pending_while_starting(&rx), (false, true));
+        assert_eq!(pending_while_starting(&rx, &mut queue), (false, true));
     }
 
     #[test]

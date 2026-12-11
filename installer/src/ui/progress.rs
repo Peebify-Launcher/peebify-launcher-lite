@@ -5,10 +5,12 @@
 use eframe::egui::{self, RichText};
 
 use super::widgets::{
-    action_row, bullet_row, card, detail_box, footer, link, paragraph, primary_button, progress_bar, secondary_button,
+    action_row, bullet_row, card, detail_box, footer, link, paragraph, percent_figure, progress_bar, secondary_button,
     wide_secondary_button, Tone, BAR_STEADY,
 };
-use super::{apply_theme, page_title, prewarm, text, tx, viewport, DANGER_TEXT, NOTICE};
+use super::{
+    apply_theme, page_title, prewarm, text, tx, viewport, DANGER_TEXT, NOTICE, PAGE_TITLE_GAP, PAGE_TITLE_SIZE,
+};
 
 // Folds an engine phase into the step the progress screen names, or nothing for silent ones.
 pub fn step_label(phase: &str) -> Option<&str> {
@@ -139,30 +141,17 @@ impl Pacer {
     }
 }
 
-// Draws a progress label with its percent on the right, leaving the percent out when unknown.
-pub fn progress_readout(ui: &mut egui::Ui, label: &str, percent: f32, label_size: f32, pct_size: f32) {
-    ui.horizontal(|row| {
-        row.label(RichText::new(label).size(label_size).color(tx(0.85)));
+// Draws the phase with a large percent on its right and the bar under them, leaving the percent out when unknown.
+pub fn progress_block(ui: &mut egui::Ui, id: &'static str, label: &str, percent: f32) {
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(egui::vec2(width, 35.0), egui::Layout::left_to_right(egui::Align::Max), |row| {
+        row.label(RichText::new(label).size(text::BASE).color(tx(0.85)));
         if percent >= 0.0 {
-            row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |row| {
-                row.label(
-                    RichText::new(format!("{}%", percent.round() as i32))
-                        .size(pct_size)
-                        .color(tx(0.55)),
-                );
-            });
+            row.with_layout(egui::Layout::right_to_left(egui::Align::Max), |row| percent_figure(row, percent));
         }
     });
-}
-
-// Draws the progress label, percent and bar as one block.
-pub fn progress_block(ui: &mut egui::Ui, id: &'static str, label: &str, percent: f32) {
-    ui.scope(|g| {
-        g.add_space(26.0);
-        progress_readout(g, label, percent, text::BASE, 12.0);
-        g.add_space(10.0);
-        progress_bar(g, egui::Id::unique(id), bar_fraction(percent), BAR_STEADY);
-    });
+    ui.add_space(12.0);
+    progress_bar(ui, egui::Id::unique(id), bar_fraction(percent), BAR_STEADY);
 }
 
 // Draws the warnings in a notice card that scrolls past the given height.
@@ -327,18 +316,18 @@ pub fn failure_page(
     note: Option<&str>,
     retry: bool,
 ) -> Option<Failure> {
-    page_title(ui, 12.0, title, 26.0);
+    page_title(ui, PAGE_TITLE_GAP, title, PAGE_TITLE_SIZE);
     let friendly = friendly_error(err);
     ui.scope(|g| {
         g.add_space(18.0);
         detail_box(g, Tone::Danger, "Details", err, 170.0);
         if !friendly.is_empty() {
             g.add_space(10.0);
-            paragraph(g, friendly, text::XS, tx(0.62), 400.0);
+            paragraph(g, friendly, 12.0, tx(0.62), 440.0);
         }
         if let Some(note) = note {
             g.add_space(10.0);
-            paragraph(g, note, text::XS, DANGER_TEXT, 400.0);
+            paragraph(g, note, 12.0, DANGER_TEXT, 440.0);
         }
     });
     failure_actions(ui, copied, err, retry)
@@ -365,12 +354,10 @@ pub fn failure_actions(
                 },
                 |right| {
                     if retry {
-                        again = primary_button(right, "Retry").clicked();
+                        again = secondary_button(right, "Retry").clicked();
                         right.add_space(10.0);
-                        close = secondary_button(right, "Close").clicked();
-                    } else {
-                        close = primary_button(right, "Close").clicked();
                     }
+                    close = secondary_button(right, "Close").clicked();
                 },
             );
         });

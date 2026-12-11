@@ -199,7 +199,7 @@ impl Key {
 }
 
 // ------------ The Cache ------------
-// Pictures no node shows stay for the session within 64 MiB of thumbnails and 128 MiB of large stills.
+// Pictures no node shows stay within 64 MiB of thumbnails and 128 MiB of large stills, half that on shared memory.
 // The two newest stills are always kept, and recent failures too, so a broken file is not decoded again.
 
 struct Picture {
@@ -247,8 +247,9 @@ struct Spare {
     used: u64,
 }
 
-// Returns the spare entries to drop, newest kept first, within the thumbnail, still and failure budgets.
-fn evictions(spares: &[Spare]) -> Vec<usize> {
+// Returns the spare entries to drop, newest kept first, within the thumbnail, still and failure budgets cut by share.
+fn evictions(spares: &[Spare], share: u64) -> Vec<usize> {
+    let (thumbnails, still_cap) = (THUMBNAILS / share.max(1), STILLS / share.max(1));
     let mut order: Vec<usize> = (0..spares.len()).collect();
     order.sort_by(|a, b| spares[*b].used.cmp(&spares[*a].used));
     let (mut bytes, mut stills, mut failures, mut full) = (0u64, 0usize, 0usize, false);
@@ -261,13 +262,13 @@ fn evictions(spares: &[Spare]) -> Vec<usize> {
             failures <= FAILURES
         } else if spare.large {
             stills += 1;
-            stills_full |= stills > FEWEST_STILLS && still_bytes + spare.bytes > STILLS;
+            stills_full |= stills > FEWEST_STILLS && still_bytes + spare.bytes > still_cap;
             if !stills_full {
                 still_bytes += spare.bytes;
             }
             !stills_full
         } else {
-            full |= bytes + spare.bytes > THUMBNAILS;
+            full |= bytes + spare.bytes > thumbnails;
             if !full {
                 bytes += spare.bytes;
             }
@@ -477,7 +478,7 @@ impl Images {
             self.entries.iter().filter_map(|(key, entry)| Some((key.clone(), entry.spare()?))).collect();
         let spares: Vec<Spare> = spare.iter().map(|(_, spare)| *spare).collect();
         let (mut slots, mut freed) = (Vec::new(), false);
-        for at in evictions(&spares) {
+        for at in evictions(&spares, devices::budget_share()) {
             if let Some(Entry { held: Held::Ready(picture), .. }) = self.entries.remove(&spare[at].0) {
                 slots.extend(picture.slot);
                 freed = true;
@@ -1468,17 +1469,19 @@ mod tests {
     fn spare_pictures_keep_the_newest_64_mib_of_thumbnails_128_mib_of_stills_and_the_newest_failures() {
         let mib = 1024 * 1024;
         let spares = [thumb(20 * mib, 5), thumb(20 * mib, 9), thumb(20 * mib, 1), thumb(8 * mib, 7), thumb(mib, 0)];
-        assert_eq!(evictions(&spares), [2, 4]);
-        assert!(evictions(&[thumb(THUMBNAILS, 3)]).is_empty());
-        assert_eq!(evictions(&[thumb(THUMBNAILS + 1, 3)]), [0]);
+        assert_eq!(evictions(&spares, 1), [2, 4]);
+        assert!(evictions(&[thumb(THUMBNAILS, 3)], 1).is_empty());
+        assert_eq!(evictions(&[thumb(THUMBNAILS + 1, 3)], 1), [0]);
+        assert_eq!(evictions(&[thumb(THUMBNAILS / 2 + 1, 3)], 2), [0], "a card sharing system memory keeps half");
+        assert!(evictions(&[thumb(THUMBNAILS / 2, 3)], 2).is_empty());
         let still = |bytes: u64, used| Spare { bytes: bytes * mib, large: true, failed: false, used };
-        assert_eq!(evictions(&[still(50, 1), still(50, 4), thumb(40 * mib, 2), still(50, 3)]), [0]);
-        assert!(evictions(&[still(20, 1), still(20, 2), still(20, 3), still(20, 4)]).is_empty());
-        assert_eq!(evictions(&[still(200, 1), still(200, 2), still(10, 0)]), [2]);
+        assert_eq!(evictions(&[still(50, 1), still(50, 4), thumb(40 * mib, 2), still(50, 3)], 1), [0]);
+        assert!(evictions(&[still(20, 1), still(20, 2), still(20, 3), still(20, 4)], 1).is_empty());
+        assert_eq!(evictions(&[still(200, 1), still(200, 2), still(10, 0)], 1), [2]);
         let failed = |used| Spare { bytes: 0, large: false, failed: true, used };
         let many: Vec<Spare> = (0..FAILURES as u64 + 2).map(failed).collect();
-        assert_eq!(evictions(&many), [0, 1]);
-        assert!(evictions(&[]).is_empty());
+        assert_eq!(evictions(&many, 1), [0, 1]);
+        assert!(evictions(&[], 1).is_empty());
         assert!(large((512, 512)) && large((1280, 720)) && !large((511, 512)) && !large((414, 162)));
     }
 

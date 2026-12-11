@@ -1106,9 +1106,12 @@ impl control::FileHooks for FileProgress {
 pub(in crate::backend) const STAGE_DIR: &str = ".peebify-predownload";
 const STATE_FILE: &str = "stage.json";
 const OFFER_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+const TAGGED_TTL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 
 static OFFERS: http::TtlCache<Value> = http::TtlCache::new(OFFER_TTL, 32);
+static TAGGED: http::TtlCache<(String, Value)> = http::TtlCache::new(TAGGED_TTL, 64);
 static GAPS: http::TtlCache<Value> = http::TtlCache::new(OFFER_TTL, 32);
+static PACKAGED: http::TtlCache<bool> = http::TtlCache::new(OFFER_TTL, 32);
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct State {
@@ -1190,10 +1193,20 @@ fn stagings(dir: &Path) -> Vec<(PathBuf, Option<String>)> {
         .collect()
 }
 
+// Tells whether the game folder holds a finished staging, one that waits for its version to be released.
+pub(in crate::backend) fn holds_finished_staging(dir: &Path) -> bool {
+    stagings(dir).into_iter().any(|(root, _)| Stage { root }.state().is_some_and(|state| state.done))
+}
+
+// Tells whether the game folder holds a finished staging of exactly this version.
+pub(in crate::backend) fn staged_done(dir: &Path, version: &str) -> bool {
+    Stage::at(dir, version).is_done(version)
+}
+
 // Removes the stagings the rule does not keep, and the staging folder itself once it is empty.
-fn prune_with(dir: &Path, keep: impl Fn(&str) -> bool) {
+fn prune_with(dir: &Path, keep: impl Fn(Option<&str>) -> bool) {
     for (root, version) in stagings(dir) {
-        if version.as_deref().is_some_and(&keep) {
+        if keep(version.as_deref()) {
             continue;
         }
         let named = version.as_deref().unwrap_or("an unknown version");
@@ -1208,32 +1221,45 @@ fn prune_with(dir: &Path, keep: impl Fn(&str) -> bool) {
 // Removes every staging in the game folder except the one for the given version, off the async thread.
 pub(super) async fn keep_only(dir: &Path, version: &str) {
     let (dir, version) = (dir.to_path_buf(), version.to_string());
-    let _ = host::spawn_blocking(move || prune_with(&dir, |staged| staged == version)).await;
+    let _ = host::spawn_blocking(move || prune_with(&dir, |staged| staged == Some(version.as_str()))).await;
 }
 
-// Removes the stagings of versions the installed one has reached, keeping newer ones for their update.
+// Removes the stagings of versions the installed one has reached, keeping newer ones and any still being started.
 pub(super) async fn drop_reached(dir: &Path, installed: Option<String>) {
     let dir = dir.to_path_buf();
     let _ = host::spawn_blocking(move || {
-        prune_with(&dir, |staged| installed.as_deref().is_none_or(|installed| is_version_newer(staged, installed)))
+        let ahead = |staged: &str| installed.as_deref().is_none_or(|installed| is_version_newer(staged, installed));
+        prune_with(&dir, |staged| staged.is_none_or(ahead))
     })
     .await;
 }
 
-// Removes the game folder's whole pre-download staging, off the async thread.
-pub(super) async fn forget(dir: &Path) {
-    let dir = dir.to_path_buf();
-    let _ = host::spawn_blocking(move || prune_with(&dir, |_| false)).await;
+// Removes, once an update is sealed, every staging the installed version reached or that names no version.
+pub(super) async fn settle(dir: &Path, installed: &str) {
+    if installed.trim().is_empty() {
+        return;
+    }
+    let (dir, installed) = (dir.to_path_buf(), installed.to_string());
+    let _ = host::spawn_blocking(move || {
+        prune_with(&dir, |staged| staged.is_some_and(|staged| is_version_newer(staged, &installed)))
+    })
+    .await;
 }
 
 // ------------ Update Day ------------
-// An update to the staged version reads its chunks from the staging first, takes the staged patches as already
-// fetched, and moves in each staged file that checks out. Anything missing still comes from the network.
+// An update reads hash-checked chunks from every staging, its own first, but takes only its own patches and files.
+// The stagings the new version reached are removed only once the update is sealed.
 
-// Points the manifest's chunked files at the staged chunks, so they are read from disk before the network.
-pub(super) fn attach_chunks(manifest: &mut Manifest, stage: &Stage) -> bool {
-    let chunks = stage.chunks();
-    if !chunks.is_dir() {
+// Returns the staged chunk folders in the game folder, the given version's first.
+pub(super) fn staged_chunk_dirs(dir: &Path, version: &str) -> Vec<PathBuf> {
+    let own = Stage::at(dir, version).chunks();
+    let others = stagings(dir).into_iter().map(|(root, _)| Stage { root }.chunks()).filter(|chunks| *chunks != own);
+    std::iter::once(own.clone()).chain(others).filter(|chunks| chunks.is_dir()).collect()
+}
+
+// Points the manifest's chunked files at the staged chunk folders, so they are read from disk before the network.
+pub(super) fn attach_chunks(manifest: &mut Manifest, chunk_dirs: Vec<PathBuf>) -> bool {
+    if chunk_dirs.is_empty() {
         return false;
     }
     let mut stores: HashMap<*const Store, Arc<Store>> = HashMap::new();
@@ -1243,7 +1269,7 @@ pub(super) fn attach_chunks(manifest: &mut Manifest, stage: &Stage) -> bool {
             continue;
         };
         let local = Arc::clone(stores.entry(Arc::as_ptr(store)).or_insert_with(|| {
-            Arc::new(Store { prefix: store.prefix.clone(), compressed: store.compressed, local: Some(chunks.clone()) })
+            Arc::new(Store { prefix: store.prefix.clone(), compressed: store.compressed, local: chunk_dirs.clone() })
         }));
         entry.source = Source::Chunks { store: local, chunks: Arc::clone(list) };
     }
@@ -1267,9 +1293,15 @@ pub(super) async fn place_patches(dir: &Path, stage: &Stage) -> usize {
             if let Some(parent) = dest.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            match finalize_replace(&path, &dest) {
-                Ok(()) => placed += 1,
-                Err(e) => log::warn!("A pre-downloaded patch could not be put in place, so it is fetched again: {e}"),
+            if let Err(e) = finalize_replace(&path, &dest) {
+                log::warn!("A pre-downloaded patch could not be put in place, so it is fetched again: {e}");
+                continue;
+            }
+            placed += 1;
+            // A rename keeps the old modified time, and the start-up sweep removes stray patch files a week old.
+            let touched = std::fs::OpenOptions::new().write(true).open(&dest);
+            if let Err(e) = touched.and_then(|file| file.set_modified(std::time::SystemTime::now())) {
+                log::debug!("The placed patch {} keeps its old modified time: {e}", dest.display());
             }
         }
         placed
@@ -1340,8 +1372,8 @@ pub(super) async fn place_files<S: Steps + ?Sized>(
 }
 
 // ------------ The Offer ------------
-// Whether a pre-download is open for the installed game, the version it leads to, roughly what it fetches and whether
-// the staging already holds it. Answers are kept a while, and a staging the offer no longer leads to is removed.
+// Whether a pre-download is open for the installed game, its version, rough size and whether it is staged. Answers
+// are kept a while, an open one for hours per version. A look removes only stagings the installed game reached.
 
 // Returns roughly what a pre-download fetches from the install record alone, or nothing when the record is empty.
 pub(super) fn estimate(dir: &Path, manifest: &Manifest) -> Option<u64> {
@@ -1380,16 +1412,32 @@ pub(super) fn estimate(dir: &Path, manifest: &Manifest) -> Option<u64> {
 // Forgets the game's cached pre-download offer and patch gap so the next look asks its publisher again.
 pub(super) fn forget_offer(profile_id: &str) {
     OFFERS.remove(profile_id);
+    TAGGED.remove(profile_id);
     GAPS.remove(profile_id);
+    PACKAGED.remove(profile_id);
+}
+
+// Returns an open offer kept for the installed and live versions, with whether it is staged read again from disk.
+async fn tagged_offer(profile_id: &str, tag: &str, dir: &Path) -> Option<Value> {
+    let (_, mut answer) = TAGGED.get(profile_id).filter(|(kept, _)| kept == tag)?;
+    let (path, version) = (dir.to_path_buf(), answer["version"].as_str()?.to_string());
+    answer["done"] = json!(host::spawn_blocking(move || staged_done(&path, &version)).await.unwrap_or(false));
+    log::debug!("{profile_id}: the pre-download offer kept for {tag} is used again.");
+    Some(answer)
 }
 
 // Returns the pre-download open for the installed game, with its version, size and whether it is staged, or null.
-pub(in crate::backend) async fn offer(app: &App, profile: &'static Value, dir: &Path) -> Value {
+pub(in crate::backend) async fn offer(app: &App, profile: &'static Value, dir: &Path, live: &str) -> Value {
     let profile_id = game_profiles::profile_id(profile).to_string();
     if let Some(known) = OFFERS.get(&profile_id) {
         return known;
     }
     let publisher = manifest::publisher(profile);
+    let tag = format!("{}>{live}", publisher.installed_version(dir).unwrap_or_default());
+    if let Some(known) = tagged_offer(&profile_id, &tag, dir).await {
+        OFFERS.set(&profile_id, known.clone());
+        return known;
+    }
     let core = JobCore::new(app.clone(), JobKind::Install, profile);
     let cx = Cx { app, profile, dir, purpose: JobKind::Install, job: TransferJob::new(&core, dir, None).shared() };
     let found = match publisher.predownload(&cx).await {
@@ -1403,11 +1451,13 @@ pub(in crate::backend) async fn offer(app: &App, profile: &'static Value, dir: &
     let ahead = |next: &Manifest| installed.as_deref().is_some_and(|known| is_version_newer(&next.version, known));
     let answer = match found.filter(ahead) {
         Some(next) => {
-            keep_only(dir, &next.version).await;
+            drop_reached(dir, installed.clone()).await;
             let version = next.version.clone();
             let sized = move || (estimate(&path, &next), Stage::at(&path, &next.version).is_done(&next.version));
             let (bytes, done) = host::spawn_blocking(sized).await.unwrap_or((None, false));
-            json!({ "version": version, "downloadBytes": bytes, "done": done })
+            let answer = json!({ "version": version, "downloadBytes": bytes, "done": done });
+            TAGGED.set(&profile_id, (tag, answer.clone()));
+            answer
         }
         None => {
             drop_reached(dir, installed).await;
@@ -1438,6 +1488,7 @@ pub(in crate::backend) async fn patch_gap(app: &App, profile: &'static Value, di
             return Value::Null;
         }
     };
+    PACKAGED.set(&profile_id, !next.containers.is_empty());
     let answer = if next.unpatched {
         let (path, version) = (dir.to_path_buf(), next.version.clone());
         match host::spawn_blocking(move || whole_share(&path, &next)).await.ok().flatten() {
@@ -1452,6 +1503,11 @@ pub(in crate::backend) async fn patch_gap(app: &App, profile: &'static Value, di
     };
     GAPS.set(&profile_id, answer.clone());
     answer
+}
+
+// Tells whether the game's update, as last sized, comes in packages, or nothing when it was not sized lately.
+pub(in crate::backend) fn packaged_update(profile_id: &str) -> Option<bool> {
+    PACKAGED.get(profile_id)
 }
 
 // Returns what an unpatched update fetches when that is at least half of the whole game, or nothing.
@@ -1889,7 +1945,7 @@ mod tests {
         old.save(&state("1.1")).unwrap();
         next.save(&state("1.2")).unwrap();
         assert!(next.is_done("1.2") && !next.is_done("1.3"));
-        prune_with(dir.path(), |version| version == "1.2");
+        prune_with(dir.path(), |version| version == Some("1.2"));
         assert!(old.state().is_none());
         assert_eq!(next.state(), Some(state("1.2")));
         prune_with(dir.path(), |_| false);
@@ -1900,7 +1956,7 @@ mod tests {
     fn chunked_files_read_the_staged_chunks_first_through_one_shared_store() {
         let dir = TempDir::new("stage-chunks");
         let stage = Stage::at(dir.path(), "2.0");
-        let store = Arc::new(Store { prefix: "https://cdn.example.com/c".into(), compressed: true, local: None });
+        let store = Arc::new(Store { prefix: "https://cdn.example.com/c".into(), compressed: true, local: Vec::new() });
         let chunked = |path: &str| Entry {
             path: path.into(),
             size: 4,
@@ -1909,9 +1965,13 @@ mod tests {
             live: false,
         };
         let mut manifest = Manifest { entries: vec![chunked("a"), chunked("b")], ..Manifest::default() };
-        assert!(!attach_chunks(&mut manifest, &stage), "nothing is staged yet");
+        assert!(!attach_chunks(&mut manifest, staged_chunk_dirs(dir.path(), "2.0")), "nothing is staged yet");
+        let retagged = Stage::at(dir.path(), "1.9");
+        std::fs::create_dir_all(retagged.chunks()).unwrap();
+        assert_eq!(staged_chunk_dirs(dir.path(), "2.0"), vec![retagged.chunks()], "another version's chunks count");
         std::fs::create_dir_all(stage.chunks()).unwrap();
-        assert!(attach_chunks(&mut manifest, &stage));
+        assert_eq!(staged_chunk_dirs(dir.path(), "2.0"), vec![stage.chunks(), retagged.chunks()], "its own go first");
+        assert!(attach_chunks(&mut manifest, staged_chunk_dirs(dir.path(), "2.0")));
         let stores: Vec<&Arc<Store>> = manifest
             .entries
             .iter()
@@ -1920,7 +1980,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(stores[0].local.as_deref(), Some(stage.chunks().as_path()));
+        assert_eq!(stores[0].local, vec![stage.chunks(), retagged.chunks()]);
         assert_eq!(&*stores[0].prefix, "https://cdn.example.com/c");
         assert!(Arc::ptr_eq(stores[0], stores[1]));
     }

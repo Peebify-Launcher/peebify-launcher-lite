@@ -161,7 +161,7 @@ pub(super) fn stopped(stop: PlanStop) -> Outcome {
 // ------------ Planning ------------
 // D3D11 covers each shader once, leaving out DXIL and SM 5.1. D3D12 keeps recorded and learned pipelines.
 // Both fit the driver's fixed cache, counted in the game's own bytes per item, a state object as six.
-pub const PLANNER_VERSION: u32 = 5;
+pub const PLANNER_VERSION: u32 = 6;
 
 // Gives the caps the game's cache bytes per item: measured, else its profile's, else the vendor's.
 pub(super) fn sized_caps(dir: &Path, caps: Caps) -> Caps {
@@ -280,7 +280,7 @@ impl Library {
         Err(stop)
     }
 
-    // Plans the D3D12 or D3D11 items once, from the whole library or from recorded shaders alone.
+    // Plans the D3D12, Vulkan or D3D11 items once, from the whole library or from recorded shaders alone.
     fn plan_api(
         &self,
         api: &str,
@@ -291,6 +291,7 @@ impl Library {
     ) -> Result<(Plan, bool), PlanStop> {
         let layouts = caps.vs_needs_layouts.then(|| self.layouts());
         match (api, recorded_only) {
+            ("vulkan", _) => Ok((self.plan_vulkan(budget)?, recorded_only)),
             ("dx12", _) => {
                 let cap = caps.plan_cap();
                 let plan = self.plan_d3d12(cap, ray_tracing, budget)?;
@@ -307,6 +308,19 @@ impl Library {
                 Ok((self.within_cap(plan, caps.d3d11_plan_cap()), true))
             }
         }
+    }
+
+    // Plans every recorded Vulkan pipeline whose shaders, layout, render pass and device were all kept.
+    fn plan_vulkan(&self, budget: &mut PlanBudget) -> Result<Plan, PlanStop> {
+        let (mut items, mut left_out) = (Vec::new(), LeftOut::default());
+        for item in self.vulkan_pipelines() {
+            budget.tick()?;
+            match item.keys().iter().all(|key| self.blob(key).is_some()) {
+                true => keep(&mut items, item.clone(), budget)?,
+                false => left_out.incomplete += 1,
+            }
+        }
+        Ok(Plan { items, left_out, variants: 0 })
     }
 
     // Drops pipelines whose pixel shader writes the stencil reference when this GPU cannot build them.

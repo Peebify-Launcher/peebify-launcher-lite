@@ -21,7 +21,7 @@ const FILM_BYTES: u64 = 160 * 1024 * 1024;
 const BEHIND: Duration = Duration::from_secs(1);
 
 // ------------ Films And Their Budget ------------
-// Held reels upload their later frames as surfaces, kept to 160 MiB across pictures, oldest unshown first.
+// Held reels upload later frames as surfaces, within 160 MiB across pictures (80 on shared memory), oldest out first.
 // A reel that still does not fit, or fails to upload, plays streamed, so it never turns into a still.
 
 enum Reeled {
@@ -37,19 +37,19 @@ pub(crate) struct Film {
 }
 
 // Returns which spare films to drop so new frames fit the budget, or none when they cannot fit.
-pub(crate) fn making_room(films: &[(u64, bool, u64)], bytes: u64) -> Option<Vec<usize>> {
+pub(crate) fn making_room(films: &[(u64, bool, u64)], bytes: u64, budget: u64) -> Option<Vec<usize>> {
     let mut held: u64 = films.iter().map(|film| film.0).sum();
     let mut spare: Vec<usize> = (0..films.len()).filter(|at| films[*at].1).collect();
     spare.sort_by_key(|at| films[*at].2);
     let mut gone = Vec::new();
     for at in spare {
-        if held + bytes <= FILM_BYTES {
+        if held + bytes <= budget {
             break;
         }
         held -= films[at].0;
         gone.push(at);
     }
-    (held + bytes <= FILM_BYTES).then_some(gone)
+    (held + bytes <= budget).then_some(gone)
 }
 
 impl Images {
@@ -66,7 +66,7 @@ impl Images {
             })
             .collect();
         let sizes: Vec<(u64, bool, u64)> = films.iter().map(|(_, film)| *film).collect();
-        let Some(gone) = making_room(&sizes, bytes) else {
+        let Some(gone) = making_room(&sizes, bytes, FILM_BYTES / devices::budget_share()) else {
             return (false, Vec::new());
         };
         let mut slots = Vec::new();

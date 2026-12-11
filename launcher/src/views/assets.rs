@@ -61,8 +61,10 @@ const FILES: &[(&str, &[u8])] = embedded![
     "icons/honkai3d.webp",
     "icons/honkaistarrail.webp",
     "icons/nte.webp",
+    "icons/petitplanet.webp",
     "icons/punishing.webp",
     "icons/re1999.webp",
+    "icons/silverpalace.webp",
     "icons/socials/accounts.webp",
     "icons/socials/lunite.webp",
     "icons/taimanin.webp",
@@ -77,8 +79,10 @@ const FILES: &[(&str, &[u8])] = embedded![
     "icons/wallpaper_hi3_noneanimated.webp",
     "icons/wallpaper_honkaistarrail_noneanimated.webp",
     "icons/wallpaper_nte_noneanimated.webp",
+    "icons/wallpaper_petitplanet_noneanimated.webp",
     "icons/wallpaper_pgr_noneanimated.webp",
     "icons/wallpaper_re1999_noneanimated.webp",
+    "icons/wallpaper_silverpalace_noneanimated.webp",
     "icons/wallpaper_taimanin_noneanimated.webp",
     "icons/wallpaper_wuwa_noneanimated.webp",
     "icons/wallpaper_zzz_noneanimated.webp",
@@ -528,6 +532,13 @@ pub const SCROLL_TEXT: &[&str] = &[
     "M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3",
 ];
 pub const SEARCH: &[&str] = &["m21 21-4.34-4.34", "M3 11a8 8 0 1 0 16 0a8 8 0 1 0 -16 0Z"];
+pub const SCISSORS: &[&str] = &[
+    "M3 6a3 3 0 1 0 6 0a3 3 0 1 0 -6 0Z",
+    "M8.12 8.12 12 12",
+    "M20 4 8.12 15.88",
+    "M3 18a3 3 0 1 0 6 0a3 3 0 1 0 -6 0Z",
+    "M14.8 14.8 20 20",
+];
 pub const SETTINGS: &[&str] = &[
     "M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915",
     "M9 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0Z",
@@ -951,7 +962,7 @@ pub fn wallpaper_for(id: GameId, slice: Option<&MediaSlice>, remote: Option<&Rem
 // many screens wait, a cap on each picture's size, and a small cache of recent pictures held to a total size.
 
 const MAX_IMAGE_BYTES: usize = 12 * 1024 * 1024;
-const MAX_CACHE_BYTES: usize = 48 * 1024 * 1024;
+const MAX_CACHE_BYTES: usize = 24 * 1024 * 1024;
 
 // ------------ Cache ------------
 // Recent pictures by address, the least recently used dropped first once the total passes the cap, and all of them

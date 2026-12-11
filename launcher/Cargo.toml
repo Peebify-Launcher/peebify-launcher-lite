@@ -1,6 +1,6 @@
 [package]
 name = "peebify-launcher"
-version = "5.3.5"
+version = "5.4.4"
 description = "Peebify Launcher (native Windows UI, Rust backend)"
 authors = ["Peebify"]
 license = "GPL-3.0-only"
@@ -42,6 +42,7 @@ url = "2"
 open = { version = "5", features = ["shellexecute-on-windows"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy", "stream", "json", "gzip", "http2"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "0.17"
 bytes = "1"
 flate2 = "1"
 deflate64 = "0.1"
@@ -57,7 +58,7 @@ semver = "1"
 ed25519-dalek = "3"
 hex = "0.4"
 p384 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 
 peebify-helpers = { path = "../helpers", default-features = false }
 peebify-transfer = { path = "src/transfer" }
@@ -83,6 +84,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell",
     "Win32_Security",
     "Win32_System_Registry",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Accessibility",
     "Win32_UI_Input_KeyboardAndMouse",
@@ -117,6 +121,8 @@ windows = { version = "0.62", features = [
     "Graphics_DirectX_Direct3D11",
     "Data_Xml_Dom",
     "Foundation",
+    "Networking",
+    "Networking_Connectivity",
     "UI_Notifications",
 ] }
 winreg = "0.56"

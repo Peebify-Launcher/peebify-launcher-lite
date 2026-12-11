@@ -333,6 +333,8 @@ const KNOWN_FLAGS: &[&str] = &[
     "vcredist",
     "update",
     "stage",
+    "recover",
+    "failed-update",
     "no-relaunch",
     "help",
     "?",
@@ -449,6 +451,9 @@ fn main() {
         }
         if flag(&args, "update") {
             exit_with(update::main(&args, silent));
+        }
+        if flag(&args, "recover") {
+            exit_with(update::recover_main(&args));
         }
         let Some(_instance) = win::claim_single_instance() else {
             ilog!("another copy of setup is already running");

@@ -26,12 +26,13 @@ use crate::views::ipc::{
     get_mods_master_enabled, get_mods_status, get_network_status, get_overlay_config, get_overlay_status, get_playtime,
     get_settings, get_wallpaper_media, get_window_maximized, list_captures, list_mod_profiles, list_mods,
     rename_mod_profile, save_game_icon, save_library, save_wallpaper, set_config_value, set_favourite,
-    set_mod_profile_members, set_setting, strings, update_info, updater_auto_install, updater_install_and_restart,
-    AppInfo, ApplyProfileResult, AutoInstall, BuildType, CaptureList, CloudStatus, Customization, FpsUnlockStatus,
-    GameInfo, GameLinks, GameUpdateVersions, LibraryConfig, LibraryRead, LoaderSetting, MediaItem, MediaSlice, ModEntry,
-    ModProfile, ModProfileList, ModProgress, ModSourceKind, ModUpdate, ModsStatus, OverlayConfig, OverlayStatus,
-    PendingInstall, PlaytimeData, ProfileCounts, QueueJob, RemoteMedia, ShaderGameStatus, ShaderJob, ShaderOverview,
-    ShaderPhase, ShaderQueueState, UpdateInfo, UpdatePhase, UpdateSnapshot, VoicePackLanguage, ENDED_PHASES,
+    set_mod_profile_members, set_setting, strings, take_whats_new, update_info, updater_auto_install,
+    updater_install_and_restart, AppInfo, ApplyProfileResult, AutoInstall, BuildType, CaptureList, CloudStatus,
+    Customization, FpsUnlockStatus, GameInfo, GameLinks, GameUpdateVersions, LibraryConfig, LibraryRead, LoaderSetting,
+    MediaItem, MediaSlice, ModEntry, ModProfile, ModProfileList, ModProgress, ModSourceKind, ModUpdate, ModsStatus,
+    OverlayConfig, OverlayStatus, PendingInstall, PlaytimeData, ProfileCounts, QueueJob, RemoteMedia, ShaderGameStatus,
+    ShaderJob, ShaderOverview, ShaderPhase, ShaderQueueState, UpdateInfo, UpdatePhase, UpdateSnapshot,
+    VoicePackLanguage, ENDED_PHASES,
 };
 use crate::views::shader_data::{listed_rates, next_rates, same_queue, RateHistory};
 use crate::views::text::{now_ms, t, tv, Arg, TimeFormat};
@@ -2134,6 +2135,13 @@ pub struct Confirm {
 }
 
 #[derive(Clone)]
+pub struct ConfirmExtra {
+    pub label: String,
+    pub run: Run,
+    pub on_cancel: Run,
+}
+
+#[derive(Clone)]
 pub enum Modal {
     Confirm(Confirm),
     Install(GameId),
@@ -2143,6 +2151,7 @@ pub enum Modal {
 pub struct ModalStore {
     pub modal: Option<Modal>,
     pub listed: Vec<String>,
+    pub extra: Option<ConfirmExtra>,
     install_token: u64,
 }
 
@@ -2150,12 +2159,19 @@ pub struct ModalStore {
 pub fn open(stores: &mut Stores, modal: Modal) {
     stores.modal.modal = Some(modal);
     stores.modal.listed.clear();
+    stores.modal.extra = None;
     stores.changed.insert(Changed::MODAL);
 }
 
 // Opens a confirm box in place of any open dialog.
 pub fn open_confirm(stores: &mut Stores, confirm: Confirm) {
     open(stores, Modal::Confirm(confirm));
+}
+
+// Opens a confirm box with a second choice beside its confirm button and a run for closing it without a choice.
+pub fn open_extra_confirm(stores: &mut Stores, confirm: Confirm, extra: ConfirmExtra) {
+    open(stores, Modal::Confirm(confirm));
+    stores.modal.extra = Some(extra);
 }
 
 // Opens a confirm box that shows a scrolling list of lines under its message.
@@ -2232,6 +2248,7 @@ pub struct Notification {
     pub read: bool,
     pub action: Option<NotifAction>,
     pub key: Option<String>,
+    pub target: Option<Target>,
 }
 
 #[derive(Clone)]
@@ -2241,15 +2258,16 @@ pub struct Notice {
     pub text: String,
     pub action: Option<NotifAction>,
     pub key: Option<String>,
+    pub target: Option<Target>,
 }
 
 impl Notice {
     // Makes a notice of the given type with no action and no key.
     pub fn new(kind: NotifType, title: String, text: String) -> Notice {
-        Notice { kind, title, text, action: None, key: None }
+        Notice { kind, title, text, action: None, key: None, target: None }
     }
 
-    // Sets the key that lets repeated errors of one source fold together.
+    // Sets the key under which a newer notice replaces an older one of any kind.
     pub fn key(mut self, key: Option<String>) -> Notice {
         self.key = key;
         self
@@ -2260,11 +2278,31 @@ impl Notice {
         self.action = Some(NotifAction { label, run });
         self
     }
+
+    // Sets the page, and maybe the game, a click on the notice's row opens.
+    pub fn target(mut self, view: View, game: Option<GameId>) -> Notice {
+        self.target = Some(Target { view, game });
+        self
+    }
 }
 
-// Builds the notification key for a game's failed download job.
-pub fn job_failure_key(game_id: &str) -> String {
-    format!("job-failure:{game_id}")
+// Builds the notification key a game's job work and outcome share, so each replaces the one before.
+pub fn job_key(game_id: &str) -> String {
+    format!("job:{game_id}")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub view: View,
+    pub game: Option<GameId>,
+}
+
+// Adds the notice for a game's job under way, which the job's outcome replaces later.
+pub fn job_working(stores: &mut Stores, id: GameId, title: String, text: String) {
+    let key = Some(job_key(id.as_str()));
+    let notice = Notice::new(NotifType::Progress, title, text).key(key).target(View::Downloads, Some(id));
+    stores.notifications.push(notice, now_ms());
+    stores.changed.insert(Changed::NOTIFICATIONS);
 }
 
 #[derive(Default)]
@@ -2273,6 +2311,8 @@ pub struct Notifications {
     pub toasts: Vec<Notification>,
     pub open: bool,
     made: u64,
+    pub rev: u64,
+    saved: u64,
 }
 
 impl Notifications {
@@ -2282,6 +2322,11 @@ impl Notifications {
         self.made
     }
 
+    // Marks the list changed, so the next turn keeps it on disk.
+    fn touch(&mut self) {
+        self.rev += 1;
+    }
+
     // Adds a toast and drops the oldest ones past the toast limit.
     fn add_toast(&mut self, item: Notification) {
         self.toasts.push(item);
@@ -2289,7 +2334,7 @@ impl Notifications {
         self.toasts.drain(..over);
     }
 
-    // Adds a notice to the list, with a toast while the panel is closed, skipping repeated errors.
+    // Adds a notice with a toast while the panel is shut, replacing one under its key and skipping repeated errors.
     pub fn push(&mut self, notice: Notice, now_ms: f64) {
         let repeated = |item: &Notification| {
             item.kind == NotifType::Error
@@ -2298,6 +2343,10 @@ impl Notifications {
         };
         if notice.kind == NotifType::Error && self.items.iter().any(repeated) {
             return;
+        }
+        if notice.key.is_some() {
+            self.items.retain(|item| item.key != notice.key);
+            self.toasts.retain(|item| item.key != notice.key);
         }
         let item = Notification {
             id: self.next_id(),
@@ -2308,12 +2357,14 @@ impl Notifications {
             read: self.open,
             action: notice.action,
             key: notice.key,
+            target: notice.target,
         };
         if !self.open {
             self.add_toast(item.clone());
         }
         self.items.insert(0, item);
         self.items.truncate(MAX_ITEMS);
+        self.touch();
     }
 
     // Shows a toast only, never kept in the list, and nothing while the panel is open.
@@ -2330,6 +2381,7 @@ impl Notifications {
             read: true,
             action: notice.action,
             key: None,
+            target: notice.target,
         };
         self.add_toast(item);
     }
@@ -2338,6 +2390,7 @@ impl Notifications {
     pub fn dismiss(&mut self, id: u64) {
         self.items.retain(|item| item.id != id);
         self.toasts.retain(|item| item.id != id);
+        self.touch();
     }
 
     // Removes a toast while keeping its notification in the list.
@@ -2349,6 +2402,7 @@ impl Notifications {
     pub fn clear_all(&mut self) {
         self.items.clear();
         self.toasts.clear();
+        self.touch();
     }
 
     // Opens the panel when closed and closes it when open.
@@ -2365,7 +2419,94 @@ impl Notifications {
                 item.read = true;
             }
             self.toasts.clear();
+            self.touch();
         }
+    }
+
+    // Gives the list to keep on disk when it changed since the last save, leaving out work still under way.
+    pub fn unsaved(&mut self) -> Option<Value> {
+        if self.rev == self.saved {
+            return None;
+        }
+        self.saved = self.rev;
+        let kept = self.items.iter().filter(|item| item.kind != NotifType::Progress).map(|item| {
+            json!({
+                "kind": kind_name(item.kind),
+                "title": item.title,
+                "text": item.text,
+                "time": item.time,
+                "read": item.read,
+                "key": item.key,
+                "view": item.target.map(|target| target.view.as_str()),
+                "game": item.target.and_then(|target| target.game).map(GameId::as_str),
+            })
+        });
+        Some(Value::Array(kept.collect()))
+    }
+
+    // Reads the kept list back, dropping notices older than a week and anything that does not read.
+    pub fn restore(&mut self, kept: &Value, now_ms: f64) {
+        let Some(kept) = kept.as_array() else {
+            return;
+        };
+        let fresh = |item: &&Value| item["time"].as_f64().is_some_and(|time| now_ms - time < KEEP_FOR_MS);
+        for item in kept.iter().filter(fresh).take(MAX_ITEMS) {
+            let (Some(kind), Some(title)) = (item["kind"].as_str().and_then(kind_of), item["title"].as_str()) else {
+                continue;
+            };
+            let target = item["view"].as_str().and_then(|view| view.parse::<View>().ok()).map(|view| Target {
+                view,
+                game: item["game"].as_str().and_then(|game| game.parse().ok()),
+            });
+            let id = self.next_id();
+            self.items.push(Notification {
+                id,
+                kind,
+                title: title.to_string(),
+                text: item["text"].as_str().unwrap_or_default().to_string(),
+                time: item["time"].as_f64().unwrap_or(now_ms),
+                read: item["read"].as_bool().unwrap_or(true),
+                action: None,
+                key: item["key"].as_str().map(str::to_string),
+                target,
+            });
+        }
+        self.saved = self.rev;
+    }
+}
+
+const KEEP_FOR_MS: f64 = 7.0 * 24.0 * 60.0 * 60.0 * 1000.0;
+const KIND_NAMES: [(NotifType, &str); 5] = [
+    (NotifType::Info, "info"),
+    (NotifType::Progress, "progress"),
+    (NotifType::Success, "success"),
+    (NotifType::Warning, "warning"),
+    (NotifType::Error, "error"),
+];
+
+// Returns the name a notification type is kept under.
+fn kind_name(kind: NotifType) -> &'static str {
+    KIND_NAMES.iter().find(|(known, _)| *known == kind).map_or("info", |(_, name)| name)
+}
+
+// Reads a notification type from its kept name.
+fn kind_of(name: &str) -> Option<NotifType> {
+    KIND_NAMES.iter().find(|(_, known)| *known == name).map(|(kind, _)| *kind)
+}
+
+const NOTIFICATIONS_KEY: &str = "notifications";
+
+// Reads the notifications the last run kept.
+pub fn restore_notifications(stores: &mut Stores) {
+    if let Some(kept) = tray::get(NOTIFICATIONS_KEY) {
+        stores.notifications.restore(&kept, now_ms());
+    }
+}
+
+// Keeps the notification list on disk when it changed in this turn.
+pub fn keep_notifications(stores: &mut Stores) {
+    if let Some(list) = stores.notifications.unsaved() {
+        tray::put(NOTIFICATIONS_KEY, list);
     }
 }
 
@@ -2608,6 +2749,7 @@ pub struct MediaStore {
     pub favourites: bool,
     pub selected: HashSet<String>,
     pub missed: bool,
+    pub truncated: bool,
     list_token: u64,
     refresh_token: u64,
 }
@@ -2636,7 +2778,21 @@ impl MediaStore {
         self.selected.retain(|path| known.contains(path.as_str()));
         self.items = list.items;
         self.folder = list.folder;
+        self.truncated = list.truncated;
         true
+    }
+
+    // Adds a capture saved just now in its place by date, replacing the entry with the same path.
+    pub fn insert(&mut self, item: MediaItem) {
+        self.items.retain(|kept| kept.path != item.path);
+        let at = self.items.iter().position(|kept| kept.taken_at < item.taken_at).unwrap_or(self.items.len());
+        self.items.insert(at, item);
+    }
+
+    // Drops a deleted capture from the list and the selection.
+    pub fn remove(&mut self, path: &str) {
+        self.items.retain(|kept| kept.path != path);
+        self.selected.remove(path);
     }
 
     // Sets the screenshot or clip filter and clears the selection.
@@ -3495,6 +3651,7 @@ pub struct LauncherUpdateStore {
     pub auto_restart_version: Option<String>,
     pub ready_card_version: Option<String>,
     pub rollback_card_version: Option<String>,
+    pub whats_new: Option<(String, String)>,
     change_seq: u64,
     announce_seq: u64,
     auto_install_in_flight: bool,
@@ -3789,6 +3946,22 @@ pub fn dismiss_auto_restart(stores: &mut Stores) {
 // Closes the update ready card.
 pub fn dismiss_ready_card(stores: &mut Stores) {
     stores.launcher_update.ready_card_version = None;
+    mark_update(stores);
+}
+
+// Reads what is new in this version, once after an update, for the update banner's card.
+pub fn hydrate_whats_new(cx: &mut Cx<'_>) {
+    take_whats_new(cx, |cx, _, note| {
+        if note.is_some() {
+            cx.stores.launcher_update.whats_new = note;
+            mark_update(cx.stores);
+        }
+    });
+}
+
+// Closes the card that shows what is new in this version.
+pub fn dismiss_whats_new(stores: &mut Stores) {
+    stores.launcher_update.whats_new = None;
     mark_update(stores);
 }
 
@@ -4846,7 +5019,49 @@ mod tests {
         assert_eq!(texts(&store.items), ["b"]);
         store.clear_all();
         assert!(store.items.is_empty() && store.toasts.is_empty());
-        assert_eq!(job_failure_key("wuwa"), "job-failure:wuwa");
+        assert_eq!(job_key("wuwa"), "job:wuwa");
+    }
+
+    #[test]
+    fn a_keyed_notice_replaces_the_older_one_of_any_type() {
+        let mut store = Notifications::default();
+        let keyed = |kind, text: &str, key: &str| note(kind, "Job", text).key(Some(key.to_string()));
+        store.push(keyed(NotifType::Progress, "Installing", "job:zzz"), START);
+        store.push(keyed(NotifType::Progress, "Repairing", "job:hsr"), START);
+        store.push(info("Other", "x"), START);
+        store.push(keyed(NotifType::Success, "Installed", "job:zzz"), START + 10.0);
+        assert_eq!(texts(&store.items), ["Installed", "x", "Repairing"]);
+        assert_eq!(texts(&store.toasts), ["Repairing", "x", "Installed"]);
+        store.push(keyed(NotifType::Error, "Failed", "job:hsr"), START + 20.0);
+        assert_eq!(texts(&store.items), ["Failed", "Installed", "x"]);
+    }
+
+    #[test]
+    fn the_list_is_kept_once_per_change_without_work_under_way_and_read_back_for_a_week() {
+        let mut store = Notifications::default();
+        assert!(store.unsaved().is_none());
+        let done = note(NotifType::Success, "Installed", "ok").target(View::Downloads, Some(GameId::Zzz));
+        store.push(done, START);
+        store.push(note(NotifType::Progress, "Repairing", "busy"), START);
+        store.push(error("Failed", "Disk full.").key(Some(job_key("hsr"))), START - 8.0 * 24.0 * 3600.0 * 1000.0);
+        let kept = store.unsaved().unwrap();
+        assert!(store.unsaved().is_none());
+        assert_eq!(kept.as_array().map(Vec::len), Some(2));
+        assert_eq!(kept[1]["view"], "downloads");
+        assert_eq!(kept[1]["game"], "zzz");
+
+        let mut next = Notifications::default();
+        next.restore(&kept, START + 1.0);
+        assert_eq!(texts(&next.items), ["ok"]);
+        let restored = &next.items[0];
+        assert_eq!((restored.kind, restored.read), (NotifType::Success, false));
+        assert_eq!(restored.target, Some(Target { view: View::Downloads, game: Some(GameId::Zzz) }));
+        assert!(restored.action.is_none());
+        let id = restored.id;
+        assert!(next.unsaved().is_none());
+        next.restore(&json!("not a list"), START);
+        next.dismiss(id);
+        assert_eq!(next.unsaved(), Some(json!([])));
     }
 
     #[test]
@@ -4990,8 +5205,10 @@ mod tests {
             thumb_path: None,
             favourite: false,
             duration_ms: None,
+            read_only: false,
         };
-        let list = CaptureList { ok: true, items: vec![item("a.png")], folder: "C:/Shots".to_string(), error: None };
+        let folder = "C:/Shots".to_string();
+        let list = CaptureList { ok: true, items: vec![item("a.png")], folder, error: None, truncated: false };
         assert!(!store.loaded(old, list.clone()));
         assert!(store.loaded(new, list));
         assert_eq!(store.selected.iter().collect::<Vec<_>>(), ["a.png"]);

@@ -290,6 +290,22 @@ pub fn verified_helper(path: &Path) -> Result<HeldHelper, String> {
     verify_helper(path, std::hint::black_box(&HELPER_HASHES[..]))
 }
 
+// Gives the hex SHA-256 a helper must find in a DLL it loads: the build's own, or in debug builds the file's.
+pub fn hook_dll_sha256(path: &Path) -> Result<String, String> {
+    use sha2::Digest;
+
+    let name = helper_name(path);
+    if cfg!(debug_assertions) {
+        let bytes = std::fs::read(path).map_err(|e| format!("{name} could not be read ({e})."))?;
+        return Ok(sha2::Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect());
+    }
+    std::hint::black_box(&DLL_HASHES[..])
+        .iter()
+        .find(|(known, _)| known.eq_ignore_ascii_case(&name))
+        .map(|(_, digest)| peebify_helpers::common::sha256_hex(digest))
+        .ok_or_else(|| format!("{name} is not a library this Peebify install knows, so no helper loads it."))
+}
+
 pub enum HelperOutcome {
     Exited(u32),
     TimedOut,
@@ -443,6 +459,32 @@ pub async fn find_by_name_under(process_name: &str, root: &Path) -> Option<u32> 
         })
 }
 
+// Tells whether the named process runs from one of the folders themselves, or anywhere when none is given.
+pub fn runs_from(process_name: &str, dirs: &[PathBuf]) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    let name = process_name.to_lowercase();
+    let Some(processes) = snapshot_processes() else {
+        return false;
+    };
+    let named: Vec<u32> = processes.iter().filter(|(n, _)| *n == name).map(|(_, pid)| *pid).collect();
+    if named.is_empty() || dirs.is_empty() {
+        return !named.is_empty();
+    }
+    let wanted: Vec<String> = dirs.iter().flat_map(|dir| install_roots(dir)).map(|dir| normalized_path(&dir)).collect();
+    named.into_iter().any(|pid| unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let image = image_path(handle);
+        CloseHandle(handle);
+        let folder = image.as_deref().map(Path::new).and_then(Path::parent);
+        folder.is_some_and(|folder| wanted.contains(&normalized_path(&folder.to_string_lossy())))
+    })
+}
+
 // Ends every named process inside the install root, leaving other installs alone, and counts them.
 pub async fn terminate_by_name_under(process_name: &str, root: &Path) -> usize {
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -508,6 +550,11 @@ impl ProcessHandle {
     // Gives the raw Windows handle of the process.
     fn raw(&self) -> windows_sys::Win32::Foundation::HANDLE {
         self.0 as windows_sys::Win32::Foundation::HANDLE
+    }
+
+    // Gives the process id, or zero when Windows will not tell.
+    pub fn id(&self) -> u32 {
+        unsafe { windows_sys::Win32::System::Threading::GetProcessId(self.raw()) }
     }
 
     // Gives the process exit code, or nothing while it still runs.
@@ -578,6 +625,18 @@ impl NamedEvent {
         use windows_sys::Win32::System::Threading::ResetEvent;
         unsafe { ResetEvent(self.raw()) };
     }
+}
+
+// Tells whether a named event exists, counting one an elevated process made, which this one may not open, as there.
+pub fn named_event_exists(name: &str) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED};
+    use windows_sys::Win32::System::Threading::{OpenEventW, SYNCHRONIZATION_SYNCHRONIZE};
+    let handle = unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, wide(name).as_ptr()) };
+    if handle.is_null() {
+        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+    }
+    unsafe { CloseHandle(handle) };
+    true
 }
 
 // Waits until the helper signals ready, exits or the timeout passes, and says which came first.
@@ -1292,6 +1351,20 @@ mod tests {
         assert!(unknown.starts_with("peebify-test-helper.exe is not a helper"), "{unknown}");
         assert!(verify_helper(&path, &[]).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_debug_build_hands_helpers_the_checksum_of_the_dll_on_disk() {
+        let (dir, path) = helper_copy("peebify_shader_recorder.dll", b"abc");
+        let sum = super::hook_dll_sha256(&path).unwrap();
+        let missing = super::hook_dll_sha256(&dir.join("peebify_helpers.dll"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(sum, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert!(missing.is_err());
+        let build = include_str!("../../../build.rs");
+        for name in [peebify_helpers::fps::shared::STUB_NAME, peebify_helpers::shaders::session::DLL_NAME] {
+            assert!(build.contains(&format!("{name:?}")), "{name} is loaded by a helper but the build never hashes it");
+        }
     }
 
     #[test]

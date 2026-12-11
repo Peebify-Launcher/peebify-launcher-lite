@@ -17,7 +17,7 @@ pub mod shared {
 
     pub const SECTION_SIZE: usize = 16384;
     pub const MAGIC: u32 = u32::from_le_bytes(*b"POVL");
-    pub const LAYOUT_VERSION: u32 = 3;
+    pub const LAYOUT_VERSION: u32 = 4;
     pub const ERROR_CAPACITY: usize = 256;
 
     pub const STATUS_IDLE: u32 = 0;
@@ -55,7 +55,8 @@ pub mod shared {
     pub const HOTKEY_TOGGLE: usize = 0;
     pub const HOTKEY_SHOT: usize = 1;
     pub const HOTKEY_RECORD: usize = 2;
-    pub const HOTKEY_COUNT: usize = 3;
+    pub const HOTKEY_REPLAY: usize = 3;
+    pub const HOTKEY_COUNT: usize = 4;
 
     const _: () = assert!(core::mem::size_of::<OverlayShared>() <= SECTION_SIZE);
 
@@ -73,8 +74,8 @@ pub mod shared {
         assert!(core::mem::offset_of!(OverlayShared, helper_protocol) == 20);
         assert!(core::mem::offset_of!(OverlayShared, _reserved_game_hwnd) == 24);
         assert!(core::mem::offset_of!(OverlayShared, stop) == 32);
-        assert!(core::mem::offset_of!(OverlayShared, _reserved_reload_epoch) == 64);
-        assert!(core::mem::offset_of!(OverlayShared, hotkey_epoch) == 68);
+        assert!(core::mem::offset_of!(OverlayShared, _reserved_reload_epoch) == 72);
+        assert!(core::mem::offset_of!(OverlayShared, hotkey_epoch) == 76);
     };
 
     impl OverlayShared {

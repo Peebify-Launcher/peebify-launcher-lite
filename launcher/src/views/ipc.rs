@@ -16,7 +16,7 @@ use serde_json::{json, Map, Value};
 use crate::backend::system::host::App;
 use crate::views::app::{self, Cx, Screens};
 use crate::views::data::{game, is_game_color, GameId, GraphicsApi, ResourceQuality, REGIONS};
-use crate::views::store::{job_failure_key, Changed, Notice, NotifType, OnQueued, Stores, WatchId};
+use crate::views::store::{job_key, Changed, Notice, NotifType, OnQueued, Stores, WatchId};
 use crate::views::text::{now_ms, t};
 
 // ------------ RPC Calls ------------
@@ -542,6 +542,7 @@ pub struct GameConfig {
     pub prefs: GameUpdatePrefs,
     pub launch_args: String,
     pub custom_launcher: String,
+    pub custom_launcher_args: String,
     pub launch_via_steam: bool,
     pub launch_env: String,
     pub before_launch: String,
@@ -550,14 +551,16 @@ pub struct GameConfig {
     pub resolution: String,
     pub borderless: bool,
     pub server_region: String,
+    pub overlay: bool,
 }
 
-const GAME_CONFIG_KEYS: [&str; 13] = [
+const GAME_CONFIG_KEYS: [&str; 15] = [
     "autoUpdate",
     "autoUpdateOnStartup",
     "autoUpdateSchedule",
     "launchArgs",
     "customLauncher",
+    "customLauncherArgs",
     "launchViaSteam",
     "launchEnv",
     "beforeLaunch",
@@ -566,6 +569,7 @@ const GAME_CONFIG_KEYS: [&str; 13] = [
     "resolution",
     "borderless",
     "serverRegion",
+    "overlay",
 ];
 
 // Lists the config keys that hold the game's update and launch preferences.
@@ -587,6 +591,7 @@ pub fn game_config(id: GameId, values: &Map<String, Value>) -> GameConfig {
         },
         launch_args: string(field("launchArgs")),
         custom_launcher: string(field("customLauncher")),
+        custom_launcher_args: string(field("customLauncherArgs")),
         launch_via_steam: not_false("launchViaSteam"),
         launch_env: string(field("launchEnv")),
         before_launch: string(field("beforeLaunch")),
@@ -595,6 +600,7 @@ pub fn game_config(id: GameId, values: &Map<String, Value>) -> GameConfig {
         resolution: string(field("resolution")),
         borderless: on("borderless"),
         server_region: string(field("serverRegion")),
+        overlay: not_false("overlay"),
     }
 }
 
@@ -953,6 +959,15 @@ pub fn minimize_window(cx: &mut Cx<'_>) {
 // Closes the launcher window.
 pub fn close_window(cx: &mut Cx<'_>) {
     window_call(cx, "close-window");
+}
+
+// Tells the backend the quit prompt's answer: quit, keep running in the tray, or cancel.
+pub fn answer_quit(cx: &mut Cx<'_>, answer: &'static str) {
+    call(cx, "quit-prompt-answer", vec![json!(answer)], move |_, _, reply| {
+        if reply.failed() {
+            log::warn!("[window] the quit answer {answer} failed: {}", reply.error().as_deref().unwrap_or("(no detail)"));
+        }
+    });
 }
 
 // Opens a link in the default browser, doing nothing for an empty one.
@@ -1496,6 +1511,23 @@ pub fn get_launcher_update_state(
     });
 }
 
+// Reads what is new as its version and notes, or nothing when the backend kept no note for this version.
+pub fn whats_new(raw: Option<&Value>) -> Option<(String, String)> {
+    let note = &raw?["whatsNew"];
+    let version = note["version"].as_str().filter(|v| !v.is_empty())?.to_string();
+    Some((version, note["notes"].as_str().unwrap_or_default().to_string()))
+}
+
+// Takes what is new in this version once after an update, handing nothing when there is no note.
+pub fn take_whats_new(
+    cx: &mut Cx<'_>,
+    then: impl FnOnce(&mut Cx<'_>, &mut Screens, Option<(String, String)>) + 'static,
+) {
+    read(cx, "take-whats-new", vec![], move |cx, screens, reply| {
+        then(cx, screens, whats_new(reply.as_ref().map(Reply::value)));
+    });
+}
+
 // Asks the backend to check for a launcher update now and hands the result on.
 pub fn check_launcher_update(
     cx: &mut Cx<'_>,
@@ -1623,6 +1655,7 @@ pub enum ModsNoticeKind {
     Settings,
     CustomLauncher,
     Unconfirmed,
+    GameUpdated,
     Restarted { mods: bool, fps: bool },
 }
 
@@ -1633,6 +1666,7 @@ pub fn mods_notice(p: &Value) -> Option<(ModsNoticeKind, String, String)> {
     let kind = match p.get("kind").and_then(Value::as_str) {
         Some("customLauncher") => ModsNoticeKind::CustomLauncher,
         Some("unconfirmed") => ModsNoticeKind::Unconfirmed,
+        Some("gameUpdated") => ModsNoticeKind::GameUpdated,
         Some("restarted") => ModsNoticeKind::Restarted { mods: flag("mods"), fps: flag("fps") },
         Some("settings") if !message.is_empty() => ModsNoticeKind::Settings,
         _ if !message.is_empty() => ModsNoticeKind::Tidied,
@@ -1790,7 +1824,7 @@ pub fn report_job_failure(stores: &mut Stores, label: &str, game_id: &str, detai
     if queued {
         log::warn!("[action] {label}: {}", detail.unwrap_or("(no detail)"));
     } else {
-        surface_failure(stores, Some(label), label, detail, Some(job_failure_key(game_id)));
+        surface_failure(stores, Some(label), label, detail, Some(job_key(game_id)));
     }
 }
 
@@ -2062,6 +2096,11 @@ fn ok_action(
 // Opens the launcher's logs folder.
 pub fn open_logs_folder(cx: &mut Cx<'_>) {
     ok_action(cx, "actions.failed.openLogsFolder", "open-logs-folder", vec![], |_, _, _| {});
+}
+
+// Saves a diagnostics zip to the Downloads folder and tells the caller whether it worked.
+pub fn save_diagnostics(cx: &mut Cx<'_>, then: impl FnOnce(&mut Cx<'_>, &mut Screens, bool) + 'static) {
+    ok_action(cx, "actions.failed.saveDiagnostics", "save-diagnostics", vec![], then);
 }
 
 // Wipes the launcher's own data and tells the caller whether it worked.
@@ -2517,6 +2556,7 @@ pub struct ModsStatus {
     pub progress_running: Option<bool>,
     pub supported_games: Vec<ModSupportedGame>,
     pub game_settings: Vec<ModGameSetting>,
+    pub previous_version: Option<String>,
 }
 
 impl Default for ModsStatus {
@@ -2539,6 +2579,7 @@ impl Default for ModsStatus {
             progress_running: None,
             supported_games: Vec::new(),
             game_settings: Vec::new(),
+            previous_version: None,
         }
     }
 }
@@ -2685,6 +2726,9 @@ pub struct ModEntry {
     pub version: Option<String>,
     pub installed_at: Option<String>,
     pub thumbnail_url: Option<String>,
+    pub can_roll_back: bool,
+    pub keys: Vec<String>,
+    pub clashes_with: Vec<String>,
 }
 
 // Reads the game's installed mods, handing the caller none when the read fails.
@@ -2946,6 +2990,22 @@ pub fn delete_mod(
     let mut args = vec![json!(id.as_str()), json!(folder_name)];
     args.extend(mod_id.filter(|mod_id| !mod_id.is_empty()).map(|mod_id| json!(mod_id)));
     ok_action(cx, "actions.failed.deleteMod", "delete-mod", args, then);
+}
+
+// Puts back the copy of a mod its last GameBanana update replaced.
+pub fn roll_back_mod(
+    cx: &mut Cx<'_>,
+    id: GameId,
+    folder_name: &str,
+    then: impl FnOnce(&mut Cx<'_>, &mut Screens, bool) + 'static,
+) {
+    let args = vec![json!(id.as_str()), json!(folder_name)];
+    ok_action(cx, "actions.failed.rollBackMod", "roll-back-mod", args, then);
+}
+
+// Puts back the game's previous mod loader version.
+pub fn roll_back_mod_tools(cx: &mut Cx<'_>, id: GameId, then: impl FnOnce(&mut Cx<'_>, &mut Screens, bool) + 'static) {
+    ok_action(cx, "actions.failed.rollBackModTools", "roll-back-mod-tools", vec![json!(id.as_str())], then);
 }
 
 // ------------ Mods Folder ------------
@@ -3234,6 +3294,7 @@ pub struct ModUpdate {
     pub name: String,
     pub file_id: i64,
     pub version: Option<String>,
+    pub removed: bool,
 }
 
 // Reads which installed mods have a newer file, or nothing when the check failed.
@@ -3359,10 +3420,11 @@ pub fn cancel_game_banana_install(cx: &mut Cx<'_>, game: GameId) {
 // Overlay shortcuts and audio tracks named from the UI's own strings, the overlay's config and status, capture
 // support, and the capture folder.
 
-const HOTKEY_LABELS: [(&str, &str); 3] = [
+const HOTKEY_LABELS: [(&str, &str); 4] = [
     ("overlayHotkey", "overlay.hotkeys.open"),
     ("overlayShotHotkey", "overlay.hotkeys.screenshot"),
     ("overlayRecHotkey", "overlay.hotkeys.record"),
+    ("overlayReplayHotkey", "overlay.hotkeys.replay"),
 ];
 
 const TRACK_LABELS: [(&str, &str); 4] = [
@@ -3456,6 +3518,8 @@ pub struct OverlayConfig {
     pub capture_folder_is_default: bool,
     pub launch_action: String,
     pub rec_estimate: Option<OverlayRecEstimate>,
+    pub replay_game: Option<String>,
+    pub instant_replay: bool,
 }
 
 // Reads the overlay's shortcuts, audio tracks and capture folder, or none when the read fails.
@@ -3633,6 +3697,7 @@ pub struct MediaItem {
     pub thumb_path: Option<String>,
     pub favourite: bool,
     pub duration_ms: Option<f64>,
+    pub read_only: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -3641,6 +3706,7 @@ pub struct CaptureList {
     pub items: Vec<MediaItem>,
     pub folder: String,
     pub error: Option<String>,
+    pub truncated: bool,
 }
 
 // Reads one screenshot or clip, or none when it has no path, defaulting the other fields.
@@ -3659,6 +3725,7 @@ pub fn as_media_item(raw: &Value) -> Option<MediaItem> {
         thumb_path: str_or_null(field("thumbPath")),
         favourite: field("favourite").as_bool() == Some(true),
         duration_ms: field("durationMs").as_f64().filter(|ms| *ms > 0.0),
+        read_only: field("readOnly").as_bool() == Some(true),
     })
 }
 
@@ -3673,6 +3740,7 @@ pub fn capture_list(reply: Result<Reply, String>) -> CaptureList {
                 items: captures.filter_map(as_media_item).collect(),
                 folder: string(&reply.value()["folder"]),
                 error: None,
+                truncated: reply.value()["truncated"].as_bool() == Some(true),
             }
         }
     }
@@ -3693,7 +3761,12 @@ fn is_capture_folder_key(key: &Value) -> bool {
 // Tells whether an event means the capture list should be read again.
 pub fn captures_changed(name: &str, payload: &Value) -> bool {
     match name {
-        "overlay-capture" | "overlay-record-stopped" | "overlay-capture-deleted" => true,
+        "overlay-capture"
+        | "overlay-record-stopped"
+        | "overlay-capture-deleted"
+        | "overlay-capture-added"
+        | "overlay-replay-saved"
+        | "overlay-thumbs-ready" => true,
         "settings-changed" => payload.get("key").is_some_and(is_capture_folder_key),
         _ => false,
     }
@@ -3730,6 +3803,20 @@ fn capture_action(
     then: impl FnOnce(&mut Cx<'_>, &mut Screens, CaptureDone) + 'static,
 ) {
     action(cx, (!quiet).then_some(label), channel, vec![json!(path)], move |cx, screens, reply| {
+        then(cx, screens, CaptureDone { ok: !reply.failed(), error: reply.error() });
+    });
+}
+
+// Cuts a clip between two times into a new clip beside it and tells the caller whether it worked.
+pub fn trim_clip(
+    cx: &mut Cx<'_>,
+    path: &str,
+    start_ms: u32,
+    end_ms: u32,
+    then: impl FnOnce(&mut Cx<'_>, &mut Screens, CaptureDone) + 'static,
+) {
+    let args = vec![json!(path), json!(start_ms), json!(end_ms)];
+    action(cx, Some("gallery.viewer.cutFailed"), "overlay-trim-clip", args, move |cx, screens, reply| {
         then(cx, screens, CaptureDone { ok: !reply.failed(), error: reply.error() });
     });
 }
@@ -3909,6 +3996,15 @@ vocab!(ShaderWhy {
 vocab!(ShaderRecordBlock {
     NotDirectX = "notDirectX",
     Gpu = "gpu",
+    Protected = "protected",
+    #[default]
+    Blocked = "blocked",
+});
+
+vocab!(ShaderTraversalBlock {
+    NotDx12 = "notDx12",
+    Gpu = "gpu",
+    Protected = "protected",
     #[default]
     Blocked = "blocked",
 });
@@ -3944,15 +4040,16 @@ vocab!(ShaderFailureCode {
     PlanTime = "planTime",
     PlanMemory = "planMemory",
     NothingToCompile = "nothingToCompile",
+    NoCacheFile = "noCacheFile",
     #[default]
     Other = "other",
 });
 
 vocab!(ShaderRecordedStatus {
-    Busy = "busy",
     Modded = "modded",
     AntiCheat = "anti-cheat",
     Unchecked = "unchecked",
+    KeptOut = "kept-out",
     Missing = "missing",
     NoPipelines = "no-pipelines",
     Recorded = "recorded",
@@ -4090,6 +4187,13 @@ pub struct ShaderRecorder {
     pub new_shaders: f64,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ShaderTraversalRun {
+    pub active: bool,
+    pub placed: f64,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ShaderWhyVars {
@@ -4193,8 +4297,12 @@ pub struct ShaderGameStatus {
     pub recordable: bool,
     pub record_block: Option<ShaderRecordBlock>,
     pub record_enabled: bool,
+    pub record_again: bool,
     pub recorded: f64,
     pub recorder_missed: bool,
+    pub traversal_block: Option<ShaderTraversalBlock>,
+    pub traversal_enabled: bool,
+    pub traversal_run: Option<ShaderTraversalRun>,
     pub shared: f64,
     pub shared_pipelines: f64,
     pub recording_bytes: f64,
@@ -4696,6 +4804,14 @@ mod tests {
     }
 
     #[test]
+    fn reads_what_is_new_only_with_a_version() {
+        let note = json!({ "success": true, "whatsNew": { "version": "5.2.0", "notes": "- Faster" } });
+        assert_eq!(whats_new(Some(&note)), Some(("5.2.0".to_string(), "- Faster".to_string())));
+        assert_eq!(whats_new(Some(&json!({ "success": true, "whatsNew": null }))), None);
+        assert_eq!(whats_new(None), None);
+    }
+
+    #[test]
     fn an_announced_update_reads_its_version_page_and_downgrade_flags() {
         let info = update_info(&json!({
             "version": "5.3.1", "currentVersion": "5.3.2", "url": "https://github.com/x", "isDowngrade": true,
@@ -4862,6 +4978,7 @@ mod tests {
             name: "Hat".to_string(),
             file_id: 70,
             version: Some("1.3".to_string()),
+            removed: false,
         };
         let listed = Reply::new(
             json!({ "success": true, "updates": [{ "modId": "7", "name": "Hat", "fileId": 70, "version": "1.3" }] }),
@@ -4930,10 +5047,11 @@ mod tests {
     // Every overlay shortcut and audio track the backend lists is named from the UI's own strings, the track rules, and
     // the capture readers.
 
-    const HOTKEYS: [(&str, &str); 3] = [
+    const HOTKEYS: [(&str, &str); 4] = [
         ("overlayHotkey", "Open the overlay"),
         ("overlayShotHotkey", "Screenshot"),
         ("overlayRecHotkey", "Start or stop recording"),
+        ("overlayReplayHotkey", "Save the last 30 seconds"),
     ];
 
     const TRACKS: [(&str, &str); 4] =
@@ -5118,7 +5236,7 @@ mod tests {
             assert_eq!(why.as_str().parse::<ShaderWhy>(), Ok(*why));
         }
         assert_eq!("not-attached".parse::<ShaderRecordedStatus>(), Ok(ShaderRecordedStatus::NotAttached));
-        assert_eq!(ShaderFailureCode::ALL.len(), 20);
+        assert_eq!(ShaderFailureCode::ALL.len(), 21);
         assert_eq!(ShaderCacheMode::Size.as_str(), "size");
     }
 }
@@ -5155,7 +5273,7 @@ mod games_tests {
 
     fn queue_notice(stores: &mut Stores, game_id: &str, error: &str) {
         let notice = Notice::new(NotifType::Error, "Genshin Impact update failed".to_string(), error.to_string())
-            .key(Some(job_failure_key(game_id)));
+            .key(Some(job_key(game_id)));
         stores.notifications.push(notice, crate::views::text::now_ms());
     }
 
@@ -5259,6 +5377,10 @@ mod games_tests {
         assert_eq!(
             mods_notice(&json!({ "kind": "unconfirmed" })).map(|(kind, ..)| kind),
             Some(ModsNoticeKind::Unconfirmed)
+        );
+        assert_eq!(
+            mods_notice(&json!({ "gameId": "zzz", "kind": "gameUpdated" })).map(|(kind, ..)| kind),
+            Some(ModsNoticeKind::GameUpdated)
         );
         assert_eq!(mods_load_failed(&json!({ "gameId": "wuwa", "error": "e" })).1, "e");
     }
@@ -5466,7 +5588,7 @@ mod ipc_tests {
     #[test]
     fn reads_a_games_settings_in_one_targeted_get_config_call() {
         let keys = game_config_keys(GameId::Wuwa);
-        assert_eq!(keys.len(), 13);
+        assert_eq!(keys.len(), 15);
         assert!(keys.iter().all(|key| key.starts_with("games.wuwa.")));
         let mut cfg: Map<String, Value> = keys.iter().map(|key| (key.clone(), Value::Null)).collect();
         cfg.extend(values(&[
@@ -5488,6 +5610,7 @@ mod ipc_tests {
             launch_args: "-dx11".to_string(),
             launch_env: "DXVK_HUD=1".to_string(),
             high_priority: true,
+            overlay: true,
             ..GameConfig::default()
         };
         assert_eq!(config, wanted);

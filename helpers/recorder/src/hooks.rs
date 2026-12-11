@@ -4,6 +4,7 @@
 
 use core::ffi::{c_char, c_void};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use peebify_helpers::common::wide;
 use peebify_helpers::shaders::d3d12::raw::InputElementDesc;
@@ -24,6 +25,8 @@ const D3D_DRIVER_TYPE_HARDWARE: i32 = 1;
 const D3D11_SDK_VERSION: u32 = 7;
 const DEVICE_TRIES: u32 = 5;
 const E_FAIL: i32 = 0x8000_4005_u32 as i32;
+
+static PATCHING: Mutex<()> = Mutex::new(());
 
 type CreateDevice = unsafe extern "system" fn(
     adapter: *mut c_void,
@@ -151,6 +154,8 @@ unsafe extern "system" fn input_layout(
 
 // Swaps one method in an object's table for a detour and keeps the original, or false when not writable.
 pub unsafe fn patch_slot(table: *mut usize, slot: usize, detour: usize, original: &AtomicUsize) -> bool {
+    // The recorder and the traversal fix patch from their own threads, and two tables can share a page.
+    let _patching = PATCHING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let entry = table.add(slot);
     let mut previous = 0u32;
     if VirtualProtect(entry as *const c_void, core::mem::size_of::<usize>(), PAGE_READWRITE, &mut previous) == 0 {

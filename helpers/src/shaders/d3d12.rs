@@ -526,6 +526,72 @@ pub mod raw {
         pub closest_hit: *const u16,
         pub intersection: *const u16,
     }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct HeapProperties {
+        pub kind: u32,
+        pub cpu_page: u32,
+        pub memory_pool: u32,
+        pub creation_nodes: u32,
+        pub visible_nodes: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct ResourceDesc {
+        pub dimension: u32,
+        pub alignment: u64,
+        pub width: u64,
+        pub height: u32,
+        pub depth_or_array_size: u16,
+        pub mip_levels: u16,
+        pub format: u32,
+        pub sample_count: u32,
+        pub sample_quality: u32,
+        pub layout: u32,
+        pub flags: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct ResourceDesc1 {
+        pub dimension: u32,
+        pub alignment: u64,
+        pub width: u64,
+        pub height: u32,
+        pub depth_or_array_size: u16,
+        pub mip_levels: u16,
+        pub format: u32,
+        pub sample_count: u32,
+        pub sample_quality: u32,
+        pub layout: u32,
+        pub flags: u32,
+        pub feedback_mip_region: [u32; 3],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct AllocationInfo {
+        pub size: u64,
+        pub alignment: u64,
+    }
+
+    #[repr(C)]
+    pub struct HeapDesc {
+        pub size: u64,
+        pub properties: HeapProperties,
+        pub alignment: u64,
+        pub flags: u32,
+    }
+
+    #[repr(C)]
+    pub struct QueueDesc {
+        pub kind: i32,
+        pub priority: i32,
+        pub flags: u32,
+        pub node_mask: u32,
+    }
 }
 
 // ------------ Stream Parsing ------------
@@ -1086,6 +1152,30 @@ mod layout_check {
             AnyHitShaderImport = any_hit, ClosestHitShaderImport = closest_hit, IntersectionShaderImport = intersection);
         assert_eq!(size_of::<D3D12_STATE_SUBOBJECT>(), size_of::<raw::StateSubobject>());
         assert_eq!(size_of::<D3D12_EXPORT_DESC>(), size_of::<raw::ExportDesc>());
+        same!(D3D12_HEAP_PROPERTIES, raw::HeapProperties, Type = kind, CPUPageProperty = cpu_page,
+            MemoryPoolPreference = memory_pool, CreationNodeMask = creation_nodes, VisibleNodeMask = visible_nodes);
+        same!(D3D12_RESOURCE_DESC, raw::ResourceDesc, Dimension = dimension, Alignment = alignment, Width = width,
+            Height = height, DepthOrArraySize = depth_or_array_size, MipLevels = mip_levels, Format = format,
+            SampleDesc = sample_count, Layout = layout, Flags = flags);
+        same!(D3D12_RESOURCE_DESC1, raw::ResourceDesc1, Dimension = dimension, Alignment = alignment, Width = width,
+            Height = height, DepthOrArraySize = depth_or_array_size, MipLevels = mip_levels, Format = format,
+            SampleDesc = sample_count, Layout = layout, Flags = flags, SamplerFeedbackMipRegion = feedback_mip_region);
+        assert_eq!(offset_of!(D3D12_RESOURCE_DESC, SampleDesc) + 4, offset_of!(raw::ResourceDesc, sample_quality));
+        same!(D3D12_RESOURCE_ALLOCATION_INFO, raw::AllocationInfo, SizeInBytes = size, Alignment = alignment);
+        same!(D3D12_HEAP_DESC, raw::HeapDesc, SizeInBytes = size, Properties = properties, Alignment = alignment,
+            Flags = flags);
+        same!(D3D12_COMMAND_QUEUE_DESC, raw::QueueDesc, Type = kind, Priority = priority, Flags = flags,
+            NodeMask = node_mask);
+        for (real, mine) in [
+            (size_of::<D3D12_HEAP_PROPERTIES>(), size_of::<raw::HeapProperties>()),
+            (size_of::<D3D12_RESOURCE_DESC>(), size_of::<raw::ResourceDesc>()),
+            (size_of::<D3D12_RESOURCE_DESC1>(), size_of::<raw::ResourceDesc1>()),
+            (size_of::<D3D12_RESOURCE_ALLOCATION_INFO>(), size_of::<raw::AllocationInfo>()),
+            (size_of::<D3D12_HEAP_DESC>(), size_of::<raw::HeapDesc>()),
+            (size_of::<D3D12_COMMAND_QUEUE_DESC>(), size_of::<raw::QueueDesc>()),
+        ] {
+            assert_eq!(real, mine);
+        }
     }
 }
 

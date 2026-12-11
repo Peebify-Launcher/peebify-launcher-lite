@@ -17,6 +17,7 @@ pub const LINK_KEY: &str = r"Software\Classes\peebify";
 pub const UNINSTALLER_NAME: &str = "uninstall.exe";
 pub const INSTALL_MANIFEST_NAME: &str = "install-manifest.json";
 pub const UPDATE_STATE_NAME: &str = ".update-state.json";
+pub const UPDATE_TRIAL_NAME: &str = ".update-trial.json";
 pub const STAGED_DIR_NAME: &str = ".staged";
 pub const BACKUP_DIR_NAME: &str = ".backup";
 pub const STAGE_STAMP_NAME: &str = "stage.json";
@@ -25,18 +26,22 @@ pub const GAMES_DIR_NAME: &str = "games";
 
 pub const RESOURCES_DIR_NAME: &str = "resources";
 pub const HOOK_DLLS: [&str; 2] = ["peebify_helpers.dll", "peebify_shader_recorder.dll"];
-pub const HELPER_BINARIES: [&str; 10] = [
-    "peebify-fps-helper.exe",
-    "peebify-mod-loader.exe",
-    "peebify-launch-shim.exe",
+pub const HELPER_BINARIES: [&str; 7] = [
+    "peebify-elevated.exe",
     "peebify-overlay-helper.exe",
     "peebify-shader-rec.exe",
     "peebify-shader-warm.exe",
     "peebify-shader-warm-nt.exe",
-    "peebify-gpu-tool.exe",
     "7z.exe",
     "hpatchz.exe",
 ];
+pub const RETIRED_HELPERS: [&str; 4] =
+    ["peebify-fps-helper.exe", "peebify-mod-loader.exe", "peebify-launch-shim.exe", "peebify-gpu-tool.exe"];
+
+// Lists every helper exe setup closes before it touches the install, the ones an older version shipped included.
+pub fn helper_names() -> impl Iterator<Item = &'static str> {
+    HELPER_BINARIES.into_iter().chain(RETIRED_HELPERS)
+}
 
 pub const SHORTCUT_NAME: &str = "Peebify Launcher.lnk";
 
@@ -56,6 +61,27 @@ pub fn user_data_dir() -> Option<std::path::PathBuf> {
 // Gives the launcher's cache folder under local AppData, or none when it is unknown.
 pub fn app_cache_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|p| std::path::PathBuf::from(p).join(APP_IDENTIFIER))
+}
+
+pub const UPDATE_ATTEMPT_PATH: [&str; 2] = ["updates", "update-attempt.json"];
+pub const FAILED_UPDATE_ATTEMPTS: u32 = 1000;
+
+// Marks a release that was rolled back as failed in the launcher's attempt record, so automatic installs skip it.
+pub fn mark_update_failed(version: &str) {
+    let Some(data) = user_data_dir() else {
+        return;
+    };
+    let path = UPDATE_ATTEMPT_PATH.iter().fold(data, |path, part| path.join(part));
+    let Some(mut record) =
+        std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    else {
+        return;
+    };
+    if record.get("version").and_then(|v| v.as_str()) != Some(version) {
+        return;
+    }
+    record["attempts"] = serde_json::json!(FAILED_UPDATE_ATTEMPTS);
+    let _ = std::fs::write(&path, record.to_string());
 }
 
 #[cfg(test)]
@@ -101,6 +127,10 @@ mod tests {
         assert!(tools.iter().any(|name| name == "7z.exe") && tools.iter().any(|name| name == "hpatchz.exe"));
         for name in &tools {
             assert!(HELPER_BINARIES.contains(&name.as_str()), "{name} is shipped but not in HELPER_BINARIES");
+        }
+        for name in RETIRED_HELPERS {
+            assert!(!helpers.contains(&name) && !HELPER_BINARIES.contains(&name), "{name} is retired but still listed");
+            assert!(helper_names().any(|known| known == name), "{name} is not closed before an update");
         }
         for name in HELPER_BINARIES.iter().chain(HOOK_DLLS.iter()) {
             assert!(

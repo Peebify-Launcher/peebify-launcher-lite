@@ -1,5 +1,5 @@
 // ------------ Helpers Build Script ------------
-// Stamps each helper exe with the Peebify icon, version info and a manifest that sets its rights and heap.
+// Stamps each helper with the Peebify icon (up to 48 px where no consent prompt shows it), version info and manifest.
 // The shader warm gets the segment heap for NVIDIA, its NT-heap build for AMD does not; both export Agility SDK data.
 
 const ADMIN_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -86,12 +86,12 @@ const WARM_NT_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalon
 </assembly>
 "#;
 
+// Runs as administrator for elevated games though its manifest doesn't ask for it, so it gets the same DLL search.
+const ELEVATED_ON_DEMAND: &str = "peebify-shader-rec";
+
 const BINARIES: &[(&str, &str, &str)] = &[
-    ("peebify-fps-helper", "Peebify FPS Unlocker", ADMIN_MANIFEST),
-    ("peebify-mod-loader", "Peebify Mod Loader", ADMIN_MANIFEST),
-    ("peebify-launch-shim", "Peebify Launch Shim", ADMIN_MANIFEST),
+    ("peebify-elevated", "Peebify Helper", ADMIN_MANIFEST),
     ("peebify-overlay-helper", "Peebify Overlay", OVERLAY_MANIFEST),
-    ("peebify-gpu-tool", "Peebify GPU Tool", ADMIN_MANIFEST),
     ("peebify-shader-rec", "Peebify Shader Recorder", OVERLAY_MANIFEST),
     ("peebify-shader-warm", "Peebify Shader Warm", WARM_MANIFEST),
     ("peebify-shader-warm-nt", "Peebify Shader Warm", WARM_NT_MANIFEST),
@@ -148,6 +148,27 @@ END
     )
 }
 
+// Returns the icon file with only its pictures up to 48 pixels, for helpers no consent prompt ever shows.
+fn small_icon(full: &[u8]) -> Option<Vec<u8>> {
+    let count = usize::from(u16::from_le_bytes([*full.get(4)?, *full.get(5)?]));
+    let entries: Vec<&[u8]> = (0..count).map(|at| full.get(6 + 16 * at..22 + 16 * at)).collect::<Option<_>>()?;
+    let kept: Vec<&[u8]> = entries.into_iter().filter(|entry| (1..=48).contains(&entry[0])).collect();
+    let mut head = vec![0, 0, 1, 0];
+    head.extend_from_slice(&u16::try_from(kept.len()).ok()?.to_le_bytes());
+    let mut body = Vec::new();
+    let mut offset = 6 + 16 * kept.len();
+    for entry in kept {
+        let size = u32::from_le_bytes(entry[8..12].try_into().ok()?) as usize;
+        let at = u32::from_le_bytes(entry[12..16].try_into().ok()?) as usize;
+        head.extend_from_slice(&entry[..12]);
+        head.extend_from_slice(&u32::try_from(offset).ok()?.to_le_bytes());
+        body.extend_from_slice(full.get(at..at + size)?);
+        offset += size;
+    }
+    head.extend_from_slice(&body);
+    Some(head)
+}
+
 // Writes a manifest and resource script for each helper the enabled features build, and links them in.
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
@@ -162,13 +183,21 @@ fn main() {
     let warm = std::env::var_os("CARGO_FEATURE_SHADER_WARM").is_some();
 
     let icon = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../launcher/icons/icon.ico");
+    let small = out_dir.join("small-icon.ico");
+    let full = std::fs::read(&icon).unwrap_or_else(|error| panic!("failed to read the helper icon: {error}"));
+    let small_bytes = small_icon(&full).filter(|bytes| bytes[4] > 0);
+    let small_bytes = small_bytes.expect("the helper icon has no picture up to 48 px");
+    if let Err(error) = std::fs::write(&small, small_bytes) {
+        panic!("failed to write the small helper icon: {error}");
+    }
     let msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     for &(binary, description, manifest) in BINARIES {
         let warm_binary = binary.starts_with("peebify-shader-warm");
         if (binary == "peebify-overlay-helper" && !overlay) || (warm_binary && !warm) {
             continue;
         }
-        if msvc && manifest == ADMIN_MANIFEST {
+        let prompts = manifest == ADMIN_MANIFEST || binary == ELEVATED_ON_DEMAND;
+        if msvc && prompts {
             println!("cargo:rustc-link-arg-bin={binary}=/DEPENDENTLOADFLAG:0x800");
         }
         if msvc && warm_binary {
@@ -180,7 +209,8 @@ fn main() {
             panic!("failed to write {binary}'s manifest: {error}");
         }
         let rc = out_dir.join(format!("{binary}.rc"));
-        if let Err(error) = std::fs::write(&rc, resource_script(&icon, &manifest_file, description, &version)) {
+        let icon = if prompts { &icon } else { &small };
+        if let Err(error) = std::fs::write(&rc, resource_script(icon, &manifest_file, description, &version)) {
             panic!("failed to write {binary}'s resources: {error}");
         }
         embed_resource::compile_for(&rc, [binary], embed_resource::NONE)

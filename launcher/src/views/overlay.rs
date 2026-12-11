@@ -30,7 +30,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 
 use crate::backend::overlay;
 use crate::views::app::{self, Cx, Screens};
-use crate::views::assets::{tween, X, ALERT_TRIANGLE, CAMERA, CIRCLE_DOT, EASE_OUT_SOFT, MIC, SEARCH};
+use crate::views::assets::{
+    tween, X, ALERT_TRIANGLE, CAMERA, CIRCLE_DOT, EASE_OUT_SOFT, GAUGE, HISTORY, MIC, ROTATE_CCW, SEARCH,
+};
 use crate::views::data::{game, GameId};
 use crate::views::events::{accelerator_of, capture_hint, spaced_accelerator, Keys, KeysProps, ShortcutCapture};
 use crate::views::gallery::{
@@ -1554,9 +1556,12 @@ impl Crash {
 
 const PENDING_TIMEOUT: Duration = Duration::from_secs(15);
 const TICK: Duration = Duration::from_secs(1);
-const TRACKS_DEFAULT: &str = "desktop,mic";
+const TRACKS_DEFAULT: &str = "desktop";
 const SHOT_KEY: &str = "overlayShotHotkey";
 const REC_KEY: &str = "overlayRecHotkey";
+const REPLAY_KEY: &str = "overlayReplayHotkey";
+const QUALITY_KEY: &str = "overlayRecQuality";
+const QUALITIES: [&str; 3] = ["efficient", "balanced", "high"];
 const MIC_TRACK: &str = "mic";
 const FAINT: Color = white(0.55);
 const TILE_INK: Color = white(0.7);
@@ -1704,7 +1709,7 @@ fn dismiss_props(tone: Color) -> IconButtonProps {
         press_scale: None,
     };
     let icon = Some(Icon { shape: X, size: 14.0, spin: false });
-    IconButtonProps { label: t("common.dismiss"), tip: Some(String::new()), icon, look, ..IconButtonProps::default() }
+    IconButtonProps { label: t("common.dismiss"), icon, look, ..IconButtonProps::default() }
 }
 
 // Plants a notice, amber with a warning mark or red for an error, and returns it with its dismiss button.
@@ -1824,6 +1829,12 @@ pub struct OverlayCaptures {
     foundation: NodeId,
     mic_title: NodeId,
     mic: Toggle,
+    quality_title: NodeId,
+    quality: SegmentedControl,
+    replay_title: NodeId,
+    replay: Toggle,
+    save_at: NodeId,
+    save: ActionRow,
     notice_at: NodeId,
     notice: Option<(CaptureNotice, NodeId, IconButton)>,
     told: Option<CaptureNotice>,
@@ -1859,9 +1870,22 @@ impl OverlayCaptures {
         let mic_row = row(scene, audio, true, ACTION_PAD);
         tile(scene, mic_row, MIC, TILE_INK);
         let mic_title = row_title(scene, mic_row);
+        let quality_row = row(scene, audio, false, ACTION_PAD);
+        tile(scene, quality_row, GAUGE, TILE_INK);
+        let quality_title = row_title(scene, quality_row);
+        let mic = Toggle::plant(cx, mic_row, ToggleProps::default());
+        let quality = SegmentedControl::plant(cx, quality_row, SegmentProps::default());
+        let replays = GroupBox::plant(cx, main, BoxProps::default()).node;
+        let scene = cx.scene().ok_or_else(gone)?;
+        let replay_row = row(scene, replays, true, ACTION_PAD);
+        tile(scene, replay_row, HISTORY, TILE_INK);
+        let replay_title = row_title(scene, replay_row);
+        let save_at = scene.add(replays, Content::Group);
+        scene.set_style(save_at, column(0.0));
+        let save = ActionRow::plant(scene, save_at, false, ROTATE_CCW, TILE_INK);
         let notice_at = scene.add(card.body, Content::Group);
         scene.set_style(notice_at, Style { display: Display::None, ..column(0.0) });
-        let mic = Toggle::plant(cx, mic_row, ToggleProps::default());
+        let replay = Toggle::plant(cx, replay_row, ToggleProps::default());
         let library = CaptureLibrary::plant(cx, room.right, props).ok_or_else(gone)?;
         let mut captures = OverlayCaptures {
             title,
@@ -1872,6 +1896,12 @@ impl OverlayCaptures {
             foundation,
             mic_title,
             mic,
+            quality_title,
+            quality,
+            replay_title,
+            replay,
+            save_at,
+            save,
             notice_at,
             notice: None,
             told: None,
@@ -2056,7 +2086,7 @@ impl OverlayCaptures {
         let accelerator = |id: &str| {
             config.hotkeys.iter().find(|hotkey| hotkey.id == id).map_or_else(String::new, |hotkey| hotkey.accelerator.clone())
         };
-        let (shot_keys, rec_keys) = (accelerator(SHOT_KEY), accelerator(REC_KEY));
+        let (shot_keys, rec_keys, replay_keys) = (accelerator(SHOT_KEY), accelerator(REC_KEY), accelerator(REPLAY_KEY));
         let support = self.support.unwrap_or(CaptureSupport { supported: true, recording_supported: true });
         let unsupported = self.support.is_some_and(|support| !support.supported);
         let mic_on = selected_tracks(cx.stores).iter().any(|track| track == MIC_TRACK);
@@ -2064,6 +2094,20 @@ impl OverlayCaptures {
         let mic_words = t("overlay.captures.micInClips");
         let aria = Some(mic_words.clone());
         self.mic.set(cx, ToggleProps { checked: mic_on, disabled: !mic_usable, aria, compact: false });
+        let quality = cx.stores.settings.values.get(QUALITY_KEY).cloned().unwrap_or_else(|| "balanced".to_string());
+        let options = QUALITIES
+            .iter()
+            .map(|id| (id.to_string(), t(&format!("settings.items.overlayRecQuality.options.{id}"))))
+            .collect();
+        let quality_words = t("overlay.captures.clipQuality");
+        let aria = Some(quality_words.clone());
+        self.quality.set(cx, SegmentProps { options, value: quality, aria, compact: true, ..SegmentProps::default() });
+        let replay_words = t("overlay.captures.instantReplay");
+        let (replay_on, replay_game) = (config.instant_replay, config.replay_game.is_some());
+        let usable = replay_game && support.recording_supported;
+        let aria = Some(replay_words.clone());
+        self.replay.set(cx, ToggleProps { checked: replay_on, disabled: !usable, aria, compact: false });
+        self.save.dress(cx, &t("overlay.captures.saveReplay"), false, &replay_keys);
         let shooting = if self.shooting { "overlay.captures.takingScreenshot" } else { "overlay.captures.takeScreenshot" };
         self.shot.dress(cx, &t(shooting), false, &shot_keys);
         let words = record_words(self.pending, recording, &elapsed(since, now_ms()));
@@ -2082,6 +2126,9 @@ impl OverlayCaptures {
         said.put(scene, self.foundation, drawer_wrapped(&t("overlay.captures.needsMediaFoundation"), 12.0, FAINT));
         said.show(scene, self.foundation, !support.recording_supported, narrow());
         said.put(scene, self.mic_title, label(&mic_words, super::sans(14.0, 500), white(1.0)));
+        said.put(scene, self.quality_title, label(&quality_words, super::sans(14.0, 500), white(1.0)));
+        said.put(scene, self.replay_title, label(&replay_words, super::sans(14.0, 500), white(1.0)));
+        said.show(scene, self.save_at, replay_on && usable, column(0.0));
     }
 
     // ------------ Input ------------
@@ -2111,6 +2158,18 @@ impl OverlayCaptures {
         if self.mic.event(cx, event).is_some() {
             let next = toggled_audio_tracks(&selected_tracks(cx.stores), MIC_TRACK).join(",");
             store::set(cx, "overlayAudioTracks", &next);
+            return true;
+        }
+        if let Some(quality) = self.quality.event(cx, event) {
+            store::set(cx, QUALITY_KEY, &quality);
+            return true;
+        }
+        if self.replay.event(cx, event).is_some() {
+            self.toggle_replay(cx);
+            return true;
+        }
+        if self.save.event(cx, event) {
+            ipc::call(cx, "overlay-save-replay", Vec::new(), |_, _, _| {});
             return true;
         }
         false
@@ -2145,6 +2204,22 @@ impl OverlayCaptures {
             let failed = reply.failed().then(|| reply.error_or("overlay.captures.screenshotFailed"));
             post(cx, &inbox, |kept| kept.shot = Some(failed));
         });
+    }
+
+    // Turns instant replay on or off for the game the overlay is attached to, showing the change at once.
+    fn toggle_replay(&mut self, cx: &mut Cx) {
+        let Some(config) = cx.stores.overlay.config.as_mut() else {
+            return;
+        };
+        let Some(game) = config.replay_game.clone() else {
+            return;
+        };
+        config.instant_replay = !config.instant_replay;
+        let on = config.instant_replay;
+        cx.stores.changed.insert(Changed::OVERLAY);
+        self.dress(cx);
+        let key = format!("games.{game}.instantReplay");
+        ipc::set_config_value(cx, &key, serde_json::json!(on), |cx, _, _| store::reload_config(cx));
     }
 
     // Starts or stops a recording through the backend, ignored while one is pending.
@@ -5362,7 +5437,7 @@ mod tests {
         assert_eq!(csv(" desktop, mic ,,game "), owned(&["desktop", "mic", "game"]));
         assert!(csv("").is_empty() && csv(" , ").is_empty());
         let mut stores = Stores::default();
-        assert_eq!(selected_tracks(&stores), owned(&["desktop", "mic"]));
+        assert_eq!(selected_tracks(&stores), owned(&["desktop"]));
         stores.settings.values.insert("overlayAudioTracks".into(), "game".into());
         assert_eq!(selected_tracks(&stores), owned(&["game"]));
     }
@@ -5545,7 +5620,9 @@ mod capture_library_tests {
     fn item(path: &str, game: Option<&str>, taken_at: f64) -> MediaItem {
         let (path, name, game_id) = (path.to_string(), path.to_string(), game.map(str::to_string));
         let (kind, favourite, duration_ms) = (MediaKind::Screenshot, false, None);
-        MediaItem { path, kind, game_id, name, size_bytes: 1000.0, taken_at, thumb_path: None, favourite, duration_ms }
+        let (thumb_path, read_only) = (None, false);
+        let size_bytes = 1000.0;
+        MediaItem { path, kind, game_id, name, size_bytes, taken_at, thumb_path, favourite, duration_ms, read_only }
     }
 
     fn paths(items: &[MediaItem]) -> Vec<&str> {

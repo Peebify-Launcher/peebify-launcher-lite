@@ -1,11 +1,9 @@
-#![windows_subsystem = "windows"]
-
 // ------------ FPS Unlocker Helper ------------
 // Runs as administrator: starts or waits for the game, then hooks the stub DLL in so it can lift the frame cap.
 // Progress and errors go back to the launcher through shared memory.
 
 #[cfg(windows)]
-mod helper {
+pub mod helper {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
@@ -16,8 +14,10 @@ mod helper {
         STARTUPINFOW,
     };
 
-    use peebify_helpers::common::process::{find_processes_under, game_window_thread, is_running, root_forms, Hook};
-    use peebify_helpers::common::wide;
+    use peebify_helpers::common::process::{
+        find_processes_under, game_window_thread, is_running, root_forms, Hook, PinnedLibrary,
+    };
+    use peebify_helpers::common::{checksum_argument, wide};
     use peebify_helpers::common::cmdline;
     use peebify_helpers::fps::section::SectionView;
     use peebify_helpers::fps::shared::{
@@ -36,6 +36,7 @@ mod helper {
         attach: Option<String>,
         root: Option<PathBuf>,
         game_arguments: Vec<String>,
+        dll_sha256: Option<[u8; 32]>,
     }
 
     struct Game {
@@ -49,8 +50,9 @@ mod helper {
         let mut attach = None;
         let mut root = None;
         let mut game_arguments = Vec::new();
+        let mut dll_sha256 = None;
 
-        let mut arguments = std::env::args().skip(1);
+        let mut arguments = std::env::args().skip(crate::JOB_ARGUMENTS);
         while let Some(argument) = arguments.next() {
             let mut value = || {
                 arguments
@@ -61,6 +63,7 @@ mod helper {
                 "--game" => game = Some(PathBuf::from(value()?)),
                 "--attach" => attach = Some(value()?),
                 "--root" => root = Some(PathBuf::from(value()?)),
+                "--dll-sha256" => dll_sha256 = Some(checksum_argument(value()?)?),
                 "--" => {
                     game_arguments.extend(arguments);
                     break;
@@ -78,6 +81,7 @@ mod helper {
             attach,
             root,
             game_arguments,
+            dll_sha256,
         })
     }
 
@@ -181,13 +185,14 @@ mod helper {
         Ok(exe.with_file_name(STUB_NAME))
     }
 
-    // Hooks the stub DLL into the game's window thread and waits for the stub to report in.
-    fn inject(shared: &Shared, thread: u32, process: HANDLE) -> Result<(), String> {
+    // Hooks the checked stub DLL into the game's window thread and waits for the stub to report in.
+    fn inject(shared: &Shared, thread: u32, process: HANDLE, expected: Option<[u8; 32]>) -> Result<(), String> {
         if thread == 0 {
             return Err("The game's window closed before the unlocker could attach.".to_string());
         }
-        let stub = stub_path()?;
-        Hook { dll: &stub, export: c"WndProc", who: "unlocker" }.attach(
+        let expected = expected.ok_or("Peebify passed no checksum for the unlocker's stub, so it is not loaded.")?;
+        let library = PinnedLibrary::open_checked(&stub_path()?, &expected)?;
+        Hook { library: &library, export: c"WndProc", who: "unlocker" }.attach(
             thread,
             process,
             || shared.status.store(STATUS_INJECTING, Ordering::Release),
@@ -279,7 +284,7 @@ mod helper {
         shared.game_pid.store(game.pid, Ordering::Release);
 
         let outcome = wait_for_window(shared, game.handle, game.pid)
-            .and_then(|thread| inject(shared, thread, game.handle))
+            .and_then(|thread| inject(shared, thread, game.handle, options.dll_sha256))
             .and_then(|()| wait_until_ready(shared, game.handle));
 
         unsafe { CloseHandle(game.handle) };
@@ -294,14 +299,3 @@ mod helper {
     }
 }
 
-// Exits with the code the unlocker run returns.
-#[cfg(windows)]
-fn main() {
-    std::process::exit(helper::main());
-}
-
-// Exits with a failure code, since the launch shim only works on Windows.
-#[cfg(not(windows))]
-fn main() {
-    std::process::exit(1);
-}

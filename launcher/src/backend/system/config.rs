@@ -773,17 +773,21 @@ const WRITABLE_GAME_KEYS: &[(&str, ValueKind)] = &[
     ("beforeLaunch", ValueKind::Str),
     ("borderless", ValueKind::Bool),
     ("contentTags", ValueKind::StrArrayOrNull),
+    ("customLauncherArgs", ValueKind::Str),
     ("graphicsApi", ValueKind::Str),
     ("highPriority", ValueKind::Bool),
+    ("instantReplay", ValueKind::Bool),
     ("launchArgs", ValueKind::Str),
     ("launchEnv", ValueKind::Str),
     ("launchViaSteam", ValueKind::Bool),
+    ("overlay", ValueKind::Bool),
     ("playtimeColor", ValueKind::Str),
     ("resolution", ValueKind::Str),
     ("resourceQuality", ValueKind::Str),
     ("serverRegion", ValueKind::Str),
     ("shaderPrecompile", ValueKind::Bool),
     ("shaderRecord", ValueKind::Bool),
+    ("shaderTraversal", ValueKind::Bool),
     ("voicePackLanguage", ValueKind::Str),
 ];
 
@@ -907,6 +911,16 @@ pub(in crate::backend) async fn set_config(app: &App, args: &[Value]) -> Result<
     }
     if let Some((id, "shaderRecord")) = game_key.filter(|_| value == Value::Bool(true)) {
         crate::backend::shaders::recorder::accept_now(app, id);
+    }
+    if let Some((id, "shaderTraversal")) = game_key.filter(|_| value == Value::Bool(false)) {
+        let reason = crate::backend::shaders::recorder::TRAVERSAL_TURNED_OFF;
+        crate::backend::shaders::recorder::stop_traversal(app, id, reason);
+    }
+    if let Some((id, "shaderTraversal")) = game_key.filter(|_| value == Value::Bool(true)) {
+        crate::backend::shaders::recorder::accept_now(app, id);
+    }
+    if let Some((id, leaf @ ("overlay" | "instantReplay"))) = game_key {
+        backend(app).overlay.on_game_setting_changed(id, leaf);
     }
     let game_key = game_key.map(|(_, name)| name);
     let shader_key =
@@ -1173,7 +1187,7 @@ pub(in crate::backend) async fn get_settings(app: &App) -> Result<Value, String>
     })))
 }
 
-const BACKEND_OWNED_BEHAVIOR: [&str; 3] = ["modsPath", "overlayCaptureFolder", "activeGameId"];
+const BACKEND_OWNED_BEHAVIOR: [&str; 4] = ["modsPath", "overlayCaptureFolder", "activeGameId", "overlayDefaults"];
 
 // Checks that a setting id may be set directly, refusing those with their own control.
 fn setting_may_write(key: &str) -> Result<(), String> {
@@ -1236,12 +1250,15 @@ pub(in crate::backend) async fn set_setting(app: &App, args: &[Value]) -> Result
     if key == "animatedWallpaper" && value == "true" {
         backend(app).wallpaper.wake("after animated wallpapers were turned on");
     }
-    if key == "peebifyContent" {
-        super::remote_config::allow(value != "false");
-    }
     if key == "peebifyContent" && value == "true" {
         backend(app).wallpaper.wake("after Peebify online content was turned on");
         crate::backend::system::remote_config::spawn_refresh(app);
+    }
+    if key == "peebifyContent" {
+        super::remote_config::follow_content(app);
+    }
+    if key == "peebifyContent" || key == "usageCheckIn" {
+        super::remote_config::spawn_usage_round(app);
     }
     if key.starts_with("overlay") {
         backend(app).overlay.on_setting_changed(key);
@@ -1484,7 +1501,8 @@ fn default_behavior() -> Value {
         "overlayEnabled": false,
         "overlayHotkey": "Alt+P",
         "overlayShotHotkey": "Alt+S",
-        "overlayRecHotkey": "Alt+R",
+        "overlayRecHotkey": "Alt+C",
+        "overlayReplayHotkey": "Alt+L",
         "overlayCaptureFolder": "",
         "overlayShotFormat": "png",
         "overlayShotQuality": "90",
@@ -1493,10 +1511,13 @@ fn default_behavior() -> Value {
         "overlayRecFps": "60",
         "overlayRecCodec": "h264",
         "overlayRecQuality": "balanced",
-        "overlayAudioTracks": "desktop,mic",
+        "overlayKeepClips": "forever",
+        "overlayAudioTracks": "desktop",
         "overlayAudioDiscord": "",
+        "overlayDefaults": 2,
 
         "peebifyContent": true,
+        "usageCheckIn": true,
         "checkForUpdates": true,
         "updateBehavior": "auto-install",
         "allowRollback": true,
@@ -1546,6 +1567,20 @@ fn deep_merge(target: &mut Value, source: &Value) {
     }
 }
 
+// Moves a config that never changed the old record shortcut or audio tracks onto the new defaults, once.
+fn move_old_overlay_defaults(behavior: &mut serde_json::Map<String, Value>) {
+    if behavior.get("overlayDefaults").and_then(Value::as_u64).is_some_and(|seen| seen >= 2) {
+        return;
+    }
+    if behavior.get("overlayRecHotkey").and_then(Value::as_str) == Some("Alt+R") {
+        behavior.insert("overlayRecHotkey".to_string(), json!("Alt+C"));
+    }
+    if behavior.get("overlayAudioTracks").and_then(Value::as_str) == Some("desktop,mic") {
+        behavior.insert("overlayAudioTracks".to_string(), json!("desktop"));
+    }
+    behavior.insert("overlayDefaults".to_string(), json!(2));
+}
+
 // Puts back every behavior setting that is missing or of the wrong type, then heals the grouped ones.
 pub fn sanitize_behavior(merged: &mut Value) {
     let defaults = default_behavior();
@@ -1558,6 +1593,7 @@ pub fn sanitize_behavior(merged: &mut Value) {
         return;
     }
     let behavior = merged["behavior"].as_object_mut().expect("checked above");
+    move_old_overlay_defaults(behavior);
 
     if let Some(Value::Bool(on)) = behavior.get("shaderBackground") {
         let mode = if *on { "idle" } else { "off" };
@@ -1978,6 +2014,168 @@ pub(in crate::backend) async fn open_logs_folder(app: &App) -> Result<Value, Str
     }
 }
 
+// ------------ Diagnostics ------------
+// One zip in the Downloads folder with the newest launch log, the crash log, the shader queue and each game's shader
+// logs, state and accepted anti-cheats, plus a short about.txt. The user folder is hidden in every file.
+
+const DIAGNOSTIC_SHADER_FILES: [&str; 5] =
+    ["state.json", "warm.log", "recorder.log", "recorder-helper.log", "recorder-markers.json"];
+const DIAGNOSTICS_EDITION: &str = "Lite";
+
+// Lists the files a diagnostics zip holds, as the name inside the zip and the file on disk, skipping missing ones.
+fn diagnostics_files(logs_dir: &Path, shaders_dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut files = Vec::new();
+    if let Some(log) = newest_launch_log(logs_dir) {
+        let name = log.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
+        files.push((format!("logs/{name}"), log));
+    }
+    files.push(("logs/crashes.log".to_string(), logs_dir.join("crashes.log")));
+    files.push(("shaders/queue.json".to_string(), shaders_dir.join("queue.json")));
+    let mut games: Vec<(String, PathBuf)> = std::fs::read_dir(shaders_dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .map(|entry| (entry.file_name().to_string_lossy().to_string(), entry.path()))
+                .collect()
+        })
+        .unwrap_or_default();
+    games.sort();
+    for (game, dir) in games {
+        files.extend(DIAGNOSTIC_SHADER_FILES.iter().map(|file| (format!("shaders/{game}/{file}"), dir.join(file))));
+    }
+    files.retain(|(_, path)| path.is_file());
+    files
+}
+
+// Returns the about.txt lines: version, edition, Windows build, and the graphics card with its driver.
+fn diagnostics_about(gpu: Option<(&str, &str)>) -> String {
+    let card = gpu.map_or_else(|| "unknown".to_string(), |(name, driver)| format!("{name} (driver {driver})"));
+    format!(
+        "Peebify {} ({})\nEdition: {DIAGNOSTICS_EDITION}\nWindows build: {}\nGraphics card: {card}\n",
+        host::VERSION,
+        crate::backend::BUILD_TYPE,
+        super::logger::windows_build()
+    )
+}
+
+// Returns the first free zip path in the folder for the date, adding -2, -3 and so on when taken.
+fn diagnostics_path(dir: &Path, date: &str, taken: impl Fn(&Path) -> bool) -> PathBuf {
+    let first = dir.join(format!("peebify-diagnostics-{date}.zip"));
+    if !taken(&first) {
+        return first;
+    }
+    (2..)
+        .map(|n| dir.join(format!("peebify-diagnostics-{date}-{n}.zip")))
+        .find(|path| !taken(path))
+        .unwrap_or(first)
+}
+
+// Packs named files into a zip, each deflated, and returns its bytes.
+fn zip_files(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+    let (time, date) = dos_time(chrono::Local::now().naive_local());
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, bytes) in files {
+        let mut crc = flate2::Crc::new();
+        crc.update(bytes);
+        let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(bytes).map_err(|e| e.to_string())?;
+        let packed = encoder.finish().map_err(|e| e.to_string())?;
+        let fits = |n: usize| u32::try_from(n).map_err(|_| format!("{name} is too large for a zip"));
+        let (offset, size, full) = (fits(out.len())?, fits(packed.len())?, fits(bytes.len())?);
+        let name_len = u16::try_from(name.len()).map_err(|_| format!("{name} is too long for a zip"))?;
+        let mut shared = Vec::new();
+        for half in [20u16, 0x0800, 8, time, date] {
+            shared.extend_from_slice(&half.to_le_bytes());
+        }
+        for word in [crc.sum(), size, full] {
+            shared.extend_from_slice(&word.to_le_bytes());
+        }
+        shared.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&shared);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&packed);
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&shared);
+        central.extend_from_slice(&[0; 12]);
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let count = u16::try_from(files.len()).map_err(|_| "too many files for a zip".to_string())?;
+    let (central_at, central_len) = (u32::try_from(out.len()), u32::try_from(central.len()));
+    let (Ok(central_at), Ok(central_len)) = (central_at, central_len) else {
+        return Err("the diagnostics are too large for a zip".to_string());
+    };
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&central_len.to_le_bytes());
+    out.extend_from_slice(&central_at.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    Ok(out)
+}
+
+// Returns a local time as the zip format's two-second time and its date.
+fn dos_time(at: chrono::NaiveDateTime) -> (u16, u16) {
+    use chrono::{Datelike, Timelike};
+    let time = (at.hour() << 11) | (at.minute() << 5) | (at.second() / 2);
+    let date = ((at.year().clamp(1980, 2107) - 1980) as u32) << 9 | (at.month() << 5) | at.day();
+    (time as u16, date as u16)
+}
+
+// Reads the listed files with the user folder hidden and adds about.txt, skipping files that can't be read.
+fn diagnostics_contents(files: Vec<(String, PathBuf)>, about: String) -> Vec<(String, Vec<u8>)> {
+    let mut contents: Vec<(String, Vec<u8>)> = files
+        .into_iter()
+        .filter_map(|(name, path)| {
+            let bytes = std::fs::read(path).ok()?;
+            Some((name, super::logger::mask_profile(&String::from_utf8_lossy(&bytes)).into_bytes()))
+        })
+        .collect();
+    contents.push(("about.txt".to_string(), super::logger::mask_profile(&about).into_bytes()));
+    contents
+}
+
+// Writes the diagnostics zip into the Downloads folder and shows it selected in Explorer.
+pub(in crate::backend) async fn save_diagnostics(app: &App) -> Result<Value, String> {
+    super::logger::flush();
+    let state = backend(app);
+    let (logs_dir, shaders_dir) = (state.logs_dir.clone(), state.user_data.join("shaders"));
+    let gpu = state.shaders.gpu();
+    let about = diagnostics_about(gpu.as_ref().map(|gpu| (gpu.name.as_str(), gpu.driver_version.as_str())));
+    let Some(folder) = host::downloads_dir().or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from)) else {
+        return Ok(err_response("Windows did not say where the Downloads folder is."));
+    };
+    let written = host::spawn_blocking(move || {
+        let zip = zip_files(&diagnostics_contents(diagnostics_files(&logs_dir, &shaders_dir), about))?;
+        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let path = diagnostics_path(&folder, &date, Path::exists);
+        std::fs::write(&path, zip).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok::<PathBuf, String>(path)
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|written| written);
+    match written {
+        Ok(path) => {
+            log::info!("[config] Saved diagnostics to {}", path.display());
+            reveal_in_explorer(&path);
+            Ok(ok_with(json!({ "path": path.to_string_lossy() })))
+        }
+        Err(e) => {
+            log::error!("[config] Could not save diagnostics: {e}");
+            Ok(err_response(e))
+        }
+    }
+}
+
 const WIPE_BUSY_MSG: &str =
     "Finish or cancel the running download or uninstall before clearing launcher data.";
 
@@ -2171,6 +2369,7 @@ mod tests {
             "overlayHotkey",
             "overlayShotHotkey",
             "overlayRecHotkey",
+            "overlayReplayHotkey",
             "",
             "account.token",
             "games.wuwa.gamePath",
@@ -2298,7 +2497,25 @@ mod tests {
     fn a_missing_or_null_track_list_still_heals() {
         let mut merged = json!({ "behavior": { "overlayAudioTracks": "null" } });
         sanitize_behavior(&mut merged);
-        assert_eq!(merged["behavior"]["overlayAudioTracks"], json!("desktop,mic"));
+        assert_eq!(merged["behavior"]["overlayAudioTracks"], json!("desktop"));
+    }
+
+    #[test]
+    fn the_old_record_shortcut_and_tracks_move_to_the_new_defaults_once() {
+        let mut old = json!({ "behavior": { "overlayRecHotkey": "Alt+R", "overlayAudioTracks": "desktop,mic" } });
+        sanitize_behavior(&mut old);
+        assert_eq!(old["behavior"]["overlayRecHotkey"], json!("Alt+C"));
+        assert_eq!(old["behavior"]["overlayAudioTracks"], json!("desktop"));
+        assert_eq!(old["behavior"]["overlayDefaults"], json!(2));
+
+        let mut chosen = json!({ "behavior": { "overlayRecHotkey": "Alt+F9", "overlayAudioTracks": "game,mic" } });
+        sanitize_behavior(&mut chosen);
+        assert_eq!(chosen["behavior"]["overlayRecHotkey"], json!("Alt+F9"));
+        assert_eq!(chosen["behavior"]["overlayAudioTracks"], json!("game,mic"));
+
+        old["behavior"]["overlayRecHotkey"] = json!("Alt+R");
+        sanitize_behavior(&mut old);
+        assert_eq!(old["behavior"]["overlayRecHotkey"], json!("Alt+R"), "a later choice of Alt+R is kept");
     }
 
     #[test]
@@ -2928,5 +3145,80 @@ mod config_tests {
             let profile = json!({ "displayName": name });
             assert_eq!(rust_folder(&profile), folder_name_for(name), "{name}");
         }
+    }
+
+    // ------------ Diagnostics Tests ------------
+
+    #[test]
+    fn diagnostics_take_only_the_logs_and_shader_notes_never_settings_recordings_or_packs() {
+        let root = scratch("diagnostics-files");
+        let (logs, shaders) = (root.join("logs"), root.join("shaders"));
+        let wuwa = shaders.join("wuwa");
+        std::fs::create_dir_all(&wuwa).unwrap();
+        std::fs::create_dir_all(shaders.join("genshin")).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+        for (dir, name) in [
+            (&logs, "launch-2026-12-01T10-00-00.000Z.log"),
+            (&logs, "launch-2026-12-07T10-00-00.000Z.log"),
+            (&logs, "crashes.log"),
+            (&shaders, "queue.json"),
+            (&wuwa, "state.json"),
+            (&wuwa, "warm.log"),
+            (&wuwa, "recorder-markers.json"),
+            (&wuwa, "recording.pack"),
+            (&wuwa, "library.bin"),
+            (&wuwa, "shared.pack"),
+            (&root, CONFIG_FILE),
+        ] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let names: Vec<String> = diagnostics_files(&logs, &shaders).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(
+            names,
+            [
+                "logs/launch-2026-12-07T10-00-00.000Z.log",
+                "logs/crashes.log",
+                "shaders/queue.json",
+                "shaders/wuwa/state.json",
+                "shaders/wuwa/warm.log",
+                "shaders/wuwa/recorder-markers.json",
+            ]
+        );
+        assert!(diagnostics_files(&root.join("none"), &root.join("none")).is_empty(), "missing files are skipped");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn diagnostics_hide_the_user_folder_and_unpack_as_a_zip() {
+        let Some(profile) = std::env::var("USERPROFILE").ok().filter(|p| p.trim().chars().count() >= 4) else {
+            return;
+        };
+        let root = scratch("diagnostics-mask");
+        let log = root.join("warm.log");
+        std::fs::write(&log, format!(r"cache at {profile}\AppData\Local\NVIDIA")).unwrap();
+        let about = diagnostics_about(Some(("RTX", "591.44")));
+        assert!(about.contains("Edition: ") && about.contains("Graphics card: RTX (driver 591.44)"), "{about}");
+        let contents = diagnostics_contents(vec![("shaders/wuwa/warm.log".to_string(), log)], about);
+        let text = String::from_utf8(contents[0].1.clone()).unwrap();
+        assert_eq!(text, r"cache at %USERPROFILE%\AppData\Local\NVIDIA");
+        assert_eq!(contents[1].0, "about.txt");
+        let zip = zip_files(&contents).unwrap();
+        let unpacked = crate::backend::downloads::members::read_member(zip.clone(), "shaders/wuwa/warm.log", 1 << 20);
+        assert_eq!(unpacked.unwrap(), contents[0].1);
+        let about = crate::backend::downloads::members::read_member(zip, "about.txt", 1 << 20).unwrap();
+        assert_eq!(about, contents[1].1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_second_diagnostics_zip_on_the_same_day_gets_a_number() {
+        let dir = Path::new(r"C:\Downloads");
+        let first = diagnostics_path(dir, "2026-12-07", |_| false);
+        assert_eq!(first, dir.join("peebify-diagnostics-2026-12-07.zip"));
+        let taken = [first.clone(), dir.join("peebify-diagnostics-2026-12-07-2.zip")];
+        let third = diagnostics_path(dir, "2026-12-07", |path| taken.iter().any(|t| t == path));
+        assert_eq!(third, dir.join("peebify-diagnostics-2026-12-07-3.zip"));
+        let at = chrono::NaiveDate::from_ymd_opt(2026, 12, 7).unwrap().and_hms_opt(13, 45, 31).unwrap();
+        assert_eq!(dos_time(at), ((13 << 11) | (45 << 5) | 15, ((2026 - 1980) << 9) | (12 << 5) | 7));
     }
 }
