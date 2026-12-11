@@ -23,12 +23,13 @@ const ICON_ASSET: &str = "icons/app.png";
 const SHOW_ID: u32 = 1;
 const QUIT_ID: u32 = 2;
 const FIRST_LAUNCH_ID: u32 = 100;
+const MENU_GAMES: usize = 3;
 const ADD_TRIES: u32 = 4;
 const ADD_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
 
 // ------------ Menu Content ------------
-// The facts the menu is built from, read on the caller's thread, and the entries they give: open, the installed games
-// of the library with the last played first and the ones that cannot start greyed with their reason, and quit.
+// The facts the menu is built from, read on the caller's thread, and the entries they give: open, the three last played
+// installed games of the library with the ones that cannot start greyed with their reason, and quit.
 
 pub(crate) struct Snapshot {
     pub installed: Vec<String>,
@@ -62,7 +63,7 @@ pub(crate) fn snapshot(state: &BackendState) -> Snapshot {
 
 // Builds the menu entries from the facts and gives the game ids in launch-entry order.
 pub(crate) fn entries(snapshot: &Snapshot) -> (Vec<Entry>, Vec<String>) {
-    let games = snapshot.installed.clone();
+    let games: Vec<String> = snapshot.installed.iter().take(MENU_GAMES).cloned().collect();
     let launches: Vec<Entry> = games
         .iter()
         .zip(FIRST_LAUNCH_ID..)
@@ -80,13 +81,12 @@ pub(crate) fn entries(snapshot: &Snapshot) -> (Vec<Entry>, Vec<String>) {
         })
         .collect();
     let quit = if snapshot.quit_pending { t("tray.quitNow") } else { t("tray.quit") };
-    let menu = vec![
-        item(SHOW_ID, &t("tray.open")),
-        separator(),
-        Entry { enabled: !launches.is_empty(), children: launches, ..item(0, &t("tray.launch")) },
-        separator(),
-        item(QUIT_ID, &quit),
-    ];
+    let mut menu = vec![item(SHOW_ID, &t("tray.open")), separator()];
+    if !launches.is_empty() {
+        menu.extend(launches);
+        menu.push(separator());
+    }
+    menu.push(item(QUIT_ID, &quit));
     (menu, games)
 }
 
@@ -552,8 +552,8 @@ mod tests {
         game_profiles::display_name(game_profiles::profile(game)).to_string()
     }
 
-    fn launches(menu: &[Entry]) -> &[Entry] {
-        &menu[2].children
+    fn launches(menu: &[Entry]) -> Vec<&Entry> {
+        menu.iter().filter(|entry| entry.id >= FIRST_LAUNCH_ID).collect()
     }
 
     #[test]
@@ -564,6 +564,16 @@ mod tests {
         let listed: Vec<(u32, String)> = launches(&menu).iter().map(|entry| (entry.id, entry.label.clone())).collect();
         assert_eq!(listed, vec![(100, name_of(third)), (101, name_of(first)), (102, name_of(second))]);
         assert!(launches(&menu).iter().all(|entry| entry.enabled && !entry.separator && entry.children.is_empty()));
+        assert!(menu[2..5].iter().all(|entry| entry.id >= FIRST_LAUNCH_ID));
+    }
+
+    #[test]
+    fn the_tray_menu_lists_only_the_three_last_played_games() {
+        let [first, second, third, fourth, ..] = game_profiles::GAME_IDS;
+        let (menu, games) = entries(&facts(&[fourth, third, second, first], &[], &[]));
+        assert_eq!(games, vec![fourth.to_string(), third.to_string(), second.to_string()]);
+        assert_eq!(launches(&menu).len(), 3);
+        assert_eq!(menu.len(), 7);
     }
 
     #[test]
@@ -595,13 +605,15 @@ mod tests {
     }
 
     #[test]
-    fn open_and_quit_are_always_enabled_and_launch_only_with_games() {
+    fn open_and_quit_are_always_enabled_and_games_show_only_when_installed() {
         let every = game_profiles::GAME_IDS;
         let (menu, _) = entries(&facts(&[], &[], &[]));
-        assert!(menu[0].enabled && menu[4].enabled && !menu[2].enabled);
-        assert!(launches(&menu).is_empty());
+        let ids: Vec<(u32, bool)> = menu.iter().map(|entry| (entry.id, entry.separator)).collect();
+        assert_eq!(ids, vec![(SHOW_ID, false), (0, true), (QUIT_ID, false)]);
+        assert!(menu[0].enabled && menu[2].enabled);
         let (menu, _) = entries(&facts(&every, &every, &[]));
-        assert!(menu[0].enabled && menu[2].enabled && menu[4].enabled);
+        assert!(menu[0].enabled && menu[menu.len() - 1].enabled);
+        assert_eq!(launches(&menu).len(), 3);
         assert!(launches(&menu).iter().all(|entry| !entry.enabled));
     }
 
@@ -632,16 +644,10 @@ mod tests {
             menu.iter().map(|entry| (entry.id, entry.label.clone(), entry.separator)).collect();
         assert_eq!(
             shape,
-            vec![
-                (1, t("tray.open"), false),
-                (0, String::new(), true),
-                (0, t("tray.launch"), false),
-                (0, String::new(), true),
-                (2, t("tray.quit"), false),
-            ]
+            vec![(1, t("tray.open"), false), (0, String::new(), true), (2, t("tray.quit"), false)]
         );
         let waiting = Snapshot { quit_pending: true, ..facts(&[], &[], &[]) };
-        assert_eq!(entries(&waiting).0[4].label, t("tray.quitNow"));
+        assert_eq!(entries(&waiting).0[2].label, t("tray.quitNow"));
         assert!(shape.iter().all(|(_, label, separator)| *separator || !label.starts_with("tray.")));
     }
 

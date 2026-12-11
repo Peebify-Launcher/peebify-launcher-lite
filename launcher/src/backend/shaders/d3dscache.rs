@@ -43,8 +43,8 @@ const EXIT_POLL: Duration = Duration::from_secs(1);
 const EXIT_MISSES: usize = 2;
 const WATCH_EVERY: Duration = Duration::from_secs(3);
 const WATCH_SAFETY: Duration = Duration::from_secs(45);
+const LAUNCH_FOLD_GRACE: Duration = Duration::from_secs(15);
 const FREE_SLACK: u64 = 512 << 20;
-const FULL_CHECK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const KEEPS_BUILD: u32 = 26_100;
 const REFUSED_COMPILER: &str = "compiler";
 const REFUSED_RAN: &str = "ran";
@@ -52,10 +52,11 @@ const MIB: f64 = (1u64 << 20) as f64;
 const DRIVE_FIXED: u32 = 3;
 
 static TURN: Mutex<()> = Mutex::new(());
-static FOLDING: Mutex<Option<String>> = Mutex::new(None);
+static FOLDING: Mutex<Option<(String, u64)>> = Mutex::new(None);
+static FOLD_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WATCHERS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 static QUIT: AtomicBool = AtomicBool::new(false);
-static HALTED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+static HALTED: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Default::default);
 static WAIT_NOTED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 static GAME_STOPPED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 const FOLD_WAITS_EVENT: &str = "shader-fold-waits";
@@ -642,6 +643,19 @@ pub(super) enum When {
     Start,
 }
 
+impl When {
+    // Returns when a fold runs, for the log.
+    fn note(self) -> &'static str {
+        match self {
+            When::Compiled => "after a compile",
+            When::Stopped => "after a stopped compile",
+            When::Launch => "before a launch",
+            When::Exit => "after the game closed",
+            When::Start => "at start",
+        }
+    }
+}
+
 #[derive(PartialEq, Eq, Debug)]
 enum Folded {
     Done,
@@ -781,8 +795,19 @@ impl ShaderService {
             }) as Report
         });
         let (home, moved, bytes) = (None, 0, (0, 0));
-        let mut run = FoldRun { root, dir: dir_buf, game_id, game, identity, stop, state, home, moved, cheap, report, bytes };
+        let started = Instant::now();
+        let mut run =
+            FoldRun { root, dir: dir_buf, game_id, game, identity, stop, state, home, moved, cheap, report, bytes, when };
         let all = run.fold(exe_name, rescue);
+        if run.bytes.1 > 0 || run.moved > 0 {
+            let rest = match (run.stop.now(), all) {
+                (true, _) => ", then it stopped for the game or a launch",
+                (false, false) => ", and some of it waits for a later fold",
+                (false, true) => "",
+            };
+            let ms = started.elapsed().as_millis();
+            log::info!("shaders: {game_id}: the hand-over {} ended in {ms} ms with {} dbs in{rest}", when.note(), run.moved);
+        }
         if run.moved > 0 {
             run.record();
         }
@@ -902,7 +927,12 @@ pub(super) fn turn() -> parking_lot::MutexGuard<'static, ()> {
 
 // Tells whether a fold of the game is running now.
 pub(super) fn folding(game_id: &str) -> bool {
-    FOLDING.lock().as_deref() == Some(game_id)
+    fold_serial(game_id).is_some()
+}
+
+// Returns the serial of the game's running fold, or nothing when none runs.
+fn fold_serial(game_id: &str) -> Option<u64> {
+    FOLDING.lock().as_ref().filter(|(id, _)| id == game_id).map(|(_, serial)| *serial)
 }
 
 // Waits until the game's fold is over or the job is cancelled.
@@ -925,7 +955,7 @@ pub(super) fn game_stopped() {
 
 // Tells whether folds of the game must stop now, for quitting or a halt.
 fn halted(game_id: &str) -> bool {
-    QUIT.load(Ordering::Acquire) || HALTED.lock().contains(game_id)
+    QUIT.load(Ordering::Acquire) || HALTED.lock().contains_key(game_id)
 }
 
 pub(super) struct Halt(String);
@@ -933,24 +963,77 @@ pub(super) struct Halt(String);
 impl Halt {
     // Halts folds of the game until the returned guard is dropped.
     pub(super) fn new(game_id: &str) -> Halt {
-        HALTED.lock().insert(game_id.to_string());
+        *HALTED.lock().entry(game_id.to_string()).or_default() += 1;
         Halt(game_id.to_string())
     }
 }
 
 impl Drop for Halt {
-    // Lets folds of the game run again.
+    // Lets folds of the game run again once no other halt holds them.
     fn drop(&mut self) {
-        HALTED.lock().remove(&self.0);
+        let mut halted = HALTED.lock();
+        if let Some(count) = halted.get_mut(&self.0) {
+            *count -= 1;
+            if *count == 0 {
+                halted.remove(&self.0);
+            }
+        }
+    }
+}
+
+// ------------ A Launch Never Waits Long On A Fold ------------
+// A fold the launch would wait on (a compile's, the one at start, one after the game closed) gets 15 s; past that it is
+// halted, rolls back, and runs again once the game has closed.
+
+pub(super) struct LaunchLimit(Arc<AtomicBool>);
+
+impl LaunchLimit {
+    // Watches the game's folds while it launches and halts one that has run past the grace.
+    pub(super) fn new(game_id: &str) -> LaunchLimit {
+        let live = Arc::new(AtomicBool::new(true));
+        let (watching, id) = (Arc::clone(&live), game_id.to_string());
+        host::spawn(async move {
+            let mut seen: Option<(u64, Instant)> = None;
+            while watching.load(Ordering::Acquire) {
+                seen = match (fold_serial(&id), seen) {
+                    (Some(now), Some((was, at))) if now == was => Some((was, at)),
+                    (Some(now), _) => Some((now, Instant::now())),
+                    (None, _) => None,
+                };
+                if let Some((serial, at)) = seen.filter(|(_, at)| at.elapsed() >= LAUNCH_FOLD_GRACE) {
+                    log::info!(
+                        "shaders: {id} is launching and its hand-over ran past {}s, so it stops and goes on after the \
+                         game closes",
+                        at.elapsed().as_secs()
+                    );
+                    let _halt = Halt::new(&id);
+                    while watching.load(Ordering::Acquire) && fold_serial(&id) == Some(serial) {
+                        tokio::time::sleep(STOP_EVERY).await;
+                    }
+                    seen = None;
+                    continue;
+                }
+                tokio::time::sleep(STOP_EVERY).await;
+            }
+        });
+        LaunchLimit(live)
+    }
+}
+
+impl Drop for LaunchLimit {
+    // Ends the watch, which lets halted folds run again.
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
 struct Folding;
 
 impl Folding {
-    // Marks the game as folding until the guard is dropped.
+    // Marks the game as folding until the guard is dropped, each fold under its own serial.
     fn new(game_id: &str) -> Folding {
-        *FOLDING.lock() = Some(game_id.to_string());
+        let serial = FOLD_SERIAL.fetch_add(1, Ordering::AcqRel);
+        *FOLDING.lock() = Some((game_id.to_string(), serial));
         Folding
     }
 }
@@ -1005,6 +1088,7 @@ struct FoldRun<'a> {
     cheap: bool,
     report: Option<Report>,
     bytes: (u64, u64),
+    when: When,
 }
 
 impl FoldRun<'_> {
@@ -1058,7 +1142,7 @@ impl FoldRun<'_> {
         }
         let mut damaged = Vec::new();
         for db in &dbs {
-            match intact(db) {
+            match intact(db, &self.stop) {
                 Ok(()) => {}
                 Err(Fail::Damaged(why)) => damaged.push((db.clone(), why)),
                 Err(other) => return Err(other),
@@ -1096,14 +1180,23 @@ impl FoldRun<'_> {
             if !in_place && free_bytes_for(&home_path).is_some_and(|free| free < len + FREE_SLACK) {
                 return Err(Fail::Wait("the game's drive is short of free space".into()));
             }
-            if target.exists() {
-                let check = self.needs_check(&name, &target);
+            let started = Instant::now();
+            let how = if target.exists() {
                 let game = &self.game;
-                merge_db(db, &target, &|path| game.owns(path), identity.as_ref(), &self.stop, check)?;
+                let into = len_of(&target);
+                merge_db(db, &target, &|path| game.owns(path), identity.as_ref(), &self.stop)?;
+                format!("merged into the game's {} db", megabytes(into))
             } else {
                 copy_db(db, &target, &exe, identity.as_ref(), &self.stop)?;
                 moved.push(name.clone());
-            }
+                "moved in whole".to_string()
+            };
+            log::info!(
+                "shaders: {}: {name} ({}) {how} in {} ms",
+                self.game_id,
+                megabytes(len),
+                started.elapsed().as_millis()
+            );
             if db_name(&name) == Some(true) {
                 self.state.identity = Some(identity.clone().unwrap_or_default());
             }
@@ -1111,14 +1204,6 @@ impl FoldRun<'_> {
         }
         self.moved += dbs.len();
         Ok(moved)
-    }
-
-    // Tells whether a game db needs a full integrity check, skipped when unchanged and read this week.
-    fn needs_check(&self, name: &str, target: &Path) -> bool {
-        let len = std::fs::metadata(target).map_or(0, |meta| meta.len());
-        let same = self.state.dbs.iter().any(|db| db.name == name && db.len == len);
-        let fresh = self.state.read_ms.is_some_and(|at| now_ms() - at < FULL_CHECK_MS);
-        !(same && fresh)
     }
 
     // Adds the bytes handed over and reports the fold's progress.
@@ -1208,6 +1293,8 @@ impl FoldRun<'_> {
         let moving = self.moved_folder();
         self.bytes.1 = folders.chain(moving).map(|path| folder_bytes(&path)).sum();
         if self.bytes.1 > 0 {
+            let size = megabytes(self.bytes.1);
+            log::info!("shaders: {}: {size} of compiled pipelines go into its D3DSCache {}", self.game_id, self.when.note());
             self.advance(0);
         }
         let mut all = self.adopt_moved();
@@ -1273,7 +1360,7 @@ impl FoldRun<'_> {
         }
     }
 
-    // Records the game folder's db names and sizes after a fold, so the next one can skip checks.
+    // Records the game folder's db names and sizes after a fold, so a later look can tell whether they were trimmed.
     fn record(&mut self) {
         if self.state.folder.is_empty() {
             return;
@@ -1293,6 +1380,11 @@ impl FoldRun<'_> {
 // Returns the total size of a folder's dbs.
 fn folder_bytes(path: &Path) -> u64 {
     listing(path).map_or(0, |(_, dbs)| dbs.iter().filter_map(|db| std::fs::metadata(db).ok()).map(|m| m.len()).sum())
+}
+
+// Returns a size in megabytes with one decimal, for the log.
+fn megabytes(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / MIB)
 }
 
 // Returns the hand-over speed in megabytes a second, zero within the first second.
@@ -1643,10 +1735,15 @@ fn quick_check(conn: &Connection, schema: &str) -> rusqlite::Result<bool> {
     Ok(rows == ["ok"])
 }
 
-// Checks a db with SQLite, failing as damaged when corrupt and as a wait when it can't be opened.
-pub(super) fn intact(db: &Path) -> Result<(), Fail> {
+// Checks a db with SQLite, failing as damaged when corrupt and as a wait when it can't be opened or the fold stops.
+pub(super) fn intact(db: &Path, stop: &Arc<Stop>) -> Result<(), Fail> {
     let damaged = |why: String| Fail::Damaged(format!("{} {why}", db.display()));
-    match open_rw(db).and_then(|conn| quick_check(&conn, "main")) {
+    let watch = Arc::clone(stop);
+    let checked = open_rw(db).and_then(|mut conn| {
+        conn.progress_handler(PROGRESS_STEPS, Some(move || watch.now()))?;
+        quick_check(&conn, "main")
+    });
+    match checked {
         Ok(true) => Ok(()),
         Ok(false) => Err(damaged("fails SQLite's check".into())),
         Err(e) if matches!(e.sqlite_error_code(), Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)) => {
@@ -1796,7 +1893,6 @@ pub(super) fn merge_db(
     owns: &dyn Fn(&str) -> bool,
     identity: Option<&AppIdentity>,
     stop: &Arc<Stop>,
-    check: bool,
 ) -> Result<(), Fail> {
     let adapter = target.file_name().is_some_and(|n| db_name(&n.to_string_lossy()) == Some(true));
     if held(target) || held(&sidecar(target, "-wal")) {
@@ -1819,9 +1915,6 @@ pub(super) fn merge_db(
     let missing = missing_entries(&conn)?;
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let merged = (|| -> Result<(), Fail> {
-        if check && missing && !quick_check(&conn, "main")? {
-            return Err(Fail::Refuse("the game's db fails SQLite's check".into()));
-        }
         let sql = "SELECT exe_path, app_name, engine_name, ifnull(app_version, 0), ifnull(engine_version, 0) FROM main.app_id";
         let rows: Vec<(Option<String>, AppIdentity)> = conn
             .prepare(sql)?
@@ -2477,6 +2570,7 @@ pub(super) mod tests {
             cheap,
             report: None,
             bytes: (0, 0),
+            when: When::Start,
         }
     }
 
@@ -2642,9 +2736,9 @@ pub(super) mod tests {
         make_db(&staged, r"C:\data\stage\Game.exe", "NV_GB202", &[(b"k1", b"new"), (b"k2", b"two")]);
         make_db(&target, r"C:\Games\Game.exe", "NV_GB202", &[(b"k1", b"old")]);
         let owns = |path: &str| path == r"C:\Games\Game.exe";
-        merge_db(&staged, &target, &owns, None, &never(), true).unwrap();
+        merge_db(&staged, &target, &owns, None, &never()).unwrap();
         assert_eq!(values(&target), vec![(b"k1".to_vec(), b"old".to_vec()), (b"k2".to_vec(), b"two".to_vec())]);
-        merge_db(&staged, &target, &owns, None, &never(), true).unwrap();
+        merge_db(&staged, &target, &owns, None, &never()).unwrap();
         assert_eq!(values(&target).len(), 2, "merging again adds nothing");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2657,13 +2751,13 @@ pub(super) mod tests {
         make_db(&target, r"C:\Games\Game.exe", "NV_AD102", &[(b"k1", b"one")]);
         make_db(&other, r"C:\Games\Other.exe", "NV_GB202", &[(b"k1", b"one")]);
         let owns = |path: &str| path == r"C:\Games\Game.exe";
-        assert!(matches!(merge_db(&staged, &target, &owns, None, &never(), true), Err(Fail::Refuse(_))));
-        assert!(matches!(merge_db(&staged, &other, &owns, None, &never(), true), Err(Fail::Refuse(_))));
+        assert!(matches!(merge_db(&staged, &target, &owns, None, &never()), Err(Fail::Refuse(_))));
+        assert!(matches!(merge_db(&staged, &other, &owns, None, &never()), Err(Fail::Refuse(_))));
         assert_eq!(values(&other).len(), 1, "a refused merge changes nothing");
         let running = Stop::new(|| true);
         let fresh = dir.join("f.dxcache");
         make_db(&fresh, r"C:\Games\Game.exe", "NV_GB202", &[]);
-        assert!(matches!(merge_db(&staged, &fresh, &owns, None, &running, true), Err(Fail::Wait(_))));
+        assert!(matches!(merge_db(&staged, &fresh, &owns, None, &running), Err(Fail::Wait(_))));
         assert!(values(&fresh).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2676,13 +2770,13 @@ pub(super) mod tests {
         make_db(&target, r"C:\Games\Game.exe", "NV_GB202", &[]);
         let owns = |path: &str| path == r"C:\Games\Game.exe";
         let one = AppIdentity { name: Some("Game".into()), engine: Some("Unity".into()), version: 3, engine_version: 2022 };
-        merge_db(&staged, &target, &owns, Some(&one), &never(), true).unwrap();
+        merge_db(&staged, &target, &owns, Some(&one), &never()).unwrap();
         let conn = Connection::open(&target).unwrap();
         let stamped: (String, i64) = conn.query_row("SELECT app_name, app_version FROM app_id", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!(stamped, ("Game".to_string(), 3));
         drop(conn);
         let other = AppIdentity { version: 9, ..one };
-        assert!(matches!(merge_db(&staged, &target, &owns, Some(&other), &never(), true), Err(Fail::Refuse(_))));
+        assert!(matches!(merge_db(&staged, &target, &owns, Some(&other), &never()), Err(Fail::Refuse(_))));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2711,11 +2805,12 @@ pub(super) mod tests {
         let dir = temp("damaged");
         let broken = dir.join(ADAPTER);
         std::fs::write(&broken, vec![0x5a; 8192]).unwrap();
-        assert!(matches!(intact(&broken), Err(Fail::Damaged(_))), "not a database");
-        assert!(matches!(intact(&dir.join("missing.dxcache")), Err(Fail::Wait(_))), "one that can't be opened waits");
+        assert!(matches!(intact(&broken, &never()), Err(Fail::Damaged(_))), "not a database");
+        let missing = intact(&dir.join("missing.dxcache"), &never());
+        assert!(matches!(missing, Err(Fail::Wait(_))), "one that can't be opened waits");
         let good = dir.join("F4EB2D6C-ED2B-4BDD-AD9D-F913287E6768.dxcache");
         make_db(&good, r"C:\data\stage\Game.exe", "NV_GB202", &[]);
-        assert!(intact(&good).is_ok());
+        assert!(intact(&good, &never()).is_ok());
         let holder = File::open(&good).unwrap();
         assert!(held(&good));
         drop(holder);

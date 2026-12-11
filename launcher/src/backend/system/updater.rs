@@ -52,6 +52,10 @@ const STAGE_STAMP_NAME: &str = "stage.json";
 const INSTALL_MANIFEST_NAME: &str = "install-manifest.json";
 const STAGE_TIMEOUT: Duration = Duration::from_secs(120);
 const ATTEMPT_MARKER_NAME: &str = "update-attempt.json";
+const SETUP_LOG_SEEN_NAME: &str = "setup-log-seen.txt";
+const SETUP_RUN_START: &str = "---- peebify-installer start";
+const SETUP_RUN_END: &str = "---- peebify-installer exit";
+const SETUP_LINES: usize = 16;
 const WHATS_NEW_NAME: &str = "whats-new.json";
 const AUTO_INSTALL_ATTEMPTS: u32 = 1;
 const GATE_REVEAL_GRACE: Duration = Duration::from_secs(2);
@@ -531,6 +535,7 @@ fn check_when_idle(app: &App) {
 pub(crate) fn start(app: &App) {
     let app = app.clone();
     host::spawn(async move {
+        report_setup_run(&app);
         if startup_update_active() {
             let mut guard = StartupGateGuard::new(&app);
             if run_startup_auto_update(&app).await {
@@ -1008,7 +1013,20 @@ async fn download(dir: &Path, release: &Release) -> Result<Ready, CheckError> {
     keep_only_part(&folder, &part);
     std::fs::create_dir_all(&folder).map_err(|e| format!("could not create {}: {e}", folder.display()))?;
     let started = Instant::now();
-    stream_to(&release.setup_url, &part, release.size).await.map_err(CheckError::Failed)?;
+    let kept = std::fs::metadata(&part).map_or(0, |meta| meta.len());
+    log::info!(
+        "Launcher update v{} downloading: {} bytes from {}, {kept} already here.",
+        release.version,
+        release.size,
+        release.setup_url
+    );
+    let streamed = stream_to(&release.setup_url, &part, release.size).await;
+    let reached = std::fs::metadata(&part).map_or(0, |meta| meta.len());
+    let speed = fetch_speed(reached.saturating_sub(kept), started.elapsed().as_secs_f64());
+    if let Err(e) = streamed {
+        return Err(CheckError::Failed(format!("{e} (stopped at {reached} of {} bytes, {speed})", release.size)));
+    }
+    log::info!("Launcher update v{} setup downloaded at {speed}.", release.version);
     let hashing = part.clone();
     let hashed = host::spawn_blocking(move || hashes_of(&hashing)).await;
     let fetched = match hashed {
@@ -1046,6 +1064,60 @@ async fn download(dir: &Path, release: &Release) -> Result<Ready, CheckError> {
         started.elapsed().as_millis()
     );
     Ok(ready)
+}
+
+// Formats a download speed in kilobytes a second, for the log.
+fn fetch_speed(bytes: u64, secs: f64) -> String {
+    let speed = if secs > 0.0 { bytes as f64 / 1024.0 / secs } else { 0.0 };
+    format!("{speed:.1} KB/s")
+}
+
+// Returns the first line of setup's last run in its log and that run's other lines, progress steps left out.
+fn last_setup_run(text: &str) -> Option<(&str, Vec<&str>)> {
+    let at = text.rfind(SETUP_RUN_START)?;
+    let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let mut lines = text[line_start..].lines();
+    let head = lines.next()?;
+    let notes: Vec<&str> = lines.filter(|line| !setup_progress(line)).collect();
+    let skip = notes.len().saturating_sub(SETUP_LINES);
+    Some((head, notes.into_iter().skip(skip).collect()))
+}
+
+// Tells whether a setup log line is only a progress step such as "[time] [ 40.0%] Copying files…".
+fn setup_progress(line: &str) -> bool {
+    line.split_once("] [")
+        .and_then(|(_, rest)| rest.split_once("%]"))
+        .is_some_and(|(percent, _)| percent.trim().parse::<f32>().is_ok())
+}
+
+// Copies setup's last finished run into this log once, so logs sent from About show how the last update went.
+fn report_setup_run(app: &App) {
+    let (Some(data), Some(dir)) = (app.try_backend().map(|state| state.user_data.clone()), updates_dir(app)) else {
+        return;
+    };
+    let Ok(text) = std::fs::read_to_string(data.join("logs").join("installer.log")) else {
+        return;
+    };
+    let finished = |notes: &Vec<&str>| notes.last().is_some_and(|line| line.contains(SETUP_RUN_END));
+    let Some((head, notes)) = last_setup_run(&text).filter(|(_, notes)| finished(notes)) else {
+        return;
+    };
+    let seen = dir.join(SETUP_LOG_SEEN_NAME);
+    if std::fs::read_to_string(&seen).is_ok_and(|was| was.trim() == head.trim()) {
+        return;
+    }
+    let clean = notes.last().is_some_and(|line| line.trim_end().ends_with("exit: 0"));
+    log::info!("Setup's last run: {}", head.split(" args=").next().unwrap_or(head));
+    for line in notes {
+        match clean {
+            true => log::info!("  setup {line}"),
+            false => log::warn!("  setup {line}"),
+        }
+    }
+    let noted = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&seen, head.trim()));
+    if let Err(e) = noted {
+        log::debug!("Could not note setup's last run as reported: {e}");
+    }
 }
 
 // Reads the recorded ready update when its setup is still on disk at the listed size.
@@ -1525,6 +1597,26 @@ mod tests {
             sig_url: None,
             notes: String::new(),
         }
+    }
+
+    #[test]
+    fn only_setups_last_run_is_reported_without_its_progress_steps() {
+        let log = "[1] ---- peebify-installer start: setup v5.4.0 args=[\"/UPDATE\"]\n\
+                   [2] [ 40.0%] Copying files…\n\
+                   [3] ---- peebify-installer exit: 0\n\
+                   [4] ---- peebify-installer start: setup v5.4.4 args=[\"/UPDATE\", \"--pid\"]\n\
+                   [5] update: v5.4.0 -> v5.4.4\n\
+                   [6] [ 72.2%] Installing update…\n\
+                   [7] update: could not replace the launcher\n\
+                   [8] [100.0%] Done\n\
+                   [9] ---- peebify-installer exit: 1\n";
+        let (head, notes) = last_setup_run(log).unwrap();
+        assert!(head.starts_with("[4] ") && head.contains("--pid"), "{head}");
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        assert!(notes[1].contains("could not replace") && notes[2].ends_with("exit: 1"));
+        assert!(setup_progress("[2026-12-11 19:39:28.685] [ 10.0%] Downloading…"));
+        assert!(!setup_progress("[2026-12-11 20:31:51.384] update: complete"));
+        assert_eq!(last_setup_run("no runs here"), None);
     }
 
     #[test]

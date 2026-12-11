@@ -1,6 +1,6 @@
 // ------------ Tray Flyout ------------
-// The glass window a left click on the tray icon opens: Quiet, the last played game, the other games, the download, a
-// waiting update and the ways back in. Its slots are fixed at opening; it closes on focus loss, Escape or an action.
+// The glass window a left click on the tray icon opens: the last played game, the other games, the download and update
+// when there are any, and Open and Quit. Its slots are fixed at opening; it closes on focus loss, Escape or an action.
 
 use std::time::{Duration, Instant};
 
@@ -16,57 +16,66 @@ use peebify_ui::window::{self, WindowId};
 use peebify_ui::{frame, tray, Color, Px};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 
-use crate::backend::system::platform;
 use crate::views::actions::{can_pause_job, current_job, range_total, today, GameFilter};
 use crate::views::app::{self, Cx, Screens};
-use crate::views::assets::{icon_src_for, source};
+use crate::views::assets::{icon_src_for, PAUSE, PLAY, POWER};
 use crate::views::data::{game, GameId};
 use crate::views::ipc::{self, QueueJob};
-use crate::views::store::{self, Changed, Stores, View};
+use crate::views::menus::{IconButton, IconButtonProps, IconLook, Placement};
+use crate::views::store::{self, Changed, Stores};
 use crate::views::text::{fmt_hm, t, tv, Arg};
 use crate::views::widgets::{
-    activated, flow, label, plate, pressable, ActionButton, BarSize, ButtonProps, ProgressBar, ProgressProps, Size,
-    Toggle, ToggleProps, Variant,
+    activated, flow, label, plate, pressable, ActionButton, BarSize, ButtonProps, Icon, Ink, ProgressBar,
+    ProgressProps, Size, Variant,
 };
 use crate::views::{home, sans, white, GLASS_BORDER, RADIUS_CARD, RADIUS_UI, TOOLTIP};
 
 // ------------ Size ------------
-// Every slot has a fixed height in CSS pixels; the strip of other games and the update slot are there only when the
-// flyout opens with something to show in them.
+// Every slot has a fixed height in CSS pixels; the strip of other games and the activity box are there only when the
+// flyout opens with something to show in them, and a hairline stands in for an empty activity box.
 
 const TITLE: &str = "Peebify";
 const ZOOM: f32 = 1.0;
-const WIDTH: f32 = 340.0;
+const WIDTH: f32 = 316.0;
 const PAD: f32 = 14.0;
-const GAP: f32 = 12.0;
-const HEADER: f32 = 28.0;
-const LAST_PLAYED: f32 = 56.0;
+const GAP: f32 = 14.0;
+const LAST_PLAYED: f32 = 48.0;
 const OTHERS: f32 = 36.0;
-const DOWNLOAD: f32 = 52.0;
-const UPDATE: f32 = 32.0;
-const FOOTER: f32 = 32.0;
+const HAIRLINE: f32 = 1.0;
+const BOX_PAD: f32 = 4.0;
+const BOX_GAP: f32 = 4.0;
+const JOB_ROW: f32 = 40.0;
+const UPDATE_ROW: f32 = 34.0;
+const FOOTER: f32 = 34.0;
 const BIG_ICON: f32 = 48.0;
-const SMALL_ICON: f32 = 32.0;
-const MAX_OTHERS: usize = 7;
+const SMALL_ICON: f32 = 36.0;
+const MAX_OTHERS: usize = 5;
 const REOPEN_AFTER: Duration = Duration::from_millis(300);
 
+// Returns the activity slot's height: the box around the download and update rows, or the hairline without either.
+fn activity_height(job: bool, update: bool) -> f32 {
+    match (job, update) {
+        (false, false) => HAIRLINE,
+        (true, false) => BOX_PAD * 2.0 + JOB_ROW,
+        (false, true) => BOX_PAD * 2.0 + UPDATE_ROW,
+        (true, true) => BOX_PAD * 2.0 + JOB_ROW + UPDATE_ROW + HAIRLINE + BOX_GAP * 2.0,
+    }
+}
+
 // Returns the flyout's height in CSS pixels for the slots it opens with.
-fn height(others: bool, update: bool) -> f32 {
-    let mut slots = vec![HEADER, LAST_PLAYED, DOWNLOAD, FOOTER];
+fn height(others: bool, job: bool, update: bool) -> f32 {
+    let mut slots = vec![LAST_PLAYED, activity_height(job, update), FOOTER];
     if others {
         slots.push(OTHERS);
-    }
-    if update {
-        slots.push(UPDATE);
     }
     let gaps = (slots.len() - 1) as f32 * GAP;
     PAD * 2.0 + slots.iter().sum::<f32>() + gaps
 }
 
 // Returns the flyout's size in screen pixels at a monitor's dots per inch.
-fn physical(others: bool, update: bool, dpi: u32) -> (i32, i32) {
+fn physical(others: bool, job: bool, update: bool, dpi: u32) -> (i32, i32) {
     let scale = dpi.max(1) as f32 / 96.0;
-    ((WIDTH * scale).round() as i32, (height(others, update) * scale).round() as i32)
+    ((WIDTH * scale).round() as i32, (height(others, job, update) * scale).round() as i32)
 }
 
 // ------------ What It Shows ------------
@@ -102,7 +111,7 @@ fn busy(stores: &Stores, id: GameId) -> bool {
     stores.games.running.contains(&id) || stores.games.launching.contains(&id)
 }
 
-// Returns the download slot's words for a job, or the idle words.
+// Returns the download row's words for a job, or the idle words once the job it opened with has ended.
 fn job_words(job: Option<&QueueJob>) -> String {
     let Some(job) = job else {
         return t("tray.idle");
@@ -144,11 +153,12 @@ fn open(ui: &mut Ui, icon: Px) {
         return;
     };
     app::with(ui, main, |cx, _| store::refresh_playtime(cx));
-    let (others, update) = {
+    let (others, job, update) = {
         let stores = ui.slot::<Stores>();
-        (games_by_last_play(stores).len() > 1, offered_update(stores).is_some())
+        let job = current_job(&stores.queue.jobs).is_some();
+        (games_by_last_play(stores).len() > 1, job, offered_update(stores).is_some())
     };
-    let size = physical(others, update, tray::dpi_at(icon));
+    let size = physical(others, job, update, tray::dpi_at(icon));
     let rect = tray::popup_rect(icon, size);
     let Some(window) = frame::open_panel(ui, TITLE, rect, on) else {
         log::warn!("tray: the flyout window could not be made");
@@ -159,7 +169,7 @@ fn open(ui: &mut Ui, icon: Px) {
     let windows = ui.slot::<app::Windows>();
     windows.flyout = Some(window);
     windows.screens.push((window, Screens::default()));
-    app::with(ui, window, |cx, screens| *app::flyout(screens) = Flyout::plant(cx, others, update));
+    app::with(ui, window, |cx, screens| *app::flyout(screens) = Flyout::plant(cx, others, job, update));
     surface::place(ui, window, rect, true, true);
     frame::show(ui, window, true);
     if !frame::foreground(ui, window) {
@@ -217,8 +227,8 @@ fn show_launcher() {
 }
 
 // ------------ The Flyout ------------
-// A header with Quiet, the last played game with Launch, the other games as icons, the download slot with Pause, the
-// update slot with Restart and the footer. Each slot keeps its nodes and changes only its words and states.
+// The last played game with Launch, the other games as icons, the activity box with the download and its Pause and
+// the update and its Restart, and the footer with Open and Quit. Each slot keeps its nodes and changes only its words.
 
 struct First {
     id: GameId,
@@ -226,17 +236,19 @@ struct First {
     launch: ActionButton,
 }
 
+struct Download {
+    words: NodeId,
+    bar: ProgressBar,
+    pause: IconButton,
+}
+
 pub struct Flyout {
-    quiet: Toggle,
     first: Option<First>,
     others: Vec<(NodeId, GameId)>,
-    job_words: NodeId,
-    job_bar: ProgressBar,
-    pause: ActionButton,
+    download: Option<Download>,
     restart: Option<ActionButton>,
     open: ActionButton,
-    gallery: ActionButton,
-    quit: ActionButton,
+    quit: IconButton,
 }
 
 // Returns a single line text look that ends in an ellipsis when it is too long.
@@ -244,34 +256,54 @@ fn line(text: &str, size: f32, weight: u16, color: Color) -> Content {
     Content::Text(TextLook { trim: Trim::Ellipsis, ..label(text, sans(size, weight), color) })
 }
 
-// Adds a row of the given height that lays its children out in a line.
-fn row(scene: &mut Scene, parent: NodeId, height: f32, gap: f32) -> NodeId {
-    let node = scene.add(parent, Content::Group);
-    let style = Style {
+// Returns the style of a row of the given height that lays its children out in a line.
+fn row_style(height: f32, gap: f32) -> Style {
+    Style {
         direction: Direction::Row,
         align: Align::Center,
         gap: (gap, 0.0),
         size: (Dim::Auto, Dim::Px(height)),
         shrink: 0.0,
         ..flow()
-    };
-    scene.set_style(node, style);
+    }
+}
+
+// Adds a row of the given height that lays its children out in a line.
+fn row(scene: &mut Scene, parent: NodeId, height: f32, gap: f32) -> NodeId {
+    let node = scene.add(parent, Content::Group);
+    scene.set_style(node, row_style(height, gap));
+    node
+}
+
+// Adds a row inside the activity box, set in from its left edge more than from its right.
+fn inset_row(scene: &mut Scene, parent: NodeId, height: f32) -> NodeId {
+    let node = scene.add(parent, Content::Group);
+    let padding = Edges { top: 0.0, right: 4.0, bottom: 0.0, left: 8.0 };
+    scene.set_style(node, Style { padding, ..row_style(height, 10.0) });
     node
 }
 
 // Adds a column that takes the room left in its row.
-fn column(scene: &mut Scene, parent: NodeId) -> NodeId {
+fn column(scene: &mut Scene, parent: NodeId, gap: f32) -> NodeId {
     let node = scene.add(parent, Content::Group);
     let style = Style {
         direction: Direction::Column,
         justify: Align::Center,
-        gap: (0.0, 2.0),
+        gap: (0.0, gap),
         grow: 1.0,
         shrink: 1.0,
         min: (Dim::Px(0.0), Dim::Auto),
         ..flow()
     };
     scene.set_style(node, style);
+    node
+}
+
+// Adds a one pixel line of the given ink across its parent, set in by the given amount at both ends.
+fn hairline(scene: &mut Scene, parent: NodeId, color: Color, inset: f32) -> NodeId {
+    let node = scene.add(parent, Content::Box(plate(color, None, 0.0)));
+    let margin = Edges { left: Dim::Px(inset), right: Dim::Px(inset), ..Edges::all(Dim::Px(0.0)) };
+    scene.set_style(node, Style { size: (Dim::Auto, Dim::Px(HAIRLINE)), margin, shrink: 0.0, ..flow() });
     node
 }
 
@@ -288,6 +320,11 @@ fn game_icon(stores: &Stores, id: GameId) -> Option<ImageLook> {
     Some(ImageLook { fit: Fit::Cover, radius: Corners::all(RADIUS_UI), ..ImageLook::of(shown) })
 }
 
+// Returns a 14 px icon of this shape.
+fn icon(shape: &'static [&'static str]) -> Option<Icon> {
+    Some(Icon { shape, size: 14.0, spin: false })
+}
+
 // Returns a small button's props with this label.
 fn small(label: String, variant: Variant, disabled: bool) -> ButtonProps {
     ButtonProps { label, variant, size: Size::Sm, disabled, ..ButtonProps::default() }
@@ -296,17 +333,31 @@ fn small(label: String, variant: Variant, disabled: bool) -> ButtonProps {
 // Returns the Launch button's props, saying Running and off while the game runs.
 fn launch_props(stores: &Stores, id: GameId) -> ButtonProps {
     if busy(stores, id) {
-        small(t("home.startBar.buttons.running"), Variant::Accent, true)
+        small(t("home.startBar.buttons.running"), Variant::Neutral, true)
     } else {
-        small(t("home.startBar.buttons.launch"), Variant::Accent, false)
+        ButtonProps { icon: icon(PLAY), ..small(t("home.startBar.buttons.launch"), Variant::Neutral, false) }
     }
 }
 
-// Returns the Pause button's props for the job under way, off while nothing can be paused.
-fn pause_props(job: Option<&QueueJob>) -> ButtonProps {
+// Returns the Pause button's props for the job under way, showing Resume while it is paused.
+fn pause_props(job: Option<&QueueJob>) -> IconButtonProps {
     let paused = job.is_some_and(|job| job.paused);
-    let label = if paused { t("common.resume") } else { t("common.pause") };
-    small(label, Variant::Neutral, !job.is_some_and(|job| job.paused || can_pause_job(job)))
+    let (label, shape) = if paused { (t("common.resume"), PLAY) } else { (t("common.pause"), PAUSE) };
+    let disabled = !job.is_some_and(|job| job.paused || can_pause_job(job));
+    IconButtonProps { label, icon: icon(shape), placement: Placement::Left, disabled, ..IconButtonProps::default() }
+}
+
+// Returns the Quit button's props: a power icon in a faint square as tall as the Open button.
+fn quit_props() -> IconButtonProps {
+    let look = IconLook {
+        side: FOOTER,
+        radius: RADIUS_UI,
+        fill: white(0.05),
+        hover_fill: white(0.12),
+        ink: Ink { rest: white(0.7), hover: white(1.0) },
+        press_scale: None,
+    };
+    IconButtonProps { label: t("tray.quit"), icon: icon(POWER), placement: Placement::Left, look, ..Default::default() }
 }
 
 // Returns the download bar's props for the job under way.
@@ -316,8 +367,8 @@ fn bar_props(job: Option<&QueueJob>) -> ProgressProps {
 }
 
 impl Flyout {
-    // Builds the flyout's slots from the stores, with the strip and the update slot only when asked for.
-    pub fn plant(cx: &mut Cx, others: bool, update: bool) -> Option<Flyout> {
+    // Builds the flyout's slots from the stores, with the strip, the download and the update only when asked for.
+    pub fn plant(cx: &mut Cx, others: bool, job: bool, update: bool) -> Option<Flyout> {
         let games = games_by_last_play(cx.stores);
         let first = games.first().copied();
         let rest: Vec<(GameId, Option<ImageLook>)> = games
@@ -327,9 +378,8 @@ impl Flyout {
             .map(|id| (*id, game_icon(cx.stores, *id)))
             .collect();
         let first_look = first.map(|id| (id, game_icon(cx.stores, id), today_words(cx.stores, id)));
-        let job = current_job(&cx.stores.queue.jobs).cloned();
+        let current = current_job(&cx.stores.queue.jobs).cloned().filter(|_| job);
         let version = offered_update(cx.stores).filter(|_| update);
-        let app_icon = source("/icons/app.png").map(|shown| ImageLook { fit: Fit::Contain, ..ImageLook::of(shown) });
 
         let scene = cx.scene()?;
         let root = scene.root();
@@ -343,19 +393,13 @@ impl Flyout {
             ..Style::default()
         };
         scene.set_style(pane, pane_style);
-        let header = row(scene, pane, HEADER, 8.0);
-        picture(scene, header, app_icon, 18.0);
-        let name = scene.add(header, line("Peebify", 14.0, 600, white(1.0)));
-        scene.set_style(name, Style { grow: 1.0, shrink: 1.0, min: (Dim::Px(0.0), Dim::Auto), ..flow() });
-        let quiet_words = scene.add(header, line(&t("tray.quiet"), 12.0, 500, white(0.6)));
-        scene.set_style(quiet_words, Style { shrink: 0.0, ..flow() });
 
         let last = row(scene, pane, LAST_PLAYED, 12.0);
         let mut first_parts = None;
         match &first_look {
             Some((id, look, today)) => {
                 picture(scene, last, look.clone(), BIG_ICON);
-                let words = column(scene, last);
+                let words = column(scene, last, 2.0);
                 scene.add(words, line(game(*id).name, 14.0, 600, white(1.0)));
                 let today = scene.add(words, line(today, 12.0, 400, white(0.6)));
                 first_parts = Some((*id, today));
@@ -377,34 +421,40 @@ impl Flyout {
             }
         }
 
-        let slot = row(scene, pane, DOWNLOAD, 12.0);
-        let slot_words = column(scene, slot);
-        let job_words_node = scene.add(slot_words, line(&job_words(job.as_ref()), 13.0, 500, white(0.85)));
-        let restart_row = version.as_ref().map(|version| {
-            let at = row(scene, pane, UPDATE, 12.0);
+        let activity = if current.is_some() || version.is_some() {
+            let node = scene.add(pane, Content::Box(plate(white(0.05), Some((white(0.08), false)), RADIUS_UI)));
+            let style = Style {
+                direction: Direction::Column,
+                gap: (0.0, BOX_GAP),
+                padding: Edges::all(BOX_PAD),
+                shrink: 0.0,
+                ..flow()
+            };
+            scene.set_style(node, style);
+            Some(node)
+        } else {
+            hairline(scene, pane, white(0.08), 0.0);
+            None
+        };
+        let job_row = activity.zip(current.as_ref()).map(|(at, job)| {
+            let at = inset_row(scene, at, JOB_ROW);
+            let words_column = column(scene, at, 6.0);
+            let words = scene.add(words_column, line(&job_words(Some(job)), 13.0, 500, white(0.85)));
+            (at, words_column, words)
+        });
+        if let Some(at) = activity.filter(|_| job_row.is_some() && version.is_some()) {
+            hairline(scene, at, white(0.07), 8.0);
+        }
+        let restart_row = activity.zip(version.as_ref()).map(|(at, version)| {
+            let at = inset_row(scene, at, UPDATE_ROW);
             let words = tv("layout.autoRestart.updateReady", &[("version", Arg::Text(version.clone()))]);
             let text = scene.add(at, line(&words, 13.0, 500, white(0.85)));
             scene.set_style(text, Style { grow: 1.0, shrink: 1.0, min: (Dim::Px(0.0), Dim::Auto), ..flow() });
             at
         });
         let footer = row(scene, pane, FOOTER, 8.0);
-        scene.set_style(
-            footer,
-            Style {
-                direction: Direction::Row,
-                align: Align::Center,
-                justify: Align::Between,
-                size: (Dim::Auto, Dim::Px(FOOTER)),
-                shrink: 0.0,
-                ..flow()
-            },
-        );
+        let open_holder = column(scene, footer, 0.0);
 
-        let quiet = Toggle::plant(
-            cx,
-            header,
-            ToggleProps { checked: platform::quiet(), compact: true, aria: Some(t("tray.quiet")), disabled: false },
-        );
         let first = match first_parts {
             Some((id, today)) => {
                 let launch = ActionButton::plant(cx, last, launch_props(cx.stores, id));
@@ -412,25 +462,16 @@ impl Flyout {
             }
             None => None,
         };
-        let job_bar = ProgressBar::plant(cx, slot_words, bar_props(job.as_ref()));
-        let pause = ActionButton::plant(cx, slot, pause_props(job.as_ref()));
+        let download = job_row.map(|(at, words_column, words)| {
+            let bar = ProgressBar::plant(cx, words_column, bar_props(current.as_ref()));
+            let pause = IconButton::plant(cx, at, pause_props(current.as_ref()));
+            Download { words, bar, pause }
+        });
         let restart = restart_row
-            .map(|at| ActionButton::plant(cx, at, small(t("layout.autoRestart.restartNow"), Variant::Accent, false)));
-        let open = ActionButton::plant(cx, footer, small(t("tray.open"), Variant::Neutral, false));
-        let gallery = ActionButton::plant(cx, footer, small(t("common.gallery"), Variant::Neutral, false));
-        let quit = ActionButton::plant(cx, footer, small(t("tray.quit"), Variant::Neutral, false));
-        Some(Flyout {
-            quiet,
-            first,
-            others: strip,
-            job_words: job_words_node,
-            job_bar,
-            pause,
-            restart,
-            open,
-            gallery,
-            quit,
-        })
+            .map(|at| ActionButton::plant(cx, at, small(t("layout.autoRestart.restartNow"), Variant::Neutral, false)));
+        let open = ActionButton::plant(cx, open_holder, small(t("tray.open"), Variant::Neutral, false));
+        let quit = IconButton::plant(cx, footer, quit_props());
+        Some(Flyout { first, others: strip, download, restart, open, quit })
     }
 
     // Changes the slots' words and states for what the turn changed, never their sizes.
@@ -446,11 +487,13 @@ impl Flyout {
                 scene.set_content(first.today, line(&today, 12.0, 400, white(0.6)));
             }
         }
-        if let Some(scene) = cx.scene() {
-            scene.set_content(self.job_words, line(&job_words(job.as_ref()), 13.0, 500, white(0.85)));
+        if let Some(download) = self.download.as_mut() {
+            if let Some(scene) = cx.scene() {
+                scene.set_content(download.words, line(&job_words(job.as_ref()), 13.0, 500, white(0.85)));
+            }
+            download.bar.set(cx, bar_props(job.as_ref()));
+            download.pause.set(cx, pause_props(job.as_ref()));
         }
-        self.job_bar.set(cx, bar_props(job.as_ref()));
-        self.pause.set(cx, pause_props(job.as_ref()));
     }
 
     // Runs what a press inside the flyout asks for and closes it after an action that leaves it.
@@ -460,14 +503,6 @@ impl Flyout {
                 close_soon(cx.ui);
                 return true;
             }
-        }
-        if let Some(on) = self.quiet.event(cx, event) {
-            if let Some(host) = super::host() {
-                platform::set_quiet(host, on);
-            }
-            let props = ToggleProps { checked: on, compact: true, aria: Some(t("tray.quiet")), disabled: false };
-            self.quiet.set(cx, props);
-            return true;
         }
         let first = self.first.as_mut().and_then(|first| first.launch.event(cx, event).map(|()| first.id));
         let other = || self.others.iter().find(|(node, _)| activated(cx, *node, event)).map(|(_, id)| *id);
@@ -479,7 +514,7 @@ impl Flyout {
             close_soon(cx.ui);
             return true;
         }
-        if self.pause.event(cx, event).is_some() {
+        if self.download.as_mut().is_some_and(|download| download.pause.event(cx, event).is_some()) {
             if let Some(job) = current_job(&cx.stores.queue.jobs).cloned() {
                 in_main(cx.ui, move |cx, _| {
                     if job.paused {
@@ -498,12 +533,6 @@ impl Flyout {
             return true;
         }
         if self.open.event(cx, event).is_some() {
-            show_launcher();
-            close_soon(cx.ui);
-            return true;
-        }
-        if self.gallery.event(cx, event).is_some() {
-            store::set_view(cx, View::Gallery);
             show_launcher();
             close_soon(cx.ui);
             return true;
@@ -527,16 +556,20 @@ mod tests {
 
     #[test]
     fn the_flyout_keeps_one_height_for_the_slots_it_opened_with() {
-        assert_eq!(height(false, false), 2.0 * PAD + HEADER + LAST_PLAYED + DOWNLOAD + FOOTER + 3.0 * GAP);
-        assert_eq!(height(true, false), height(false, false) + OTHERS + GAP);
-        assert_eq!(height(true, true), height(false, false) + OTHERS + UPDATE + 2.0 * GAP);
-        assert_eq!(physical(false, false, 96), (340, height(false, false) as i32));
-        assert_eq!(physical(true, true, 144).0, 510);
-        assert!(physical(false, false, 0).0 > 0);
+        let bare = height(false, false, false);
+        assert_eq!(bare, 2.0 * PAD + LAST_PLAYED + HAIRLINE + FOOTER + 2.0 * GAP);
+        assert_eq!(height(true, false, false), bare + OTHERS + GAP);
+        assert_eq!(height(false, true, false), bare - HAIRLINE + 2.0 * BOX_PAD + JOB_ROW);
+        assert_eq!(height(false, false, true), bare - HAIRLINE + 2.0 * BOX_PAD + UPDATE_ROW);
+        let both = 2.0 * BOX_PAD + JOB_ROW + UPDATE_ROW + HAIRLINE + 2.0 * BOX_GAP;
+        assert_eq!(height(true, true, true), bare + OTHERS + GAP - HAIRLINE + both);
+        assert_eq!(physical(false, false, false, 96), (316, bare as i32));
+        assert_eq!(physical(true, true, true, 144).0, 474);
+        assert!(physical(false, false, false, 0).0 > 0);
     }
 
     #[test]
-    fn the_download_slot_names_its_game_and_whole_percent_or_says_it_is_idle() {
+    fn the_download_row_names_its_game_and_whole_percent_or_says_it_is_idle() {
         let job = QueueJob { game_id: "zzz".to_string(), percent: 42.7, ..QueueJob::default() };
         assert!(job_words(Some(&job)).contains("42"));
         assert!(job_words(Some(&job)).contains(game(GameId::Zzz).name));
@@ -544,6 +577,15 @@ mod tests {
         let paused = QueueJob { paused: true, ..job };
         assert_ne!(job_words(Some(&paused)), job_words(None));
         assert_eq!(job_words(None), t("tray.idle"));
+    }
+
+    #[test]
+    fn the_pause_button_turns_to_resume_while_the_job_is_paused() {
+        let job = QueueJob { game_id: "zzz".to_string(), paused: true, ..QueueJob::default() };
+        let paused = pause_props(Some(&job));
+        assert_eq!((paused.label, paused.disabled), (t("common.resume"), false));
+        assert!(pause_props(None).disabled);
+        assert_eq!(pause_props(None).label, t("common.pause"));
     }
 
     #[test]

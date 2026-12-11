@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 use crate::backend::library::game_profiles;
 use crate::backend::shaders::cache::{profile_api, CacheSize};
-use crate::backend::shaders::d3dscache::When;
+use crate::backend::shaders::d3dscache::{LaunchLimit, When};
 use crate::backend::shaders::library::write_atomic;
 use crate::backend::shaders::status::{
     background_mode, before_launch_mode, game_dir, game_enabled, precompile_on, shader_game_arg, Background,
@@ -969,6 +969,7 @@ impl ShaderService {
         };
         let quick = mode == BeforeLaunch::Quick;
         let _launching = LaunchGuard::new(self, game_id);
+        let _fold_limit = LaunchLimit::new(game_id);
         let plan = {
             let mut inner = self.inner.lock();
             let own = must_wait(mode, inner.active.as_ref().map(|a| (a.game_id.as_str(), a.kind)), game_id);

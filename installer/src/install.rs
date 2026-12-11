@@ -744,8 +744,10 @@ mod uninstall {
 }
 pub use uninstall::{
     dir_size, game_dir_verdict, installed_game_dirs, is_run_dir, perform_uninstall, respawn_for_uninstall,
-    schedule_self_delete, GameDirVerdict, SecondStage, UninstallOptions, RECOVER_RUN_PREFIX,
+    schedule_self_delete, GameDirVerdict, SecondStage, UninstallOptions,
 };
+#[cfg(test)]
+pub use uninstall::RECOVER_RUN_PREFIX;
 use uninstall::directory_ownership;
 
 pub const ROLLBACK_FAILED: &str = "rollback failed";

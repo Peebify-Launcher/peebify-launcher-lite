@@ -20,7 +20,7 @@ use crate::views::text::{tv, Arg};
 
 // ------------ System Notifications ------------
 // Windows toasts, worded from the language files, for what happened out of sight, each with a replacing tag and a link.
-// While a game runs, Windows is busy or Quiet is on they are held, and one toast sums them up when that ends.
+// While a game runs or Windows is busy they are held, and one toast sums them up when that ends.
 
 pub(crate) struct Toast {
     tag: String,
@@ -67,21 +67,8 @@ const HELD_CAP: usize = 20;
 const HELD_CHECK: Duration = Duration::from_secs(20);
 const HELD_NAMES: usize = 3;
 
-static QUIET: AtomicBool = AtomicBool::new(false);
 static WATCHING: AtomicBool = AtomicBool::new(false);
 static HELD_TOASTS: Mutex<Vec<Toast>> = Mutex::new(Vec::new());
-
-// Tells whether Quiet holds toasts back for this session.
-pub(crate) fn quiet() -> bool {
-    QUIET.load(Ordering::SeqCst)
-}
-
-// Turns Quiet on or off for this session, showing what it held once it is turned off.
-pub(crate) fn set_quiet(app: &App, on: bool) {
-    if QUIET.swap(on, Ordering::SeqCst) && !on && !held_back(app) {
-        show_held(app);
-    }
-}
 
 // Shows a Windows toast when notifications are on and the window is hidden or minimized, or holds it for later.
 pub(crate) fn notify(app: &App, toast: Toast) {
@@ -114,9 +101,9 @@ fn out_of_sight() -> bool {
         .is_none_or(|view| !view.visible.unwrap_or(true) || view.minimized.unwrap_or(false))
 }
 
-// Tells whether toasts wait: Quiet is on, a game runs or Windows says the player is busy.
+// Tells whether toasts wait: a game runs or Windows says the player is busy.
 fn held_back(app: &App) -> bool {
-    quiet() || app.try_backend().is_some_and(|state| state.game.is_any_game_active()) || windows_busy()
+    app.try_backend().is_some_and(|state| state.game.is_any_game_active()) || windows_busy()
 }
 
 // Tells whether Windows reports a fullscreen app, a presentation or a busy state.

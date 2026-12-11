@@ -23,26 +23,26 @@ use peebify_ui::text::{LineHeight, TextLook};
 use peebify_ui::{window, Color, Rect};
 
 use crate::views::actions::{
-    add_to_steam, apply_quality, build_mini_days, can_cancel_job, can_pause_job, current_job, fmt_day_tip,
-    is_active_job, is_job_downloading, is_patching, job_active_blocker, load_mods_force_dx11, load_quality, load_steam,
-    mods_force_dx11, overall_percent, phase_label, quality_label, quality_state, range_total, request_cancel_job,
-    set_quality, stage_index_for, stage_label, stage_percent, stages_for, start_now_pauses, today, warm_install,
+    add_to_steam, build_mini_days, can_cancel_job, can_pause_job, current_job, fmt_day_tip, is_active_job,
+    is_job_downloading, is_patching, job_active_blocker, load_steam, overall_percent, phase_label, quality_label,
+    range_total, request_cancel_job, stage_index_for, stage_label, stage_percent, stages_for, start_now_pauses, today,
+    warm_install,
     warm_remote, with_kind, GameActions, GameFilter,
 };
 use crate::views::app::Cx;
 use crate::views::assets::{
     brand, css, css_curve, fade, icon_fallback, icon_src_for, MediaSrc, X, ACTIVITY_BAR, BOOK_OPEN, CHECK_CIRCLE_2,
-    CHEVRONS_UP, CLOCK_4, CPU, DOWNLOAD, EASE_BUD, EASE_OUT, EASE_STANDARD, EXTERNAL_LINK, FADE_MS, FOLDER_INPUT,
-    FOLDER_OPEN, FOLDER_SEARCH, GAMEPAD_2, GLOBE, HAMMER, HOVER_MS, IMAGES, LAYERS, LINEAR, LINE_CHART, LOADER_2, MAP,
+    CHEVRONS_UP, CLOCK_4, DOWNLOAD, EASE_BUD, EASE_OUT, EASE_STANDARD, EXTERNAL_LINK, FADE_MS, FOLDER_INPUT,
+    FOLDER_OPEN, FOLDER_SEARCH, GAMEPAD_2, GLOBE, HAMMER, HOVER_MS, IMAGES, LINEAR, LINE_CHART, LOADER_2, MAP,
     NEWSPAPER, PAUSE, PLAY, REFRESH_CW, SETTINGS, SHARE_2, SPRING_FLOW, SPRING_POUR, SPRING_START, TRASH_2, USERS,
     WRENCH, ZAP,
 };
-use crate::views::data::{game, game_meta, supports_quick_repair, GameId, GraphicsApi, ResourceQuality, GRAPHICS_APIS};
+use crate::views::data::{game, game_meta, supports_quick_repair, GameId, ResourceQuality};
 use crate::views::ipc::{
-    download_enqueue, get_custom_launcher, get_news_data, get_saved_news_data, launch_game, open_external,
+    download_enqueue, get_news_data, get_saved_news_data, launch_game, open_external,
     open_game_folder, open_screenshot_folder, pause_job, predownload_enqueue, prioritize_download, resume_install,
     resume_job, skip_shaders, GameUpdateVersions, NewsData, NewsEntry, NewsList, PendingInstall, PreDownload, QueueJob,
-    ShaderJob, ShaderPhase, Social, RESOURCE_QUALITY_OPTIONS,
+    ShaderJob, ShaderPhase, Social,
 };
 use crate::views::layout::game_switch_wave;
 use crate::views::menus::{
@@ -1692,235 +1692,6 @@ impl ActionRow {
     }
 }
 
-// ------------ Pill Switch ------------
-// A small capsule of choices (DX11 / DX12, SD / HD / UHD); the chosen one is lit. Dimmed and inert when locked.
-
-struct PillSwitch {
-    options: Vec<(String, NodeId, NodeId)>,
-    disabled: bool,
-}
-
-const OPTION_INK: Ink = Ink { rest: white(0.45), hover: white(0.8) };
-
-// Returns the input for a pill option, pressable or inert with a plain cursor when locked.
-fn option_input(disabled: bool) -> Input {
-    if disabled {
-        Input { hit: Hit::Box, focus: Focus::None, cursor: Cursor::Default, disabled: true, drag: false, inert: false }
-    } else {
-        pressable(Focus::Stop, false)
-    }
-}
-
-impl PillSwitch {
-    // Builds the capsule of choices with the current value lit, dimmed and inert when locked.
-    fn plant(
-        scene: &mut Scene,
-        parent: NodeId,
-        options: &[(String, String)],
-        value: &str,
-        disabled: bool,
-    ) -> PillSwitch {
-        let capsule = BoxLook { border: Some(super::hairline(white(0.09))), ..plate(black(0.3), None, 7.0) };
-        let node = scene.add(parent, Content::Box(capsule));
-        let style = Style {
-            direction: Direction::Row,
-            align: Align::Center,
-            gap: (2.0, 0.0),
-            padding: Edges::all(2.0),
-            shrink: 0.0,
-            ..flow()
-        };
-        scene.set_style(node, style);
-        scene.set(node, Property::Opacity, if disabled { 0.45 } else { 1.0 });
-        let options = options
-            .iter()
-            .map(|(id, words)| {
-                let on = id == value;
-                let fill = if on { white(0.14) } else { white(0.0) };
-                let button = scene.add(node, Content::Box(plate(fill, None, 5.0)));
-                let padding = Edges { top: 3.0, right: 6.0, bottom: 3.0, left: 6.0 };
-                scene.set_style(button, Style { padding, shrink: 0.0, ..flow() });
-                scene.set_input(button, option_input(disabled));
-                scene.set_access(button, Access { checked: Some(on), ..Access::new(Role::Button, words) });
-                let color = match (on, disabled) {
-                    (true, _) => white(1.0),
-                    (false, true) => white(0.3),
-                    (false, false) => OPTION_INK.drawn(false),
-                };
-                let mut look = label(words, super::sans(10.0, 600), color);
-                (look.line_height, look.tracking_em) = (LineHeight::Times(1.0), 0.01);
-                let text = scene.add(button, Content::Text(look));
-                scene.set_style(text, flow());
-                scene.set_input(text, Input { hit: Hit::None, ..Input::default() });
-                if !on && !disabled {
-                    scene.set(text, Property::Opacity, OPTION_INK.opacity(false));
-                }
-                (id.clone(), button, text)
-            })
-            .collect();
-        PillSwitch { options, disabled }
-    }
-
-    // Lights options on hover and returns the option picked, or nothing while the switch is locked.
-    fn event(&mut self, cx: &mut Cx, event: &Event, value: &str) -> Option<String> {
-        if let Event::Hover { node, on } = event {
-            let text = self.options.iter().find(|(id, button, _)| button == node && id != value).map(|option| option.2);
-            if let (Some(text), Some(scene)) = (text.filter(|_| !self.disabled), cx.scene()) {
-                ink_to(scene, text, OPTION_INK, *on);
-            }
-            return None;
-        }
-        if self.disabled {
-            return None;
-        }
-        self.options.iter().find(|(_, button, _)| activated(cx, *button, event)).map(|(id, _, _)| id.clone())
-    }
-}
-
-// ------------ DirectX And Quality ------------
-// The DirectX and Quality rows under the quick actions, shown only for games that offer the choice.
-// DirectX locks before install, while mods need DX11 or with a custom launcher. Quality locks for a Steam copy too.
-
-#[derive(Clone, Debug, PartialEq)]
-struct ApiLook {
-    value: String,
-    locked: bool,
-    tip: Option<String>,
-    note: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct QualityLook {
-    value: String,
-    locked: bool,
-    tip: Option<String>,
-    line: Option<String>,
-    apply: Option<bool>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct Extras {
-    api: Option<ApiLook>,
-    quality: Option<QualityLook>,
-}
-
-struct GameRow {
-    hint: Hint,
-    pills: PillSwitch,
-    apply: Option<NodeId>,
-}
-
-// Draws a game row's icon tile, dimmed when the row is locked.
-fn tile(scene: &mut Scene, parent: NodeId, shape: &'static [&'static str], locked: bool) {
-    let (fill, ink) = if locked { (white(0.04), white(0.25)) } else { (white(0.06), white(0.65)) };
-    let node = scene.add(parent, Content::Box(plate(fill, None, RADIUS_TILE)));
-    let side = (Dim::Px(28.0), Dim::Px(28.0));
-    scene.set_style(node, Style { size: side, align: Align::Center, justify: Align::Center, shrink: 0.0, ..flow() });
-    let icon = scene.add(node, Content::Path(glyph(shape, ink)));
-    scene.set_style(icon, Style { size: (Dim::Px(14.0), Dim::Px(14.0)), shrink: 0.0, ..flow() });
-}
-
-// Adds a small wrapped note line to a game row at the given strength.
-fn note(scene: &mut Scene, parent: NodeId, text: &str, alpha: f32, grow: bool) {
-    let mut look = label(text, super::sans(11.0, 400), white(alpha));
-    (look.wrap, look.line_height) = (Some(WIDE), super::LEADING_SNUG);
-    let node = scene.add(parent, Content::Text(look));
-    scene.set_style(node, Style { grow: if grow { 1.0 } else { 0.0 }, min: (Dim::Px(0.0), Dim::Auto), ..flow() });
-}
-
-// Builds a game row's tooltip holder and padded block, returning nothing when there is no scene.
-fn row_frame(cx: &mut Cx, parent: NodeId, tip: Option<String>) -> Option<(Hint, NodeId)> {
-    let hint = Hint::plant(cx, parent, HintProps { tip, placement: Placement::Left, wrap: None });
-    let scene = cx.scene()?;
-    scene.set_style(hint.node, Style { direction: Direction::Column, align: Align::Stretch, shrink: 0.0, ..flow() });
-    let block = scene.add(hint.node, Content::Group);
-    let padding = Edges { top: 7.0, right: 12.0, bottom: 7.0, left: 12.0 };
-    scene.set_style(block, Style { direction: Direction::Column, padding, ..flow() });
-    Some((hint, block))
-}
-
-// Adds the row that holds a game row's tile, name and pills.
-fn top_row(scene: &mut Scene, block: NodeId) -> NodeId {
-    let row = scene.add(block, Content::Group);
-    scene.set_style(row, Style { direction: Direction::Row, align: Align::Center, gap: (10.0, 0.0), ..flow() });
-    row
-}
-
-// Returns a game row's name colour, faded when the row is locked.
-fn row_text(locked: bool) -> Color {
-    if locked {
-        white(0.3)
-    } else {
-        white(0.85)
-    }
-}
-
-// Builds the DirectX row with its DX11 and DX12 pills and the note shown with a custom launcher.
-fn plant_api_row(cx: &mut Cx, parent: NodeId, look: &ApiLook) -> Option<GameRow> {
-    let (hint, block) = row_frame(cx, parent, look.tip.clone())?;
-    let scene = cx.scene()?;
-    let row = top_row(scene, block);
-    tile(scene, row, CPU, look.locked);
-    let words = scene.add(row, Content::Group);
-    scene.set_style(words, Style { direction: Direction::Column, grow: 1.0, min: (Dim::Px(0.0), Dim::Auto), ..flow() });
-    let mut name = label("DirectX", super::sans(13.0, 400), row_text(look.locked));
-    name.trim = Trim::Ellipsis;
-    let text = scene.add(words, Content::Text(name));
-    scene.set_style(text, Style { min: (Dim::Px(0.0), Dim::Auto), ..flow() });
-    if let Some(text) = &look.note {
-        note(scene, words, text, 0.35, false);
-    }
-    let options: Vec<(String, String)> =
-        GRAPHICS_APIS.iter().map(|(api, words)| (api.as_str().to_string(), words.to_string())).collect();
-    let pills = PillSwitch::plant(scene, row, &options, &look.value, look.locked);
-    Some(GameRow { hint, pills, apply: None })
-}
-
-// The line under the Quality row is as tall as its Apply button, and stays blank while it has nothing to say.
-const QUALITY_LINE: f32 = 21.0;
-
-// Builds the Quality row with its pills and the line under it, with an Apply button when needed.
-fn plant_quality_row(cx: &mut Cx, parent: NodeId, look: &QualityLook) -> Option<GameRow> {
-    let (hint, block) = row_frame(cx, parent, look.tip.clone())?;
-    let scene = cx.scene()?;
-    let row = top_row(scene, block);
-    tile(scene, row, LAYERS, look.locked);
-    let mut name = label(&t("home.quickSettings.quality"), super::sans(13.0, 400), row_text(look.locked));
-    name.trim = Trim::Ellipsis;
-    let text = scene.add(row, Content::Text(name));
-    scene.set_style(text, Style { grow: 1.0, min: (Dim::Px(0.0), Dim::Auto), ..flow() });
-    let options: Vec<(String, String)> =
-        RESOURCE_QUALITY_OPTIONS.iter().map(|option| (option.value.as_str().to_string(), option.label())).collect();
-    let pills = PillSwitch::plant(scene, row, &options, &look.value, look.locked);
-    let mut apply = None;
-    let under = scene.add(block, Content::Group);
-    let margin = Edges { top: Dim::Px(6.0), ..Edges::all(Dim::Px(0.0)) };
-    let padding = Edges { left: 38.0, ..Edges::all(0.0) };
-    let min = (Dim::Auto, Dim::Px(QUALITY_LINE));
-    scene.set_style(
-        under,
-        Style { direction: Direction::Row, align: Align::Center, gap: (8.0, 0.0), margin, padding, min, ..flow() },
-    );
-    note(scene, under, look.line.as_deref().unwrap_or("\u{a0}"), 0.45, true);
-    if let Some(blocked) = look.apply {
-        let rest = plate(white(0.12), None, 6.0);
-        let button = scene.add(under, Content::Box(rest.clone()));
-        let padding = Edges { top: 5.0, right: 9.0, bottom: 5.0, left: 9.0 };
-        scene.set_style(button, Style { padding, shrink: 0.0, ..flow() });
-        scene.set_input(button, Input { disabled: false, inert: blocked, ..option_input(blocked) });
-        scene.set_states(button, lit(&rest, plate(white(0.2), None, 6.0), None));
-        scene.set(button, Property::Opacity, if blocked { 0.4 } else { 1.0 });
-        let words = t("home.quickSettings.apply");
-        scene.set_access(button, Access::new(Role::Button, &words));
-        let mut look = label(&words, super::sans(11.0, 600), white(1.0));
-        look.line_height = LineHeight::Times(1.0);
-        let text = scene.add(button, Content::Text(look));
-        scene.set_style(text, flow());
-        apply = Some(button).filter(|_| !blocked);
-    }
-    Some(GameRow { hint, pills, apply })
-}
-
 // ------------ Quick Settings ------------
 // The actions for the selected game, each disabled with its reason when it cannot run: repairs need a managed install
 // and no job, a Steam copy cannot be moved, and uninstalling waits for the game.
@@ -2020,56 +1791,10 @@ fn run_quick(cx: &mut Cx, kind: QuickKind, id: GameId) {
     }
 }
 
-#[derive(Default)]
-struct CustomLaunchers(HashMap<GameId, bool>);
-
-// Works out what the DirectX and Quality rows show and lock for the game, if it offers them.
-fn extras_of(cx: &mut Cx, id: GameId, actions: &GameActions) -> Extras {
-    let shown = game(id);
-    let custom = cx.ui.slot::<CustomLaunchers>().0.get(&id).copied().unwrap_or(false);
-    let force = mods_force_dx11(cx.ui, id);
-    let api = shown.graphics_api_choice.then(|| {
-        let chosen = cx.stores.customization.graphics_api.get(&id).copied().unwrap_or(shown.graphics_api_default);
-        let value = if force { GraphicsApi::Dx11 } else { chosen };
-        ApiLook {
-            value: value.as_str().to_string(),
-            locked: !actions.installed || force || custom,
-            tip: (force && !custom).then(|| t("home.quickSettings.modsNeedDx11")),
-            note: custom.then(|| t("home.quickSettings.notUsedWithCustomLauncher")),
-        }
-    });
-    let quality = shown.resource_quality_choice.then(|| {
-        let state = quality_state(cx, id, actions.installed, false, None);
-        let locked = custom || state.steam_locked;
-        let named = quality_label(state.quality);
-        let line = if custom {
-            t("home.quickSettings.notUsedWithCustomLauncher")
-        } else if state.steam_locked {
-            tv("home.quickSettings.qualitySteam", &[("quality", Arg::Text(named.clone()))])
-        } else {
-            let vars = [("installed", Arg::Text(state.installed_label.clone())), ("quality", Arg::Text(named.clone()))];
-            tv("home.quickSettings.qualityPending", &vars)
-        };
-        QualityLook {
-            value: state.quality.as_str().to_string(),
-            locked,
-            tip: (!custom && !state.pending && !actions.installed).then(|| t("home.quickSettings.qualityHint")),
-            line: (locked || state.pending).then_some(line),
-            apply: (state.pending && !custom).then_some(actions.job_active || actions.running),
-        }
-    });
-    Extras { api, quality }
-}
-
 struct Quick {
     expand: ExpandUp,
     scroll: NodeId,
     rows: Vec<(QuickKind, ActionRow)>,
-    extras: NodeId,
-    api: Option<GameRow>,
-    quality: Option<GameRow>,
-    drawn: Option<Extras>,
-    loaded: Option<(GameId, bool, bool)>,
     game: Option<GameId>,
 }
 
@@ -2089,22 +1814,12 @@ fn labelled(icon: &'static [&'static str], words: String, width: f32) -> ExpandP
 }
 
 impl Quick {
-    // Builds the Quick settings menu with its scroll list, its action rows and room for the game rows.
+    // Builds the Quick settings menu with its scroll list and its action rows.
     fn plant(cx: &mut Cx, parent: NodeId, window: (f32, f32)) -> Quick {
         let props = labelled(SETTINGS, t("home.quickSettings.title"), menu_width(window.0));
         let expand = ExpandUp::plant(cx, parent, props);
         let body = expand.body();
-        let mut quick = Quick {
-            expand,
-            scroll: body,
-            rows: Vec::new(),
-            extras: body,
-            api: None,
-            quality: None,
-            drawn: None,
-            loaded: None,
-            game: None,
-        };
+        let mut quick = Quick { expand, scroll: body, rows: Vec::new(), game: None };
         if let Some(scene) = cx.scene() {
             quick.scroll = scene.add(body, Content::Scroll(MENU_SCROLL));
             scene.set_style(quick.scroll, scroll_style(window.1));
@@ -2124,13 +1839,11 @@ impl Quick {
             for kind in kinds {
                 quick.rows.push((kind, ActionRow::plant(scene, list, false)));
             }
-            quick.extras = scene.add(list, Content::Group);
-            scene.set_style(quick.extras, Style { direction: Direction::Column, shrink: 0.0, ..flow() });
         }
         quick
     }
 
-    // Refreshes the rows for the selected game, loading its Steam, mods and quality state on a change.
+    // Refreshes the rows for the selected game, loading its Steam and region state on a change.
     fn update(&mut self, cx: &mut Cx, window: (f32, f32)) {
         let id = cx.stores.ui.active_game;
         self.expand.set(cx, labelled(SETTINGS, t("home.quickSettings.title"), menu_width(window.0)));
@@ -2138,17 +1851,7 @@ impl Quick {
         if self.game != Some(id) {
             self.game = Some(id);
             load_steam(cx, id);
-            load_mods_force_dx11(cx, id);
             store::load_regions(cx);
-            get_custom_launcher(cx, id, move |cx, _, path| {
-                cx.ui.slot::<CustomLaunchers>().0.insert(id, !path.is_empty());
-                cx.stores.changed.insert(Changed::GAMES);
-            });
-        }
-        let loaded = (id, actions.installed, actions.job_active);
-        if self.loaded != Some(loaded) {
-            self.loaded = Some(loaded);
-            load_quality(cx, id, false);
         }
         let items = quick_items(&actions);
         if let Some(scene) = cx.scene() {
@@ -2162,32 +1865,11 @@ impl Quick {
                 }
             }
         }
-        let extras = extras_of(cx, id, &actions);
-        if self.drawn.as_ref() != Some(&extras) {
-            self.draw_extras(cx, &extras);
-            self.drawn = Some(extras);
-        }
     }
 
-    // Rebuilds the DirectX and Quality rows from scratch for the new state.
-    fn draw_extras(&mut self, cx: &mut Cx, extras: &Extras) {
-        for row in [self.api.take(), self.quality.take()].into_iter().flatten() {
-            row.hint.remove(cx);
-        }
-        if cx.scene().is_none() {
-            return;
-        }
-        if let Some(look) = &extras.api {
-            self.api = plant_api_row(cx, self.extras, look);
-        }
-        if let Some(look) = &extras.quality {
-            self.quality = plant_quality_row(cx, self.extras, look);
-        }
-    }
-
-    // Handles the menu's events, running a picked action or applying a DirectX or quality choice.
+    // Handles the menu's events, running a picked action.
     fn event(&mut self, cx: &mut Cx, event: &Event) -> bool {
-        let mut took = self.expand.event(cx, event).is_some();
+        let took = self.expand.event(cx, event).is_some();
         let id = cx.stores.ui.active_game;
         let picked = self.rows.iter_mut().find_map(|(kind, row)| row.event(cx, event).then_some(*kind));
         if let Some(kind) = picked {
@@ -2195,40 +1877,11 @@ impl Quick {
             run_quick(cx, kind, id);
             return true;
         }
-        let drawn = self.drawn.clone();
-        if let (Some(row), Some(look)) = (self.api.as_mut(), drawn.as_ref().and_then(|extras| extras.api.as_ref())) {
-            took |= row.hint.event(cx, event);
-            if let Some(value) = row.pills.event(cx, event, &look.value) {
-                let api = GRAPHICS_APIS.iter().map(|(api, _)| *api).find(|api| api.as_str() == value);
-                if let Some(api) = api {
-                    store::set_graphics_api(cx, id, api);
-                }
-                return true;
-            }
-        }
-        if let (Some(row), Some(look)) =
-            (self.quality.as_mut(), drawn.as_ref().and_then(|extras| extras.quality.as_ref()))
-        {
-            took |= row.hint.event(cx, event);
-            if let Some(value) = row.pills.event(cx, event, &look.value) {
-                if let Ok(quality) = value.parse() {
-                    set_quality(cx, id, quality, false);
-                }
-                return true;
-            }
-            if row.apply.is_some_and(|apply| activated(cx, apply, event)) {
-                apply_quality(cx, id, false);
-                return true;
-            }
-        }
         took
     }
 
-    // Removes the game rows' tooltips and the Quick settings menu.
+    // Removes the Quick settings menu.
     fn remove(self, cx: &mut Cx) {
-        for row in [self.api, self.quality].into_iter().flatten() {
-            row.hint.remove(cx);
-        }
         self.expand.remove(cx);
     }
 }
