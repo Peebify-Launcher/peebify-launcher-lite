@@ -13,7 +13,7 @@ Install, update, repair, mod and pre-compile shaders, without ever opening an of
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
 [![Games](https://img.shields.io/badge/games-16-ff69b4?style=flat-square)](#supported-games)
 
-[Website](https://peebify.net/) · [Discord](https://discord.gg/RFmCB499xy) · [Download](https://github.com/Peebify-Launcher/peebify-launcher-lite/releases/latest)
+[Website](https://peebify.net/) · [Discord](https://discord.gg/RFmCB499xy) · [Download](https://github.com/Peebify-Launcher/peebify-launcher-lite/releases/latest) · [Status](https://status.peebify.net/)
 
 <img alt="Visitor counter" src="https://count.getloli.com/@peebify-launcher-lite?name=peebify-launcher-lite&theme=gelbooru&padding=7&offset=0&align=top&scale=1&pixelated=1&darkmode=auto" />
 
